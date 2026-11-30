@@ -12,6 +12,7 @@ reading does not mention all mean the caller falls back to its reactive handling
 from __future__ import annotations
 
 import json
+import os
 import re
 import subprocess
 import threading
@@ -131,6 +132,21 @@ def group_headroom(group: QuotaGroup, now: datetime) -> float:
 
 Run = Callable[[list, float], "tuple[int, str]"]
 
+# Every fresh read of an account can refresh its token, and a token the agent cannot store in a keychain makes macOS ask
+# about it (observed with a profile that has its own HOME), so a reading is kept for a long time. Quota moves slowly
+# against a 5-hour and a weekly limit; the cost of a stale reading is a choice made on numbers a few minutes old, and the
+# reactive pause after a real failure is the safety net.
+DEFAULT_TTL_SECONDS = 600.0
+DEFAULT_FAILURE_TTL_SECONDS = 120.0
+
+
+def _default_ttl() -> float:
+    try:
+        value = float(os.environ.get("AGENT_HANDOFF_QUOTA_TTL_SECONDS", DEFAULT_TTL_SECONDS))
+    except ValueError:
+        return DEFAULT_TTL_SECONDS
+    return value if value > 0 else DEFAULT_TTL_SECONDS
+
 
 def subprocess_run(argv: list, timeout_s: float) -> tuple[int, str]:
     done = subprocess.run(argv, capture_output=True, text=True, timeout=timeout_s, check=False)
@@ -140,10 +156,11 @@ def subprocess_run(argv: list, timeout_s: float) -> tuple[int, str]:
 class QuotaReader:
     """Reads and remembers quota per account command, so a burst of sends costs one read, not one each."""
 
-    def __init__(self, run: Run = subprocess_run, ttl_seconds: float = 120.0, failure_ttl_seconds: float = 30.0,
-                 timeout_seconds: float = 20.0, clock: Callable[[], datetime] | None = None):
+    def __init__(self, run: Run = subprocess_run, ttl_seconds: float | None = None,
+                 failure_ttl_seconds: float = DEFAULT_FAILURE_TTL_SECONDS, timeout_seconds: float = 20.0,
+                 clock: Callable[[], datetime] | None = None):
         self._run = run
-        self._ttl = ttl_seconds
+        self._ttl = ttl_seconds if ttl_seconds is not None else _default_ttl()
         self._failure_ttl = failure_ttl_seconds
         self._timeout = timeout_seconds
         self._clock = clock or (lambda: datetime.now(timezone.utc))

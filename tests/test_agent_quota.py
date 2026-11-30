@@ -192,3 +192,24 @@ class PeekTest(unittest.TestCase):
     def test_unsafe_commands_are_never_run(self):
         self.assertIsNone(self.make().peek("agy; rm -rf /"))
         self.assertEqual(self.run.calls, 0)
+
+
+class TtlDefaultTest(unittest.TestCase):
+    """Each fresh read of an account can make macOS ask about a keychain, so readings are remembered for a long time."""
+
+    def test_a_reading_is_remembered_for_ten_minutes_by_default_and_a_failed_one_for_two(self):
+        reader = QuotaReader(FakeRun({"usage": USAGE, "models": MODELS}), clock=lambda: NOW)
+        self.assertEqual(reader._ttl, 600.0)
+        self.assertEqual(reader._failure_ttl, 120.0)
+
+    def test_the_time_can_be_set_from_the_environment_and_a_bad_value_is_ignored(self):
+        import os
+        from unittest.mock import patch
+        with patch.dict(os.environ, {"AGENT_HANDOFF_QUOTA_TTL_SECONDS": "1800"}):
+            self.assertEqual(QuotaReader(FakeRun({}))._ttl, 1800.0)
+        for bad in ("soon", "-5", "0"):
+            with patch.dict(os.environ, {"AGENT_HANDOFF_QUOTA_TTL_SECONDS": bad}):
+                self.assertEqual(QuotaReader(FakeRun({}))._ttl, 600.0, bad)
+
+    def test_an_explicit_argument_still_wins(self):
+        self.assertEqual(QuotaReader(FakeRun({}), ttl_seconds=5.0)._ttl, 5.0)
