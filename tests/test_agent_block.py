@@ -42,7 +42,7 @@ class AgentBlockTest(TempDirTestCase):
 
     def test_old_files_without_the_new_fields_still_load(self):
         path = self.tmp / "old.json"
-        path.write_text(json.dumps({"agents": [{"name": "codex", "orca_agent": "codex"}]}), encoding="utf-8")
+        path.write_text(json.dumps({"agents": [{"name": "codex", "orca_agent": "codex", "model": "gpt-6-luna"}]}), encoding="utf-8")
         self.assertIsNone(AgentRegistry(path).get("codex").blocked_at)
 
     def test_unknown_names_are_not_found(self):
@@ -51,3 +51,12 @@ class AgentBlockTest(TempDirTestCase):
             self.registry.set_blocked("nope", "quota", when=NOW)
         with self.assertRaises(NotFound):
             self.registry.clear_blocked("nope")
+
+
+class ProfileValidationTest(TempDirTestCase):
+    def test_a_new_session_profile_must_name_a_model_because_the_host_requires_one(self):
+        from agent_handoff.errors import InvalidInput
+        registry = AgentRegistry(self.tmp / "agents.json")
+        with self.assertRaises(InvalidInput) as raised:
+            registry.add(AgentProfile(name="codex", orca_agent="codex"))
+        self.assertIn("model", str(raised.exception))

@@ -39,7 +39,7 @@ class ProfileTargetsTest(TempDirTestCase):
 
     def test_disabled_and_expired_profiles_are_listed_with_their_reason(self):
         self.registry.set_enabled("agy", False)
-        self.registry.add(AgentProfile(name="old", orca_agent="codex", expires_on=datetime(2020, 1, 1).date()))
+        self.registry.add(AgentProfile(name="old", orca_agent="codex", model="gpt-6-luna", expires_on=datetime(2020, 1, 1).date()))
         got = self.by_name()
         self.assertEqual((got["agy"]["usable"], got["old"]["usable"]), (False, False))
         self.assertIn("disabled", got["agy"]["note"])

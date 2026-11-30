@@ -53,6 +53,8 @@ class AgentProfile:
             raise InvalidInput("orca_agent must not be blank")
         if self.launch not in LAUNCH_MODES:
             raise InvalidInput(f"launch must be one of {LAUNCH_MODES}")
+        if self.launch == "new" and not self.model:
+            raise InvalidInput("a profile that opens a new session needs a model: the host refuses to start one without")
         if self.effort and not self.model:
             raise InvalidInput("effort requires a model")
         if self.launch_command is not None:
