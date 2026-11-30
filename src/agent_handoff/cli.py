@@ -128,6 +128,8 @@ def build_parser() -> argparse.ArgumentParser:
     serve = groups.add_parser("serve")
     serve.add_argument("--port", type=int, default=8765, help="0 picks a free port")
     serve.add_argument("--no-dispatch", action="store_true", help="only record intents; never send")
+    serve.add_argument("--print-url", action="store_true",
+                       help="print the board URL for --port with the stored token, then exit without starting")
 
     groups.add_parser("doctor", help="run read-only environment and board diagnostics")
     demo = groups.add_parser("demo", help="start a throwaway seeded board in a temporary folder")
@@ -356,6 +358,12 @@ def _run_serve(args: argparse.Namespace) -> dict:
     from .agents import AgentRegistry
     from .service import AgentHandoffService, orca_sessions_provider, orca_targets_provider
 
+    if args.print_url:
+        from . import board_signin
+
+        token = board_signin.load_or_create(args.home)
+        return {"url": f"http://127.0.0.1:{args.port}/#token={token}", "port": args.port}
+
     def make_dispatcher(board: Board):
         # the service itself holds the lock, and agents it dispatches report back to it over HTTP
         return _make_dispatcher(board, args.home, lock=False, remote_url=service.origin)
@@ -366,7 +374,7 @@ def _run_serve(args: argparse.Namespace) -> dict:
         Path(args.home).expanduser(), port=args.port, targets_provider=orca_targets_provider(registry, quota=quota), agent_registry=registry,
         sessions_provider=orca_sessions_provider(),
         dispatcher_factory=make_dispatcher, auto_dispatch=not args.no_dispatch,
-        collect_interval=0.0 if args.no_dispatch else 15.0,
+        collect_interval=0.0 if args.no_dispatch else 15.0, persistent_token=True,
     )
     service.start()
     print(json.dumps({"ok": True, "result": {"url": service.launch_url, "port": service.port,

@@ -51,7 +51,7 @@ agent-handoff step add --task T-1 --title "Clean empty cells" --role implementer
 agent-handoff serve --no-dispatch
 ```
 
-`serve` prints a local URL such as `http://127.0.0.1:PORT/#token=...`. Open it in your browser to view the board. You can create cards (**New card**) and add steps from the page, read text artifacts inline, and record decisions; adding a card or a step never starts an agent. (`--no-dispatch` records intents without sending them to Orca.)
+`serve` prints a local URL such as `http://127.0.0.1:8765/#token=...`. Open it in your browser to view the board. The token is kept in `service.json` in the data folder (mode 0600), so the URL stays the same across restarts; `agent-handoff serve --print-url` prints it again without starting a server, and deleting that file issues a new token on the next start. You can create cards (**New card**) and add steps from the page, read text artifacts inline, and record decisions; adding a card or a step never starts an agent. (`--no-dispatch` records intents without sending them to Orca.)
 
 ## Core Features
 

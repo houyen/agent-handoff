@@ -34,6 +34,7 @@ from .acceptance_checks import run_check
 from .agents import is_pool_ref
 from .sessions import create_card_from_session, list_sessions
 from .process_lock import DispatcherLock
+from . import board_signin
 from .errors import (
     ArtifactMissing,
     BoardError,
@@ -105,6 +106,7 @@ class AgentHandoffService:
         collect_interval: float = 0.0,
         agent_registry=None,
         sessions_provider=None,
+        persistent_token: bool = False,
     ):
         self._home = Path(home).expanduser()
         self._dispatcher_lock: DispatcherLock | None = None
@@ -112,7 +114,8 @@ class AgentHandoffService:
         self._agent_registry = agent_registry
         self._sessions_provider = sessions_provider or (lambda: {"available": False, "note": "no host connected", "sessions": []})
         self.lock = threading.RLock()  # one writer at a time; SQLite stays behind this lock
-        self.user_token = secrets.token_urlsafe(32)
+        # A long-running board keeps its token in the data folder so a bookmarked URL survives restarts.
+        self.user_token = board_signin.load_or_create(self._home) if persistent_token else secrets.token_urlsafe(32)
         self._targets_provider = targets_provider or (lambda: {"available": False, "note": "no host connected", "targets": []})
         self._dispatcher_factory = dispatcher_factory
         self.auto_dispatch = auto_dispatch
