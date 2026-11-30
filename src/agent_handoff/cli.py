@@ -271,13 +271,14 @@ def _run_serve(args: argparse.Namespace) -> dict:
     import signal
     import threading
 
+    from .agents import AgentRegistry
     from .service import AgentHandoffService, orca_targets_provider
 
     def make_dispatcher(board: Board):
         return _make_dispatcher(board, args.home)
 
     service = AgentHandoffService(
-        Path(args.home).expanduser(), port=args.port, targets_provider=orca_targets_provider(),
+        Path(args.home).expanduser(), port=args.port, targets_provider=orca_targets_provider(AgentRegistry(Path(args.home).expanduser() / "agents.json")),
         dispatcher_factory=make_dispatcher, auto_dispatch=not args.no_dispatch,
         collect_interval=0.0 if args.no_dispatch else 15.0,
     )

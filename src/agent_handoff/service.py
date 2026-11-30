@@ -261,6 +261,8 @@ class AgentHandoffService:
             raise InvalidInput("event_id is required: it is what makes a double click harmless")
         target = body.get("target") or {}
         with self.lock:
+            if target.get("adapter") == "orca-orchestration":
+                target = self._profile_target(task_id, target)
             result = self.board.decide_and_dispatch(
                 task_id, str(body.get("step_id", "")), str(body.get("text", "")), target, event_id=event_id,
                 created_by="user", expected_revision=body.get("expected_revision"),
@@ -269,6 +271,26 @@ class AgentHandoffService:
         if self.auto_dispatch:
             self._dispatch_in_background()
         return result
+
+    def _profile_target(self, task_id: str, target: dict) -> dict:
+        """Turn "this agent profile, this worktree mode" from the card into the target string the transport reads.
+
+        The user picks the mode and the board picks the folder: the browser never names a path, and `expect` is set
+        here, not taken from the request."""
+        profile = str(target.get("session_ref") or "")
+        if not profile or "@" in profile:
+            raise InvalidInput("session_ref must be an agent profile name")
+        mode = target.get("isolation")
+        if mode not in ISOLATION_SELECTORS:
+            raise InvalidInput(f"isolation must be one of {sorted(ISOLATION_SELECTORS)}")
+        checkout = self.board.repo_checkout_path(task_id)
+        if checkout is None:
+            raise InvalidInput("no checkout of this repository exists on this machine")
+        return {
+            "adapter": "orca-orchestration",
+            "session_ref": f"{profile}@{ISOLATION_SELECTORS[mode]}{checkout}",
+            "expect": {"agent": profile},
+        }
 
     def _post_resend(self, who, _query, body, intent_key):
         who.require_user()
@@ -463,8 +485,43 @@ def _first(query: dict, key: str) -> str | None:
     return values[0] if values else None
 
 
-def orca_targets_provider() -> TargetsProvider:
-    """List live Claude and Codex terminals as send targets, with the `expect` facts the dispatcher will check."""
+# What the card's worktree choice means to the orchestration transport (see worktree_manager.parse_isolated).
+ISOLATION_SELECTORS = {"none": "path:", "head": "isolated:", "working_tree": "isolated-wt:"}
+
+
+def profile_targets(registry) -> list[dict]:
+    """Every agent profile as a send target. Profiles that cannot be used right now stay in the list with the
+    reason, so the user sees why an agent is missing instead of wondering."""
+    from .errors import TransportError
+
+    notes = {
+        "agent_disabled": "disabled",
+        "agent_expired": "expired",
+        "agent_quota_blocked": "paused after hitting a usage limit; run `agent unblock --name {name}` after checking the account",
+        "agent_blocked": "paused; run `agent unblock --name {name}`",
+    }
+    targets = []
+    for profile in registry.list():
+        try:
+            registry.require_usable(profile.name)
+            usable, note = True, ""
+        except TransportError as error:
+            usable, note = False, notes.get(error.code, error.code).format(name=profile.name)
+            if error.code == "agent_expired":
+                note = f"expired on {profile.expires_on}"
+        detail = " · ".join(part for part in (profile.orca_agent, profile.model, profile.account) if part)
+        targets.append({
+            "adapter": "orca-orchestration", "session_ref": profile.name, "kind": "profile",
+            "label": f"{profile.name} · {detail}", "agent": profile.orca_agent, "worktree_label": "new session",
+            "usable": usable, "note": note, "expect": {"agent": profile.name},
+        })
+    return targets
+
+
+def orca_targets_provider(registry=None) -> TargetsProvider:
+    """List live Claude and Codex terminals, and the configured agent profiles, as send targets.
+
+    Each carries the `expect` facts the dispatcher will check."""
     from .orca_cli import OrcaCli
     from .errors import TransportError
 
@@ -494,6 +551,8 @@ def orca_targets_provider() -> TargetsProvider:
                     },
                 }
             )
+        if registry is not None:
+            targets += profile_targets(registry)
         return {"available": True, "note": "", "targets": targets}
 
     return provide

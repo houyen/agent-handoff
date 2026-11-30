@@ -295,12 +295,32 @@ function renderArtifact(artifact) {
   result.append(actions, preview);
   return result;
 }
+// A target is a live terminal or an agent profile. A profile that cannot be used stays listed, with the reason.
+function targetUnavailable(item) { return item.kind === 'profile' && item.usable === false; }
+function targetOptionText(item) {
+  if (item.kind !== 'profile') return `${item.label} · ${item.agent} · ${item.worktree_label}`;
+  return item.usable === false ? `${item.label} (unavailable: ${item.note})` : item.label;
+}
+// The browser names a worktree mode, never a path: the server picks the checkout and builds the target string.
+const ISOLATION_MODES = [
+  ['head', 'Own worktree from HEAD (committed code only)'],
+  ['working_tree', 'Own worktree from the working tree (includes uncommitted edits)'],
+  ['none', 'Shared checkout (the agent edits your files directly)'],
+];
+function defaultIsolation(role) { return role === 'implementer' ? 'head' : 'none'; }
+function dispatchTarget(selected, isolation) {
+  if (selected.kind === 'profile') return { adapter: selected.adapter, session_ref: selected.session_ref, isolation };
+  return { adapter: selected.adapter, session_ref: selected.session_ref, expect: selected.expect };
+}
 function renderDecision(data, targetData) {
   const id = data.task.task_id;
   const draftKey = `agent-handoff-draft:${id}`;
   const textarea = h('textarea', { id: 'decision-text', value: drafts.get(id) ?? read('sessionStorage', draftKey) });
   const step = h('select', { id: 'decision-step' }, h('option', { value: '', text: 'Choose a step' }), data.steps.map((item) => h('option', { value: item.step_id, text: `${item.position}. ${item.title}` })));
-  const target = h('select', { id: 'decision-target' }, h('option', { value: '', text: 'Choose a target' }), targets.map((item, index) => h('option', { value: String(index), text: `${item.label} · ${item.agent} · ${item.worktree_label}` })));
+  const target = h('select', { id: 'decision-target' }, h('option', { value: '', text: 'Choose a target' }), targets.map((item, index) => h('option', { value: String(index), text: targetOptionText(item), disabled: targetUnavailable(item) })));
+  const isolation = h('select', { id: 'decision-isolation' }, ISOLATION_MODES.map(([value, text]) => h('option', { value, text })));
+  const isolationRow = h('div', { hidden: true }, h('label', { htmlFor: 'decision-isolation', text: 'Worktree' }), isolation);
+  const syncIsolation = () => { isolationRow.hidden = targets[Number(target.value)]?.kind !== 'profile'; };
   const save = h('button', { type: 'button', text: 'Save only' });
   const send = h('button', { type: 'button', className: 'primary', text: 'Save and send', disabled: true });
   const update = () => { send.disabled = !textarea.value.trim() || !step.value || target.value === '' || !targetData.available; save.disabled = !textarea.value.trim(); };
@@ -309,19 +329,22 @@ function renderDecision(data, targetData) {
   if (saved.step) step.value = saved.step;
   const savedTarget = targets.findIndex((item) => item.session_ref === saved.target);
   if (savedTarget >= 0) target.value = String(savedTarget);
-  step.addEventListener('change', () => { selections.set(id, { ...selections.get(id), step: step.value }); update(); });
-  target.addEventListener('change', () => { selections.set(id, { ...selections.get(id), target: targets[Number(target.value)]?.session_ref }); update(); });
+  const defaultFor = () => defaultIsolation(data.steps.find((item) => item.step_id === step.value)?.role);
+  isolation.value = defaultFor();
+  step.addEventListener('change', () => { selections.set(id, { ...selections.get(id), step: step.value }); isolation.value = defaultFor(); update(); });
+  target.addEventListener('change', () => { selections.set(id, { ...selections.get(id), target: targets[Number(target.value)]?.session_ref }); syncIsolation(); update(); });
+  syncIsolation();
   update();
-  save.addEventListener('click', () => submitDecision(false, data, textarea, step, target, save, send));
-  send.addEventListener('click', () => submitDecision(true, data, textarea, step, target, save, send));
+  save.addEventListener('click', () => submitDecision(false, data, textarea, step, target, isolation, save, send));
+  send.addEventListener('click', () => submitDecision(true, data, textarea, step, target, isolation, save, send));
   return h('section', {}, h('h3', { text: 'Decision' }), h('p', { className: 'note', text: 'Comments and Save only never start an agent. Only Save and send does.' }),
     h('label', { htmlFor: 'decision-text', text: 'Decision text' }), textarea, h('label', { htmlFor: 'decision-step', text: 'Step' }), step,
-    h('label', { htmlFor: 'decision-target', text: 'Target' }), target, !targetData.available ? h('p', { className: 'note', text: targetData.note }) : null,
+    h('label', { htmlFor: 'decision-target', text: 'Target' }), target, isolationRow, !targetData.available ? h('p', { className: 'note', text: targetData.note }) : null,
     h('div', { className: 'actions' }, save, send));
 }
-async function submitDecision(dispatch, data, textarea, step, target, save, send) {
+async function submitDecision(dispatch, data, textarea, step, target, isolation, save, send) {
   const payload = { text: textarea.value, expected_revision: data.task.revision, viewed_artifacts: data.artifacts.map((item) => ({ artifact_id: item.artifact_id, version: item.latest_version })) };
-  if (dispatch) { const selected = targets[Number(target.value)]; payload.step_id = step.value; payload.target = { adapter: selected.adapter, session_ref: selected.session_ref, expect: selected.expect }; }
+  if (dispatch) { const selected = targets[Number(target.value)]; payload.step_id = step.value; payload.target = dispatchTarget(selected, isolation.value); }
   const key = `decision:${data.task.task_id}:${dispatch}`;
   save.disabled = send.disabled = true;
   try {
