@@ -1,0 +1,26 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "agent-handoff"
+version = "0.9.0"
+description = "A local Kanban board that coordinates agent sessions across repos."
+readme = "README.md"
+license = { text = "MIT" }
+requires-python = ">=3.13"
+dependencies = []
+
+[project.scripts]
+agent-handoff = "agent_handoff.cli:main"
+
+[tool.setuptools]
+packages = ["agent_handoff", "agent_handoff._roles"]
+
+[tool.setuptools.package-dir]
+"" = "src"
+"agent_handoff._roles" = "roles"
+
+[tool.setuptools.package-data]
+agent_handoff = ["schema.sql", "migrations/*.sql", "web/*"]
+"agent_handoff._roles" = ["*.md"]
