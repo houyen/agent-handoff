@@ -1,0 +1,400 @@
+"""Dispatch intents and attempts, as functions over an open write transaction.
+
+Callers (the Board facade) own the transaction; nothing here commits or nests one.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import sqlite3
+
+from .attempts import ACTIVE_STATES, DISPLAY, InvalidTransition, check_transition
+from .errors import BoardError, InvalidInput, NotFound, VerifierNotIndependent
+from .store import utc_now
+
+CLAIM_STATE = "claimed"
+
+
+class AttemptActive(BoardError):
+    code = "attempt_active"
+
+
+class IntentNotResendable(BoardError):
+    code = "intent_not_resendable"
+
+
+def _canonical(value: object) -> str:
+    return json.dumps(value, sort_keys=True, separators=(",", ":"))
+
+
+def latest_decision_revision(conn: sqlite3.Connection, task_id: str) -> int | None:
+    row = conn.execute("SELECT MAX(revision) AS r FROM decisions WHERE task_id = ?", (task_id,)).fetchone()
+    return row["r"]
+
+
+def record_decision(conn: sqlite3.Connection, task_id: str, text: str, created_by: str) -> dict:
+    if not text.strip():
+        raise InvalidInput("decision text must not be empty")
+    revision = (latest_decision_revision(conn, task_id) or 0) + 1
+    conn.execute(
+        "INSERT INTO decisions (task_id, revision, text, created_by, created_at) VALUES (?, ?, ?, ?, ?)",
+        (task_id, revision, text.strip(), created_by, utc_now()),
+    )
+    return {"task_id": task_id, "revision": revision}
+
+
+def _validate_inputs(conn: sqlite3.Connection, task_id: str, inputs: list[dict]) -> list[dict]:
+    clean: list[dict] = []
+    for ref in inputs:
+        if "artifact_id" in ref:
+            row = conn.execute(
+                "SELECT 1 FROM artifact_versions v JOIN artifacts a ON a.artifact_id = v.artifact_id"
+                " WHERE a.task_id = ? AND v.artifact_id = ? AND v.version = ?",
+                (task_id, ref["artifact_id"], ref.get("version")),
+            ).fetchone()
+            if row is None:
+                raise InvalidInput(f"artifact version not found on this task: {ref}")
+            clean.append({"artifact_id": ref["artifact_id"], "version": int(ref["version"])})
+        elif "artifact_name" in ref:
+            clean.append({"artifact_name": str(ref["artifact_name"])})
+        else:
+            raise InvalidInput("each input needs 'artifact_id'+'version' or 'artifact_name'")
+    return sorted(clean, key=_canonical)
+
+
+def _clean_target(target: dict) -> dict:
+    clean = {"adapter": target["adapter"], "session_ref": target["session_ref"]}
+    expect = target.get("expect")
+    if expect:
+        if not isinstance(expect, dict) or not all(isinstance(k, str) and isinstance(v, str) for k, v in expect.items()):
+            raise InvalidInput("target 'expect' must map text keys to text values")
+        clean["expect"] = dict(sorted(expect.items()))
+    return clean
+
+
+def _require_independent_verifier(conn: sqlite3.Connection, task_id: str, step_id: str, target: dict) -> None:
+    """A verifier session must never be a session that worked on the card, in either order (principle 5)."""
+    role = conn.execute("SELECT role FROM steps WHERE step_id = ?", (step_id,)).fetchone()["role"]
+    # Verifier steps may not reuse a worker's session; worker steps may not reuse a verifier's session.
+    other_side = "s.role != 'verifier'" if role == "verifier" else "s.role = 'verifier'"
+    for row in conn.execute(
+        "SELECT i.input_json FROM dispatch_intents i JOIN steps s ON s.step_id = i.step_id"
+        f" WHERE i.task_id = ? AND {other_side}",
+        (task_id,),
+    ):
+        used = json.loads(row["input_json"])["target"]
+        if used["adapter"] == target["adapter"] and used["session_ref"] == target["session_ref"]:
+            raise VerifierNotIndependent(
+                "a session that verified this card cannot also do its work, and the other way round"
+            )
+
+
+def create_intent(
+    conn: sqlite3.Connection,
+    *,
+    task_id: str,
+    step_id: str,
+    decision_revision: int | None,
+    inputs: list[dict],
+    target: dict,
+    producer_intent: str | None,
+    created_by: str,
+    role_brief: dict | None = None,
+    inherit_producer_inputs: bool = False,
+) -> dict:
+    """Create an intent, or return the existing one when the same bundle was already submitted.
+
+    `role_brief` ({'role','sha256','text'}) is pinned: its hash joins the declared bundle, and the text is
+    copied into `role_briefs`, so the exact brief a session received can always be shown again.
+    """
+    step = conn.execute("SELECT task_id FROM steps WHERE step_id = ?", (step_id,)).fetchone()
+    if step is None or step["task_id"] != task_id:
+        raise NotFound(f"step {step_id} does not belong to task {task_id}")
+    if decision_revision is not None:
+        known = conn.execute(
+            "SELECT 1 FROM decisions WHERE task_id = ? AND revision = ?", (task_id, decision_revision)
+        ).fetchone()
+        if known is None:
+            raise InvalidInput(f"decision revision {decision_revision} does not exist on {task_id}")
+    if not target.get("adapter") or not target.get("session_ref"):
+        raise InvalidInput("target needs 'adapter' and 'session_ref'")
+    _require_independent_verifier(conn, task_id, step_id, target)
+    if producer_intent is not None:
+        producer_row = conn.execute(
+            "SELECT task_id FROM dispatch_intents WHERE intent_key = ?", (producer_intent,)
+        ).fetchone()
+        if producer_row is None:
+            raise NotFound(f"producer intent {producer_intent} not found")
+        if producer_row["task_id"] != task_id:
+            raise InvalidInput("the producer intent belongs to a different card")
+
+    bundle = {
+        "task_id": task_id,
+        "step_id": step_id,
+        "decision_revision": decision_revision,
+        "inputs": _validate_inputs(conn, task_id, inputs),
+        "target": _clean_target(target),
+        "producer_intent": producer_intent,
+    }
+    if inherit_producer_inputs:
+        if producer_intent is None:
+            raise InvalidInput("inherit_producer_inputs needs a producer_intent")
+        bundle["inherit_producer_inputs"] = True
+    if role_brief is not None:
+        bundle["role_brief_sha256"] = role_brief["sha256"]
+        conn.execute(
+            "INSERT OR IGNORE INTO role_briefs (sha256, role, text, created_at) VALUES (?, ?, ?, ?)",
+            (role_brief["sha256"], role_brief["role"], role_brief["text"], utc_now()),
+        )
+    canonical = _canonical(bundle)
+    digest = hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+    intent_key = f"I-{digest[:16]}"
+
+    existing = conn.execute("SELECT 1 FROM dispatch_intents WHERE intent_key = ?", (intent_key,)).fetchone()
+    if existing is None:
+        now = utc_now()
+        conn.execute(
+            "INSERT INTO dispatch_intents (intent_key, task_id, step_id, decision_revision, input_json, input_hash,"
+            " status, created_by, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, 'waiting', ?, ?, ?)",
+            (intent_key, task_id, step_id, decision_revision, canonical, digest, created_by, now, now),
+        )
+        try_release(conn, intent_key)
+    return {"intent_key": intent_key, "created": existing is None}
+
+
+def try_release(conn: sqlite3.Connection, intent_key: str) -> bool:
+    """Release a waiting intent when its inputs exist and its producer succeeded. Enqueues one attempt."""
+    intent = conn.execute("SELECT * FROM dispatch_intents WHERE intent_key = ?", (intent_key,)).fetchone()
+    if intent is None or intent["status"] != "waiting":
+        return False
+    bundle = json.loads(intent["input_json"])
+
+    producer = bundle["producer_intent"]
+    if producer is not None:
+        latest = conn.execute(
+            "SELECT state FROM attempts WHERE intent_key = ? ORDER BY number DESC LIMIT 1", (producer,)
+        ).fetchone()
+        if latest is None or latest["state"] != "succeeded":
+            return False  # failure or cancellation of the producer never satisfies the condition
+
+    resolved: list[dict] = []
+    for ref in bundle["inputs"]:
+        if "artifact_id" in ref:
+            resolved.append(ref)
+            continue
+        row = conn.execute(
+            "SELECT v.artifact_id, MAX(v.version) AS version FROM artifacts a JOIN artifact_versions v"
+            " ON v.artifact_id = a.artifact_id WHERE a.task_id = ? AND a.name = ? GROUP BY v.artifact_id",
+            (intent["task_id"], ref["artifact_name"]),
+        ).fetchone()
+        if row is None or row["artifact_id"] is None:
+            return False
+        resolved.append({"artifact_id": row["artifact_id"], "version": row["version"]})
+
+    if bundle.get("inherit_producer_inputs") and producer is not None:
+        # A verifier needs what the producer was given as well as what it produced (for example a baseline).
+        row = conn.execute("SELECT resolved_json FROM dispatch_intents WHERE intent_key = ?", (producer,)).fetchone()
+        for ref in json.loads(row["resolved_json"] or "[]") if row else []:
+            if ref not in resolved:
+                resolved.append(ref)
+
+    now = utc_now()
+    changed = conn.execute(
+        "UPDATE dispatch_intents SET status = 'ready', resolved_json = ?, updated_at = ?"
+        " WHERE intent_key = ? AND status = 'waiting'",
+        (_canonical(resolved), now, intent_key),
+    ).rowcount
+    if changed != 1:
+        return False
+    enqueue_attempt(conn, intent_key, created_by="board")
+    return True
+
+
+def release_waiting_for_task(conn: sqlite3.Connection, task_id: str) -> int:
+    keys = [r["intent_key"] for r in conn.execute(
+        "SELECT intent_key FROM dispatch_intents WHERE task_id = ? AND status = 'waiting'", (task_id,)
+    )]
+    return sum(1 for key in keys if try_release(conn, key))
+
+
+def enqueue_attempt(conn: sqlite3.Connection, intent_key: str, created_by: str) -> str:
+    number = conn.execute(
+        "SELECT COALESCE(MAX(number), 0) + 1 AS n FROM attempts WHERE intent_key = ?", (intent_key,)
+    ).fetchone()["n"]
+    now = utc_now()
+    cursor = conn.execute(
+        "INSERT INTO attempts (attempt_id, intent_key, number, state, request_id, created_by, created_at, updated_at)"
+        " VALUES ('', ?, ?, 'queued', '', ?, ?, ?)",
+        (intent_key, number, created_by, now, now),
+    )
+    attempt_id = f"AT-{cursor.lastrowid}"
+    conn.execute(
+        "UPDATE attempts SET attempt_id = ?, request_id = ? WHERE seq = ?",
+        (attempt_id, f"req-{attempt_id}", cursor.lastrowid),
+    )
+    _log(conn, attempt_id, None, "queued", {"number": number, "created_by": created_by})
+    return attempt_id
+
+
+def _log(conn: sqlite3.Connection, attempt_id: str, from_state: str | None, to_state: str, evidence: dict) -> None:
+    seq = conn.execute(
+        "SELECT COALESCE(MAX(seq), 0) + 1 AS n FROM attempt_events WHERE attempt_id = ?", (attempt_id,)
+    ).fetchone()["n"]
+    conn.execute(
+        "INSERT INTO attempt_events (attempt_id, seq, from_state, to_state, evidence_json, created_at)"
+        " VALUES (?, ?, ?, ?, ?, ?)",
+        (attempt_id, seq, from_state, to_state, _canonical(evidence), utc_now()),
+    )
+
+
+def transition(conn: sqlite3.Connection, attempt_id: str, to_state: str, evidence: dict) -> None:
+    """Compare-and-swap state change. The WHERE clause on the current state makes a stale writer a no-op error."""
+    row = conn.execute("SELECT state FROM attempts WHERE attempt_id = ?", (attempt_id,)).fetchone()
+    if row is None:
+        raise NotFound(f"attempt {attempt_id} not found")
+    current = row["state"]
+    check_transition(current, to_state)
+    clear_claim = to_state == "queued"
+    changed = conn.execute(
+        "UPDATE attempts SET state = ?, updated_at = ?,"
+        " claimed_by = CASE WHEN ? THEN NULL ELSE claimed_by END,"
+        " claimed_at = CASE WHEN ? THEN NULL ELSE claimed_at END"
+        " WHERE attempt_id = ? AND state = ?",
+        (to_state, utc_now(), clear_claim, clear_claim, attempt_id, current),
+    ).rowcount
+    if changed != 1:
+        raise InvalidTransition(f"attempt {attempt_id} changed concurrently")
+    _log(conn, attempt_id, current, to_state, evidence)
+
+
+def claim_next(conn: sqlite3.Connection, worker_id: str) -> dict | None:
+    """Atomically take the oldest queued attempt. Two workers can never both win the same row."""
+    row = conn.execute("SELECT attempt_id FROM attempts WHERE state = 'queued' ORDER BY seq LIMIT 1").fetchone()
+    if row is None:
+        return None
+    now = utc_now()
+    changed = conn.execute(
+        "UPDATE attempts SET state = 'claimed', claimed_by = ?, claimed_at = ?, updated_at = ?"
+        " WHERE attempt_id = ? AND state = 'queued'",
+        (worker_id, now, now, row["attempt_id"]),
+    ).rowcount
+    if changed != 1:
+        return None
+    _log(conn, row["attempt_id"], "queued", CLAIM_STATE, {"worker": worker_id})
+    return attempt_view(conn, row["attempt_id"])
+
+
+def resend(conn: sqlite3.Connection, intent_key: str, created_by: str, confirm_unknown: bool = False) -> dict:
+    """User-initiated new attempt with its own history. Never automatic, never while one is live."""
+    intent = conn.execute("SELECT * FROM dispatch_intents WHERE intent_key = ?", (intent_key,)).fetchone()
+    if intent is None:
+        raise NotFound(f"intent {intent_key} not found")
+    if intent["status"] in ("stale", "cancelled", "waiting"):
+        raise IntentNotResendable(f"intent is {intent['status']}; create a new intent from the current inputs")
+    latest = conn.execute(
+        "SELECT attempt_id, state FROM attempts WHERE intent_key = ? ORDER BY number DESC LIMIT 1", (intent_key,)
+    ).fetchone()
+    if latest is not None and latest["state"] in ACTIVE_STATES:
+        if latest["state"] == "unknown_sent" and confirm_unknown:
+            transition(
+                conn, latest["attempt_id"], "cancelled",
+                {"reason": "superseded_by_user", "delivery": "unknown", "by": created_by},
+            )
+        else:
+            raise AttemptActive(f"attempt {latest['attempt_id']} is {latest['state']}")
+    elif latest is not None and latest["state"] == "succeeded":
+        raise IntentNotResendable("the latest attempt already succeeded")
+    if intent["status"] == "blocked":
+        conn.execute(
+            "UPDATE dispatch_intents SET status = 'ready', status_reason = NULL, updated_at = ? WHERE intent_key = ?",
+            (utc_now(), intent_key),
+        )
+    attempt_id = enqueue_attempt(conn, intent_key, created_by=created_by)
+    return {"attempt_id": attempt_id, "intent_key": intent_key}
+
+
+def attempt_view(conn: sqlite3.Connection, attempt_id: str) -> dict:
+    row = conn.execute(
+        "SELECT a.*, i.task_id, i.step_id, i.decision_revision, i.status AS intent_status, i.input_json,"
+        " i.resolved_json FROM attempts a JOIN dispatch_intents i ON i.intent_key = a.intent_key"
+        " WHERE a.attempt_id = ?",
+        (attempt_id,),
+    ).fetchone()
+    if row is None:
+        raise NotFound(f"attempt {attempt_id} not found")
+    bundle = json.loads(row["input_json"])
+    events = [
+        {
+            "from": e["from_state"],
+            "to": e["to_state"],
+            "evidence": json.loads(e["evidence_json"]),
+            "at": e["created_at"],
+        }
+        for e in conn.execute("SELECT * FROM attempt_events WHERE attempt_id = ? ORDER BY seq", (attempt_id,))
+    ]
+    display = DISPLAY[row["state"]]
+    return {
+        "attempt_id": row["attempt_id"],
+        "intent_key": row["intent_key"],
+        "number": row["number"],
+        "state": row["state"],
+        "label": display.label,
+        "primary_action": display.primary_action,
+        "can_resend": display.can_resend,
+        "request_id": row["request_id"],
+        "claimed_by": row["claimed_by"],
+        "claimed_at": row["claimed_at"],
+        "task_id": row["task_id"],
+        "step_id": row["step_id"],
+        "decision_revision": row["decision_revision"],
+        "intent_status": row["intent_status"],
+        "target": bundle["target"],
+        "role_brief_sha256": bundle.get("role_brief_sha256"),
+        "resolved_inputs": json.loads(row["resolved_json"]) if row["resolved_json"] else [],
+        "events": events,
+    }
+
+
+def intent_view(conn: sqlite3.Connection, intent_key: str) -> dict:
+    intent = conn.execute("SELECT * FROM dispatch_intents WHERE intent_key = ?", (intent_key,)).fetchone()
+    if intent is None:
+        raise NotFound(f"intent {intent_key} not found")
+    attempts = [
+        attempt_view(conn, r["attempt_id"])
+        for r in conn.execute("SELECT attempt_id FROM attempts WHERE intent_key = ? ORDER BY number", (intent_key,))
+    ]
+    return {
+        "intent_key": intent_key,
+        "task_id": intent["task_id"],
+        "step_id": intent["step_id"],
+        "status": intent["status"],
+        "status_reason": intent["status_reason"],
+        "attempts": attempts,
+    }
+
+
+def mark_intent(conn: sqlite3.Connection, intent_key: str, status: str, reason: str) -> None:
+    conn.execute(
+        "UPDATE dispatch_intents SET status = ?, status_reason = ?, updated_at = ? WHERE intent_key = ?",
+        (status, reason, utc_now(), intent_key),
+    )
+
+
+__all__ = [
+    "AttemptActive",
+    "IntentNotResendable",
+    "InvalidTransition",
+    "attempt_view",
+    "claim_next",
+    "create_intent",
+    "enqueue_attempt",
+    "intent_view",
+    "latest_decision_revision",
+    "mark_intent",
+    "record_decision",
+    "release_waiting_for_task",
+    "resend",
+    "transition",
+    "try_release",
+]

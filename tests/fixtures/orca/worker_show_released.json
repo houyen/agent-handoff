@@ -1,0 +1,15 @@
+{
+ "ok": true,
+ "result": {
+  "dispatchId": "ctx_fake0001",
+  "taskId": "task_fake0001",
+  "runId": "run_fake0001",
+  "state": "succeeded",
+  "stage": "settled",
+  "liveness": "exited",
+  "terminal": "term_fake0001",
+  "terminalState": "released",
+  "workspace": "ws-fake::/fake/path",
+  "waitingOnHuman": "unknown"
+ }
+}

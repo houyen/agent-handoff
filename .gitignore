@@ -1,0 +1,70 @@
+# agent-handoff .gitignore
+# Only the product code is tracked: src/, tests/, roles/. Everything personal, generated or private stays out,
+# so the history of this repo can be made public later without cleaning anything.
+
+# ---- personal documentation and agent instructions (Vietnamese notes, plans, research, checkpoints) ----
+# README.md is NOT ignored: it is the public README.
+docs/
+AGENTS.md
+CLAUDE.md
+GEMINI.md
+NOTES*.md
+*.private.md
+
+# ---- personal tooling: agent harness, hooks, editor and agent configs, local CI wiring ----
+harness/
+.claude/
+.codex/
+.agent/
+.agents/
+.gemini/
+.opencode/
+.cursor/
+.kiro/
+.orca/
+.rtk/
+.github/
+.pre-commit-config.yaml
+.vscode/
+.idea/
+.DS_Store
+
+# ---- machine-specific paths, local data and scratch (never commit a board, its blobs or a backup) ----
+.agent-handoff/
+agent-handoff-home/
+agent-handoff-backup*/
+agent-handoff-demo-*/
+agent-handoff-live-*/
+agent-handoff-m5-*/
+scratch/
+scratchpad/
+tmp/
+*.sqlite3
+*.sqlite3-wal
+*.sqlite3-shm
+*.bundle
+restore-report.json
+service.json
+
+# ---- secrets (the global rule: never stage these) ----
+.env
+.env.*
+*.pem
+*.key
+*.crt
+service-account*.json
+*credential*
+*.token
+*secret*
+
+# ---- Python ----
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+build/
+dist/

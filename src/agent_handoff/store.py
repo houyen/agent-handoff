@@ -1,0 +1,101 @@
+"""SQLite storage: connection, migrations, transactions and the idempotency ledger."""
+
+from __future__ import annotations
+
+import json
+import sqlite3
+from contextlib import contextmanager
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Callable, Iterator
+
+from .errors import EventConflict
+
+SCHEMA_VERSION = 4
+SCHEMA_PATH = Path(__file__).with_name("schema.sql")  # version 1 baseline
+MIGRATIONS_DIR = Path(__file__).with_name("migrations")  # NNN_name.sql, applied in order above version 1
+
+
+def utc_now() -> str:
+    return datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+
+class Store:
+    """Owns the database file and the content-addressed blob directory under one home folder."""
+
+    def __init__(self, home: Path | str, shared_across_threads: bool = False):
+        self.home = Path(home).expanduser().resolve()
+        self.db_path = self.home / "board.sqlite3"
+        self.blob_dir = self.home / "blobs"
+        self.tmp_dir = self.home / "tmp"
+        for directory in (self.home, self.blob_dir, self.tmp_dir):
+            directory.mkdir(parents=True, exist_ok=True)
+        # isolation_level=None: transactions are explicit (BEGIN IMMEDIATE) in `transaction()`.
+        # The service shares one connection across handler threads and serializes calls with its own lock.
+        self._conn = sqlite3.connect(
+            self.db_path, isolation_level=None, timeout=5.0, check_same_thread=not shared_across_threads
+        )
+        self._conn.row_factory = sqlite3.Row
+        self._conn.execute("PRAGMA journal_mode=WAL")
+        self._conn.execute("PRAGMA foreign_keys=ON")
+        self._conn.execute("PRAGMA busy_timeout=5000")
+        self._migrate()
+
+    def close(self) -> None:
+        self._conn.close()
+
+    @property
+    def conn(self) -> sqlite3.Connection:
+        return self._conn
+
+    def _migrate(self) -> None:
+        current = self._conn.execute("PRAGMA user_version").fetchone()[0]
+        if current > SCHEMA_VERSION:
+            raise RuntimeError(
+                f"database schema version {current} is newer than this code supports ({SCHEMA_VERSION})"
+            )
+        if current == 0:
+            self._conn.executescript(SCHEMA_PATH.read_text(encoding="utf-8"))
+            self._conn.execute("PRAGMA user_version=1")
+            current = 1
+        for path in sorted(MIGRATIONS_DIR.glob("[0-9][0-9][0-9]_*.sql")):
+            version = int(path.name[:3])
+            if version <= current:
+                continue
+            # One script = one transaction: the DDL and the version bump commit together or not at all.
+            script = f"BEGIN;\n{path.read_text(encoding='utf-8')}\nPRAGMA user_version={version};\nCOMMIT;"
+            self._conn.executescript(script)
+            current = version
+
+    @contextmanager
+    def transaction(self) -> Iterator[sqlite3.Connection]:
+        """Write transaction. BEGIN IMMEDIATE takes the write lock up front, so check-then-insert is safe."""
+        self._conn.execute("BEGIN IMMEDIATE")
+        try:
+            yield self._conn
+        except BaseException:
+            self._conn.execute("ROLLBACK")
+            raise
+        else:
+            self._conn.execute("COMMIT")
+
+    def run_idempotent(self, event_id: str | None, kind: str, operation: Callable[[], dict]) -> dict:
+        """Run `operation` inside one transaction. A repeated event id returns the first stored result."""
+        with self.transaction() as conn:
+            if event_id is not None:
+                row = conn.execute(
+                    "SELECT kind, result_json FROM events WHERE event_id = ?", (event_id,)
+                ).fetchone()
+                if row is not None:
+                    if row["kind"] != kind:
+                        raise EventConflict(
+                            f"event id {event_id!r} was already used for {row['kind']!r}, not {kind!r}"
+                        )
+                    return json.loads(row["result_json"])
+            result = operation()
+            if event_id is not None:
+                conn.execute(
+                    "INSERT INTO events (event_id, kind, result_json, created_at) VALUES (?, ?, ?, ?)",
+                    (event_id, kind, json.dumps(result, sort_keys=True), utc_now()),
+                )
+            return result

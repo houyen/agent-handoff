@@ -1,0 +1,20 @@
+{
+ "ok": true,
+ "result": {
+  "messages": [
+   {
+    "id": "msg_fake0001",
+    "type": "worker_done",
+    "from": "term_fake0001",
+    "to": "run:run_fake0001",
+    "subject": "fixture report",
+    "handled": true,
+    "body": "Fixture body. Evidence line: abc123  README.md.",
+    "payload": {
+     "taskId": "task_fake0001",
+     "dispatchId": "ctx_fake0001"
+    }
+   }
+  ]
+ }
+}

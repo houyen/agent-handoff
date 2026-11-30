@@ -1,0 +1,21 @@
+{
+ "ok": true,
+ "result": {
+  "messages": [
+   {
+    "id": "msg_fake0002",
+    "type": "escalation",
+    "from": "term_fake0001",
+    "to": "run:run_fake0001",
+    "subject": "worker stopped",
+    "handled": false,
+    "body": "stopReason: exited",
+    "payload": {
+     "taskId": "task_fake0001",
+     "dispatchId": "ctx_fake0001",
+     "stopReason": "exited"
+    }
+   }
+  ]
+ }
+}

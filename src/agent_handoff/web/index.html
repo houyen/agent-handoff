@@ -1,0 +1,25 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>agent-handoff</title>
+  <link rel="stylesheet" href="/style.css">
+  <script src="/app.js" defer></script>
+</head>
+<body>
+  <a class="skip-link" href="#board">Skip to board</a>
+  <header class="topbar">
+    <h1>agent-handoff</h1>
+    <label>Repository <select id="repo"><option value="">All repos</option></select></label>
+    <button id="needs" type="button" aria-pressed="false">Needs me <span id="needs-count">0</span></button>
+    <label>Search <input id="search" type="search" placeholder="Search cards"></label>
+  </header>
+  <p id="auth-message" class="notice" hidden></p>
+  <div id="live" class="live" role="status" aria-live="polite"></div>
+  <main id="main" class="workspace">
+    <section id="board" class="board" aria-label="Kanban board" tabindex="-1"></section>
+    <aside id="detail" class="detail" hidden></aside>
+  </main>
+</body>
+</html>

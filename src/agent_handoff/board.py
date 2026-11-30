@@ -1,0 +1,736 @@
+"""Board facade: the only entry point for reads and writes. A future local service wraps this class."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import secrets
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+
+from . import intents, repos
+from .roles import RoleBriefs
+from .attempts import ACTIVE_STATES
+from .blobs import list_blob_hashes, store_blob, verify_blob
+from .errors import ArtifactMissing, ChecksumMismatch, InputChanged, InvalidInput, NotFound, RevisionConflict
+from .store import Store, utc_now
+
+ROLES = ("planner", "researcher", "implementer", "verifier", "recorder", "user")
+ARTIFACT_KINDS = ("plan", "research_note", "data_file", "diff", "verdict", "doc_update")
+ACCEPTANCE_CHECKS = ("machine", "human")
+
+
+def _validate_acceptance(acceptance: list[dict] | None) -> list[dict]:
+    items = acceptance or []
+    for item in items:
+        if not isinstance(item, dict) or not isinstance(item.get("text"), str) or not item["text"].strip():
+            raise InvalidInput("each acceptance item needs a non-empty 'text'")
+        if item.get("check") not in ACCEPTANCE_CHECKS:
+            raise InvalidInput(f"acceptance 'check' must be one of {ACCEPTANCE_CHECKS}")
+    return items
+
+
+def _validate_anchors(anchors: list[dict]) -> list[dict]:
+    clean = []
+    for anchor in anchors:
+        if not isinstance(anchor, dict) or not anchor or not all(
+            isinstance(k, str) and isinstance(v, str) for k, v in anchor.items()
+        ):
+            raise InvalidInput("each anchor must be a non-empty mapping of text to text, for example {'page': '47'}")
+        clean.append(dict(sorted(anchor.items())))
+    return clean
+
+
+class Board:
+    def __init__(self, home: Path | str, shared_across_threads: bool = False, roles_dir: Path | str | None = None):
+        self.store = Store(home, shared_across_threads=shared_across_threads)
+        self.briefs = RoleBriefs(roles_dir)
+
+    def close(self) -> None:
+        self.store.close()
+
+    # ---- repos ----------------------------------------------------------------------------
+
+    def register_repo(self, path: Path | str) -> dict:
+        ref = repos.resolve_repo(self.store, path)
+        return {"repo_id": ref.repo_id, "kind": ref.kind, "display_name": ref.display_name}
+
+    # ---- tasks ----------------------------------------------------------------------------
+
+    def create_task(self, repo_path: Path | str, title: str, event_id: str | None = None) -> dict:
+        if not title.strip():
+            raise InvalidInput("title must not be empty")
+        ref = repos.resolve_repo(self.store, repo_path)  # own transaction: must run before ours
+
+        def operation() -> dict:
+            conn = self.store.conn
+            now = utc_now()
+            cursor = conn.execute(
+                "INSERT INTO tasks (task_id, repo_id, title, created_at, updated_at) VALUES ('', ?, ?, ?, ?)",
+                (ref.repo_id, title.strip(), now, now),
+            )
+            task_id = f"T-{cursor.lastrowid}"
+            conn.execute("UPDATE tasks SET task_id = ? WHERE seq = ?", (task_id, cursor.lastrowid))
+            return {"task_id": task_id, "repo_id": ref.repo_id, "title": title.strip(), "status": "ready"}
+
+        return self.store.run_idempotent(event_id, "task.create", operation)
+
+    def add_step(
+        self,
+        task_id: str,
+        title: str,
+        role: str,
+        acceptance: list[dict] | None = None,
+        max_loops: int = 2,
+    ) -> dict:
+        if role not in ROLES:
+            raise InvalidInput(f"role must be one of {ROLES}")
+        if max_loops < 0:
+            raise InvalidInput("max_loops must be >= 0")
+        items = _validate_acceptance(acceptance)
+        with self.store.transaction() as conn:
+            self._require_task(task_id)
+            position = conn.execute(
+                "SELECT COALESCE(MAX(position), 0) + 1 FROM steps WHERE task_id = ?", (task_id,)
+            ).fetchone()[0]
+            step_id = f"{task_id}.S{position}"
+            conn.execute(
+                "INSERT INTO steps (step_id, task_id, position, title, role, acceptance_json, max_loops, created_at)"
+                " VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                (step_id, task_id, position, title.strip(), role, json.dumps(items), max_loops, utc_now()),
+            )
+            self._touch_task(task_id)
+        return {"step_id": step_id, "position": position, "role": role}
+
+    def bind_session(self, task_id: str, adapter: str, session_ref: str) -> dict:
+        """Link a task to a session. Repeating the same binding returns the same row."""
+        if not adapter.strip() or not session_ref.strip():
+            raise InvalidInput("adapter and session_ref must not be empty")
+        with self.store.transaction() as conn:
+            task = self._require_task(task_id)
+            conn.execute(
+                "INSERT OR IGNORE INTO session_bindings (task_id, adapter, session_ref, repo_id, created_at)"
+                " VALUES (?, ?, ?, ?, ?)",
+                (task_id, adapter, session_ref, task["repo_id"], utc_now()),
+            )
+            row = conn.execute(
+                "SELECT binding_id FROM session_bindings WHERE task_id = ? AND adapter = ? AND session_ref = ?",
+                (task_id, adapter, session_ref),
+            ).fetchone()
+        return {"binding_id": row["binding_id"], "task_id": task_id, "adapter": adapter, "session_ref": session_ref}
+
+    def get_task(self, task_id: str) -> dict:
+        conn = self.store.conn
+        task = self._require_task(task_id)
+        steps = [
+            {
+                "step_id": r["step_id"],
+                "position": r["position"],
+                "title": r["title"],
+                "role": r["role"],
+                "acceptance": json.loads(r["acceptance_json"]),
+                "max_loops": r["max_loops"],
+            }
+            for r in conn.execute("SELECT * FROM steps WHERE task_id = ? ORDER BY position", (task_id,))
+        ]
+        artifacts = [
+            {
+                "artifact_id": r["artifact_id"],
+                "name": r["name"],
+                "kind": r["kind"],
+                "latest_version": r["latest_version"],
+            }
+            for r in conn.execute(
+                "SELECT a.artifact_id, a.name, a.kind, MAX(v.version) AS latest_version FROM artifacts a"
+                " JOIN artifact_versions v ON v.artifact_id = a.artifact_id WHERE a.task_id = ?"
+                " GROUP BY a.artifact_id ORDER BY a.seq",
+                (task_id,),
+            )
+        ]
+        sessions = [
+            {"adapter": r["adapter"], "session_ref": r["session_ref"]}
+            for r in conn.execute(
+                "SELECT adapter, session_ref FROM session_bindings WHERE task_id = ? ORDER BY binding_id", (task_id,)
+            )
+        ]
+        return {
+            "task_id": task["task_id"],
+            "repo_id": task["repo_id"],
+            "title": task["title"],
+            "status": task["status"],
+            "revision": task["revision"],
+            "steps": steps,
+            "artifacts": artifacts,
+            "sessions": sessions,
+        }
+
+    # ---- artifacts ------------------------------------------------------------------------
+
+    def add_artifact(
+        self,
+        task_id: str,
+        source_path: Path | str,
+        kind: str,
+        name: str | None = None,
+        created_by: str = "unknown",
+        event_id: str | None = None,
+        anchors: list[dict] | None = None,
+    ) -> dict:
+        """Store a file as an immutable artifact version.
+
+        Order matters: the blob is fully written before any database row refers to it, so a card never
+        reports a result while the file is still being copied.
+        """
+        if kind not in ARTIFACT_KINDS:
+            raise InvalidInput(f"kind must be one of {ARTIFACT_KINDS}")
+        self._require_task(task_id)
+        source = Path(source_path).expanduser().resolve()
+        artifact_name = (name or source.name).strip()
+        if not artifact_name:
+            raise InvalidInput("artifact name must not be empty")
+        blob = store_blob(self.store, source)
+        origin = repos.find_checkout_containing(self.store, source)
+        anchors_json = json.dumps(_validate_anchors(anchors)) if anchors else None
+
+        def operation() -> dict:
+            conn = self.store.conn
+            now = utc_now()
+            row = conn.execute(
+                "SELECT artifact_id FROM artifacts WHERE task_id = ? AND name = ?", (task_id, artifact_name)
+            ).fetchone()
+            if row is None:
+                cursor = conn.execute(
+                    "INSERT INTO artifacts (artifact_id, task_id, name, kind, created_at) VALUES ('', ?, ?, ?, ?)",
+                    (task_id, artifact_name, kind, now),
+                )
+                artifact_id = f"A-{cursor.lastrowid}"
+                conn.execute("UPDATE artifacts SET artifact_id = ? WHERE seq = ?", (artifact_id, cursor.lastrowid))
+            else:
+                artifact_id = row["artifact_id"]
+
+            latest = conn.execute(
+                "SELECT version, sha256 FROM artifact_versions WHERE artifact_id = ? ORDER BY version DESC LIMIT 1",
+                (artifact_id,),
+            ).fetchone()
+            if latest is not None and latest["sha256"] == blob.sha256:
+                version = latest["version"]  # same content again: no new version
+            else:
+                version = (latest["version"] + 1) if latest is not None else 1
+                conn.execute(
+                    "INSERT INTO artifact_versions (artifact_id, version, sha256, size_bytes, source_repo_id,"
+                    " source_relpath, created_by, created_at, anchors_json) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    (
+                        artifact_id,
+                        version,
+                        blob.sha256,
+                        blob.size_bytes,
+                        origin[0] if origin else None,
+                        origin[1] if origin else None,
+                        created_by,
+                        now,
+                        anchors_json,
+                    ),
+                )
+                self._touch_task(task_id)
+            intents.release_waiting_for_task(conn, task_id)  # a waiting step may now have its input
+            return {
+                "artifact_id": artifact_id,
+                "version": version,
+                "sha256": blob.sha256,
+                "size_bytes": blob.size_bytes,
+            }
+
+        return self.store.run_idempotent(event_id, "artifact.add", operation)
+
+    def open_artifact(self, artifact_id: str, version: int | None = None) -> dict:
+        """Return the verified blob path. Raises ArtifactMissing or ChecksumMismatch instead of guessing."""
+        conn = self.store.conn
+        if version is None:
+            row = conn.execute(
+                "SELECT * FROM artifact_versions WHERE artifact_id = ? ORDER BY version DESC LIMIT 1",
+                (artifact_id,),
+            ).fetchone()
+        else:
+            row = conn.execute(
+                "SELECT * FROM artifact_versions WHERE artifact_id = ? AND version = ?", (artifact_id, version)
+            ).fetchone()
+        if row is None:
+            raise NotFound(f"artifact {artifact_id} version {version or 'latest'} not found")
+        path = verify_blob(self.store, row["sha256"])
+        return {
+            "artifact_id": artifact_id,
+            "version": row["version"],
+            "path": str(path),
+            "sha256": row["sha256"],
+            "size_bytes": row["size_bytes"],
+        }
+
+    def export_artifact(self, artifact_id: str, version: int, dest_dir: Path | str) -> dict:
+        """Copy a verified artifact version into `dest_dir` under its own name (never the hash).
+
+        A session works on this named copy, so identical contents under different cards or names cannot be
+        mixed up, and the session never has to browse the shared blob store.
+        """
+        opened = self.open_artifact(artifact_id, version=version)
+        name = Path(self.store.conn.execute(
+            "SELECT name FROM artifacts WHERE artifact_id = ?", (artifact_id,)).fetchone()["name"]).name
+        if not name or name in (".", ".."):
+            raise InvalidInput("artifact has no usable file name")
+        directory = Path(dest_dir).expanduser()
+        directory.mkdir(parents=True, exist_ok=True)
+        out = directory / name
+        if out.exists():
+            raise InvalidInput(f"{out.name} already exists in the destination")
+        out.write_bytes(Path(opened["path"]).read_bytes())
+        out.chmod(0o444)
+        return {"path": str(out), "name": name, "artifact_id": artifact_id, "version": opened["version"],
+                "sha256": opened["sha256"]}
+
+    def artifact_name(self, artifact_id: str) -> str | None:
+        row = self.store.conn.execute("SELECT name FROM artifacts WHERE artifact_id = ?", (artifact_id,)).fetchone()
+        return row["name"] if row else None
+
+    def unreferenced_blobs(self) -> set[str]:
+        """Blob files no artifact version points to (left by a crash between copy and commit)."""
+        referenced = {r["sha256"] for r in self.store.conn.execute("SELECT sha256 FROM artifact_versions")}
+        return list_blob_hashes(self.store) - referenced
+
+    # ---- internals ------------------------------------------------------------------------
+
+    def _require_task(self, task_id: str):
+        row = self.store.conn.execute("SELECT * FROM tasks WHERE task_id = ?", (task_id,)).fetchone()
+        if row is None:
+            raise NotFound(f"task {task_id} not found")
+        return row
+
+    def _touch_task(self, task_id: str) -> None:
+        self.store.conn.execute(
+            "UPDATE tasks SET revision = revision + 1, updated_at = ? WHERE task_id = ?", (utc_now(), task_id)
+        )
+
+    # ---- decisions, intents, attempts (milestone 3) ---------------------------------------
+
+    def record_decision(
+        self,
+        task_id: str,
+        text: str,
+        created_by: str = "user",
+        event_id: str | None = None,
+        expected_revision: int | None = None,
+        viewed_artifacts: list[dict] | None = None,
+    ) -> dict:
+        def operation() -> dict:
+            self._require_task(task_id)
+            self._check_view(task_id, expected_revision, viewed_artifacts)
+            result = intents.record_decision(self.store.conn, task_id, text, created_by)
+            self._touch_task(task_id)
+            return result
+
+        return self.store.run_idempotent(event_id, "decision.record", operation)
+
+    def submit_intent(
+        self,
+        task_id: str,
+        step_id: str,
+        target: dict,
+        inputs: list[dict] | None = None,
+        decision_revision: int | None = None,
+        producer_intent: str | None = None,
+        created_by: str = "user",
+        event_id: str | None = None,
+        inherit_producer_inputs: bool = False,
+    ) -> dict:
+        """Register what to send and to whom. The same bundle always maps to the same intent key."""
+
+        def operation() -> dict:
+            self._require_task(task_id)
+            created = intents.create_intent(
+                self.store.conn,
+                task_id=task_id,
+                step_id=step_id,
+                decision_revision=decision_revision,
+                inputs=inputs or [],
+                target=target,
+                producer_intent=producer_intent,
+                created_by=created_by,
+                role_brief=self._brief_for_step(step_id),
+                inherit_producer_inputs=inherit_producer_inputs,
+            )
+            view = intents.intent_view(self.store.conn, created["intent_key"])
+            return {
+                "intent_key": created["intent_key"],
+                "created": created["created"],
+                "status": view["status"],
+                "attempt_ids": [a["attempt_id"] for a in view["attempts"]],
+            }
+
+        return self.store.run_idempotent(event_id, "intent.submit", operation)
+
+    def decide_and_dispatch(
+        self,
+        task_id: str,
+        step_id: str,
+        decision_text: str,
+        target: dict,
+        event_id: str,
+        inputs: list[dict] | None = None,
+        producer_intent: str | None = None,
+        created_by: str = "user",
+        expected_revision: int | None = None,
+        viewed_artifacts: list[dict] | None = None,
+    ) -> dict:
+        """Save the decision and the delivery request in ONE transaction.
+
+        `event_id` is the id of the user's click and is required: pressing the button twice repeats the
+        same id, so the second press returns the first result instead of creating another decision.
+        """
+
+        def operation() -> dict:
+            self._require_task(task_id)
+            self._check_view(task_id, expected_revision, viewed_artifacts)
+            conn = self.store.conn
+            decision = intents.record_decision(conn, task_id, decision_text, created_by)
+            self._touch_task(task_id)
+            created = intents.create_intent(
+                conn,
+                task_id=task_id,
+                step_id=step_id,
+                decision_revision=decision["revision"],
+                inputs=inputs or [],
+                target=target,
+                producer_intent=producer_intent,
+                created_by=created_by,
+                role_brief=self._brief_for_step(step_id),
+            )
+            view = intents.intent_view(conn, created["intent_key"])
+            return {
+                "decision_revision": decision["revision"],
+                "intent_key": created["intent_key"],
+                "status": view["status"],
+                "attempt_ids": [a["attempt_id"] for a in view["attempts"]],
+            }
+
+        return self.store.run_idempotent(event_id, "decision.dispatch", operation)
+
+    def get_intent(self, intent_key: str) -> dict:
+        return intents.intent_view(self.store.conn, intent_key)
+
+    def get_attempt(self, attempt_id: str) -> dict:
+        return intents.attempt_view(self.store.conn, attempt_id)
+
+    def evaluate_waiting(self) -> int:
+        """Release every waiting intent whose condition is now met. Plain code, no model call."""
+        with self.store.transaction() as conn:
+            keys = [r["intent_key"] for r in conn.execute(
+                "SELECT intent_key FROM dispatch_intents WHERE status = 'waiting'"
+            )]
+            return sum(1 for key in keys if intents.try_release(conn, key))
+
+    def claim_next(self, worker_id: str) -> dict | None:
+        with self.store.transaction() as conn:
+            row = conn.execute("SELECT value FROM settings WHERE key = 'dispatch_enabled'").fetchone()
+            if row is not None and row["value"] != "1":
+                return None  # checked inside the claim's own transaction: a pause cannot be raced
+            return intents.claim_next(conn, worker_id)
+
+    def transition_attempt(self, attempt_id: str, to_state: str, evidence: dict) -> dict:
+        with self.store.transaction() as conn:
+            intents.transition(conn, attempt_id, to_state, evidence)
+            view = intents.attempt_view(conn, attempt_id)
+            if to_state == "succeeded":
+                intents.release_waiting_for_task(conn, view["task_id"])
+            return view
+
+    def complete_attempt(self, attempt_id: str, outcome: str, evidence: dict) -> dict:
+        """Record the outcome reported by the session (for example a worker_done report)."""
+        if outcome not in ("succeeded", "failed"):
+            raise InvalidInput("outcome must be 'succeeded' or 'failed'")
+        return self.transition_attempt(attempt_id, outcome, evidence)
+
+    def resend(self, intent_key: str, created_by: str = "user", confirm_unknown: bool = False, event_id: str | None = None) -> dict:
+        def operation() -> dict:
+            return intents.resend(self.store.conn, intent_key, created_by, confirm_unknown=confirm_unknown)
+
+        return self.store.run_idempotent(event_id, "intent.resend", operation)
+
+    def attempts_in_states(self, states: tuple[str, ...], older_than_seconds: float | None = None) -> list[dict]:
+        marks = ",".join("?" for _ in states)
+        rows = self.store.conn.execute(
+            f"SELECT attempt_id, state, updated_at FROM attempts WHERE state IN ({marks}) ORDER BY seq", states
+        ).fetchall()
+        views = []
+        for row in rows:
+            if older_than_seconds is not None and row["state"] == "claimed":
+                age = (datetime.now(timezone.utc) - datetime.fromisoformat(row["updated_at"])).total_seconds()
+                if age < older_than_seconds:
+                    continue
+            views.append(intents.attempt_view(self.store.conn, row["attempt_id"]))
+        return views
+
+    def check_attempt_inputs(self, attempt_id: str) -> dict:
+        """Verify, right before sending, that the inputs are still the ones the user decided on."""
+        view = intents.attempt_view(self.store.conn, attempt_id)
+        if view["decision_revision"] is not None:
+            latest = intents.latest_decision_revision(self.store.conn, view["task_id"])
+            if latest != view["decision_revision"]:
+                return {"ok": False, "kind": "stale", "code": "stale_input",
+                        "reason": f"decision {view['decision_revision']} was superseded by {latest}"}
+        for ref in view["resolved_inputs"]:
+            row = self.store.conn.execute(
+                "SELECT sha256 FROM artifact_versions WHERE artifact_id = ? AND version = ?",
+                (ref["artifact_id"], ref["version"]),
+            ).fetchone()
+            if row is None:
+                return {"ok": False, "kind": "blocked", "code": "input_missing", "reason": "artifact version is not recorded"}
+            try:
+                verify_blob(self.store, row["sha256"])
+            except ArtifactMissing:
+                return {"ok": False, "kind": "blocked", "code": "input_missing", "reason": "artifact file is missing"}
+            except ChecksumMismatch:
+                return {"ok": False, "kind": "blocked", "code": "input_corrupt", "reason": "artifact content changed"}
+        return {"ok": True}
+
+    def reject_attempt_inputs(self, attempt_id: str, check: dict) -> dict:
+        """Close an attempt whose inputs are no longer valid. Nothing was sent to any session."""
+        evidence = {"code": check["code"], "reason": check["reason"], "delivered": "no"}
+        with self.store.transaction() as conn:
+            view = intents.attempt_view(conn, attempt_id)
+            if check["kind"] == "stale":
+                intents.transition(conn, attempt_id, "cancelled", evidence)
+                intents.mark_intent(conn, view["intent_key"], "stale", check["reason"])
+            else:
+                intents.transition(conn, attempt_id, "failed", evidence)
+                intents.mark_intent(conn, view["intent_key"], "blocked", check["reason"])
+            return intents.attempt_view(conn, attempt_id)
+
+    def attempt_context(self, attempt_id: str) -> dict:
+        """Everything a prompt for this attempt needs: task, step, decision text and pinned input versions."""
+        view = intents.attempt_view(self.store.conn, attempt_id)
+        conn = self.store.conn
+        task = self._require_task(view["task_id"])
+        step = conn.execute("SELECT * FROM steps WHERE step_id = ?", (view["step_id"],)).fetchone()
+        decision = None
+        if view["decision_revision"] is not None:
+            row = conn.execute(
+                "SELECT revision, text FROM decisions WHERE task_id = ? AND revision = ?",
+                (view["task_id"], view["decision_revision"]),
+            ).fetchone()
+            decision = {"revision": row["revision"], "text": row["text"]} if row else None
+        return {
+            "task_id": task["task_id"],
+            "task_title": task["title"],
+            "step": {
+                "position": step["position"],
+                "title": step["title"],
+                "role": step["role"],
+                "acceptance": json.loads(step["acceptance_json"]),
+            },
+            "decision": decision,
+            "inputs": view["resolved_inputs"],
+        }
+
+    def _check_view(self, task_id: str, expected_revision: int | None, viewed: list[dict] | None) -> None:
+        """Refuse a write made from a stale view. Artifact changes are reported before the bare revision."""
+        conn = self.store.conn
+        changed = []
+        for ref in viewed or []:
+            row = conn.execute(
+                "SELECT MAX(v.version) AS current FROM artifact_versions v JOIN artifacts a"
+                " ON a.artifact_id = v.artifact_id WHERE a.task_id = ? AND v.artifact_id = ?",
+                (task_id, ref.get("artifact_id")),
+            ).fetchone()
+            if row is None or row["current"] is None:
+                raise InvalidInput(f"artifact {ref.get('artifact_id')} is not on task {task_id}")
+            if row["current"] > int(ref.get("version", 0)):
+                changed.append(
+                    {"artifact_id": ref["artifact_id"], "viewed_version": int(ref["version"]), "current_version": row["current"]}
+                )
+        if changed:
+            raise InputChanged("an artifact has a newer version than the one you reviewed", {"changed": changed})
+        if expected_revision is not None:
+            current = conn.execute("SELECT revision FROM tasks WHERE task_id = ?", (task_id,)).fetchone()["revision"]
+            if current != expected_revision:
+                raise RevisionConflict("the card changed after you loaded it", {"current_revision": current})
+
+    # ---- comments and capabilities (milestone 2) ------------------------------------------
+
+    def add_comment(
+        self, task_id: str, body: str, author: str, author_kind: str = "user", event_id: str | None = None
+    ) -> dict:
+        """Store a comment. A comment never starts anything: no intent, no attempt, no revision bump."""
+        if author_kind not in ("user", "agent", "system"):
+            raise InvalidInput("author_kind must be user, agent or system")
+        text = body.strip()
+        if not text or len(text) > 10000:
+            raise InvalidInput("comment must be 1 to 10000 characters")
+        if not author.strip() or len(author) > 80:
+            raise InvalidInput("author must be 1 to 80 characters")
+
+        def operation() -> dict:
+            self._require_task(task_id)
+            cursor = self.store.conn.execute(
+                "INSERT INTO comments (task_id, author, author_kind, body, created_at) VALUES (?, ?, ?, ?, ?)",
+                (task_id, author.strip(), author_kind, text, utc_now()),
+            )
+            return {"comment_id": cursor.lastrowid}
+
+        return self.store.run_idempotent(event_id, "comment.add", operation)
+
+    def issue_capability(
+        self, task_id: str, scope: str, attempt_id: str | None = None, label: str = "", ttl_seconds: int = 3600
+    ) -> str:
+        """Create a narrow token for one session on one card. Only its hash is stored; the raw token is returned once."""
+        if scope not in ("read", "comment"):
+            raise InvalidInput("scope must be 'read' or 'comment'")
+        raw = secrets.token_urlsafe(24)
+        expires = (datetime.now(timezone.utc) + timedelta(seconds=ttl_seconds)).isoformat(timespec="seconds")
+        with self.store.transaction() as conn:
+            self._require_task(task_id)
+            conn.execute(
+                "INSERT INTO capabilities (token_hash, task_id, attempt_id, scope, label, created_at, expires_at)"
+                " VALUES (?, ?, ?, ?, ?, ?, ?)",
+                (_hash_token(raw), task_id, attempt_id, scope, label[:80], utc_now(), expires),
+            )
+        return raw
+
+    def verify_capability(self, raw: str) -> dict | None:
+        row = self.store.conn.execute(
+            "SELECT * FROM capabilities WHERE token_hash = ?", (_hash_token(raw),)
+        ).fetchone()
+        if row is None or datetime.fromisoformat(row["expires_at"]) <= datetime.now(timezone.utc):
+            return None
+        return {"task_id": row["task_id"], "scope": row["scope"], "attempt_id": row["attempt_id"], "label": row["label"]}
+
+    def artifact_task(self, artifact_id: str) -> str | None:
+        row = self.store.conn.execute("SELECT task_id FROM artifacts WHERE artifact_id = ?", (artifact_id,)).fetchone()
+        return row["task_id"] if row else None
+
+    # ---- role briefs, repo knowledge, dispatch switch (milestone 5) -----------------------
+
+    def _brief_for_step(self, step_id: str) -> dict | None:
+        row = self.store.conn.execute("SELECT role FROM steps WHERE step_id = ?", (step_id,)).fetchone()
+        return self.briefs.snapshot(row["role"]) if row else None
+
+    def get_role_brief(self, sha256: str) -> str | None:
+        row = self.store.conn.execute("SELECT text FROM role_briefs WHERE sha256 = ?", (sha256,)).fetchone()
+        return row["text"] if row else None
+
+    def add_repo_note(
+        self,
+        repo_path: Path | str,
+        kind: str,
+        key: str,
+        summary: str,
+        doc_relpath: str | None = None,
+        evidence_artifact_id: str | None = None,
+        created_by: str = "user",
+    ) -> dict:
+        """Record long-lived repo knowledge (a convention or a verified tool) with a pointer to its document.
+
+        The document's hash and the repo's HEAD commit at this moment are stored, so later readers can tell
+        whether it changed. A new note under the same (kind, key) replaces the active one; history is kept.
+        """
+        if kind not in ("convention", "tool"):
+            raise InvalidInput("kind must be 'convention' or 'tool'")
+        if not key.strip() or not summary.strip():
+            raise InvalidInput("key and summary must not be empty")
+        ref = repos.resolve_repo(self.store, repo_path)
+        doc_sha = commit = None
+        if doc_relpath is not None:
+            if Path(doc_relpath).is_absolute() or ".." in Path(doc_relpath).parts:
+                raise InvalidInput("doc_relpath must be a relative path inside the repo")
+            doc = _doc_inside(Path(ref.checkout_path), doc_relpath)
+            if doc is None or not doc.is_file():
+                raise InvalidInput(f"document not found inside the checkout: {doc_relpath}")
+            doc_sha = hashlib.sha256(doc.read_bytes()).hexdigest()
+            commit = repos._git(Path(ref.checkout_path), "rev-parse", "HEAD")
+        with self.store.transaction() as conn:
+            if evidence_artifact_id is not None:
+                owner = conn.execute(
+                    "SELECT t.repo_id FROM artifacts a JOIN tasks t ON t.task_id = a.task_id WHERE a.artifact_id = ?",
+                    (evidence_artifact_id,),
+                ).fetchone()
+                if owner is None or owner["repo_id"] != ref.repo_id:
+                    raise InvalidInput("evidence artifact must belong to a card of this repo")
+            conn.execute(
+                "UPDATE repo_notes SET active = 0 WHERE repo_id = ? AND kind = ? AND note_key = ? AND active = 1",
+                (ref.repo_id, kind, key.strip()),
+            )
+            cursor = conn.execute(
+                "INSERT INTO repo_notes (repo_id, kind, note_key, summary, doc_relpath, doc_sha256, doc_commit,"
+                " evidence_artifact_id, verified_at, created_by) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (ref.repo_id, kind, key.strip(), summary.strip(), doc_relpath, doc_sha, commit,
+                 evidence_artifact_id, utc_now(), created_by),
+            )
+        return {"note_id": cursor.lastrowid, "repo_id": ref.repo_id, "doc_sha256": doc_sha}
+
+    def repo_knowledge(self, task_id: str) -> list[dict]:
+        """Active notes of the task's own repo only, each with a status against the document on disk.
+
+        status: ok (hash unchanged), stale (the document changed since it was verified), missing (file is
+        gone), unverifiable (no checkout of the repo is available here), or none (the note has no document).
+        """
+        task = self._require_task(task_id)
+        conn = self.store.conn
+        checkouts = [Path(r["path"]) for r in conn.execute(
+            "SELECT path FROM checkouts WHERE repo_id = ? ORDER BY checkout_id", (task["repo_id"],))]
+        usable = [c for c in checkouts if c.is_dir()]
+        notes = []
+        for row in conn.execute(
+            "SELECT * FROM repo_notes WHERE repo_id = ? AND active = 1 ORDER BY kind, note_key", (task["repo_id"],)
+        ):
+            status = "none"
+            if row["doc_relpath"]:
+                if not usable:
+                    status = "unverifiable"
+                else:
+                    doc = _doc_inside(usable[0], row["doc_relpath"])
+                    if doc is None or not doc.is_file():
+                        status = "missing"
+                    else:
+                        status = "ok" if hashlib.sha256(doc.read_bytes()).hexdigest() == row["doc_sha256"] else "stale"
+            notes.append({
+                "kind": row["kind"], "key": row["note_key"], "summary": row["summary"],
+                "doc_relpath": row["doc_relpath"], "doc_sha256": row["doc_sha256"], "doc_commit": row["doc_commit"],
+                "evidence_artifact_id": row["evidence_artifact_id"], "verified_at": row["verified_at"],
+                "status": status,
+            })
+        return notes
+
+    def repo_checkout_path(self, task_id: str) -> str | None:
+        """First checkout of the task's repo that exists on this machine (for sessions started elsewhere)."""
+        task = self._require_task(task_id)
+        for row in self.store.conn.execute(
+            "SELECT path FROM checkouts WHERE repo_id = ? ORDER BY checkout_id", (task["repo_id"],)
+        ):
+            if Path(row["path"]).is_dir():
+                return row["path"]
+        return None
+
+    def dispatch_enabled(self) -> bool:
+        row = self.store.conn.execute("SELECT value FROM settings WHERE key = 'dispatch_enabled'").fetchone()
+        return row is None or row["value"] == "1"
+
+    def set_dispatch_enabled(self, enabled: bool) -> dict:
+        with self.store.transaction() as conn:
+            conn.execute(
+                "INSERT INTO settings (key, value, updated_at) VALUES ('dispatch_enabled', ?, ?)"
+                " ON CONFLICT (key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
+                ("1" if enabled else "0", utc_now()),
+            )
+        return {"dispatch_enabled": enabled}
+
+
+def _doc_inside(checkout: Path, relpath: str) -> Path | None:
+    """The document's real path, or None when it would resolve (through `..` or a symlink) outside the checkout."""
+    root = checkout.resolve()
+    candidate = (root / relpath).resolve()
+    try:
+        candidate.relative_to(root)
+    except ValueError:
+        return None
+    return candidate
+
+
+def _hash_token(raw: str) -> str:
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()

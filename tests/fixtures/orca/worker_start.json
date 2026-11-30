@@ -1,0 +1,16 @@
+{
+ "ok": true,
+ "result": {
+  "dispatchId": "ctx_fake0001",
+  "taskId": "task_fake0001",
+  "runId": "run_fake0001",
+  "state": "ready",
+  "agent": "codex",
+  "model": "gpt-6-luna",
+  "effort": "low",
+  "mode": "terminal",
+  "terminal": "term_fake0001",
+  "workspace": "ws-fake::/fake/path",
+  "next": "Orca wakes you when workers report; end your turn when you're done."
+ }
+}

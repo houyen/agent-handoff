@@ -1,0 +1,10 @@
+{
+ "ok": false,
+ "error": {
+  "code": "run_required",
+  "message": "No Run is bound.",
+  "data": {
+   "effectsApplied": false
+  }
+ }
+}

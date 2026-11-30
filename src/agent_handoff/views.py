@@ -1,0 +1,255 @@
+"""Read models for the board UI: derived card status, the cross-repo overview and the card detail.
+
+Everything here only reads. Status is derived from steps and attempts at read time, never stored, so a
+stale column can never disagree with the attempts it summarizes.
+"""
+
+from __future__ import annotations
+
+import json
+import re
+import sqlite3
+
+from . import intents
+from .blobs import quick_check, verify_blob
+from .board import Board
+from .errors import ArtifactMissing, ChecksumMismatch
+
+COLUMNS = ("ready", "in_progress", "needs_user", "done")
+ACTIVE = frozenset({"queued", "claimed", "accepted", "running"})
+HEALTH_HASH_LIMIT_BYTES = 50 * 1024 * 1024  # larger files are only size-checked in the card view
+
+
+# `<criterion>: pass - <evidence>`; also accepts dash-separated lines such as `<criterion> - fail - <evidence>`
+# (agents vary). The verdict word must sit between separators, so a word inside the evidence text never counts.
+_VERDICT_LINE = re.compile(r"(?:[:\u2014\u2013-])\s*(pass|fail|inconclusive)\s*(?=[:\u2014\u2013-]|$)", re.IGNORECASE)
+VERDICT_READ_LIMIT_BYTES = 64 * 1024
+
+
+def _verdict_reasons(board: Board, conn: sqlite3.Connection, task_id: str) -> list[str]:
+    """A verdict is one line per criterion. Anything other than `pass` (or a verdict with no lines) needs a person.
+
+    The agent finishing its work is not the same as the work passing: an attempt can be `succeeded` while the
+    verdict says `inconclusive`, and the card must not look done then.
+    """
+    reasons = []
+    for row in conn.execute(
+        "SELECT a.name, v.sha256 FROM artifacts a JOIN artifact_versions v ON v.artifact_id = a.artifact_id"
+        " WHERE a.task_id = ? AND a.kind = 'verdict' AND v.version ="
+        " (SELECT MAX(version) FROM artifact_versions WHERE artifact_id = a.artifact_id)",
+        (task_id,),
+    ):
+        try:
+            path = verify_blob(board.store, row["sha256"])
+        except (ArtifactMissing, ChecksumMismatch):
+            continue  # reported by the artifact health check
+        text = path.read_bytes()[:VERDICT_READ_LIMIT_BYTES].decode("utf-8", errors="replace")
+        verdicts = [m.group(1).lower() for line in text.splitlines() if (m := _VERDICT_LINE.search(line))]
+        if not verdicts:
+            reasons.append(f"verdict {row['name']} has no per-criterion lines")
+        elif any(v != "pass" for v in verdicts):
+            failing = sum(1 for v in verdicts if v != "pass")
+            reasons.append(f"verdict {row['name']}: {failing} of {len(verdicts)} criteria are not pass")
+    return reasons
+
+
+def _unhealthy_artifacts(board: Board, conn: sqlite3.Connection, task_id: str) -> list[str]:
+    """Reasons for artifacts whose newest version is missing or visibly damaged (size check only)."""
+    reasons = []
+    for row in conn.execute(
+        "SELECT a.name, v.version, v.sha256, v.size_bytes FROM artifacts a JOIN artifact_versions v"
+        " ON v.artifact_id = a.artifact_id WHERE a.task_id = ? AND v.version ="
+        " (SELECT MAX(version) FROM artifact_versions WHERE artifact_id = a.artifact_id)",
+        (task_id,),
+    ):
+        health = quick_check(board.store, row["sha256"], row["size_bytes"])
+        if health != "ok":
+            reasons.append(f"artifact {row['name']} v{row['version']} is {health}")
+    return reasons
+
+
+def derive_status(conn: sqlite3.Connection, task_id: str, board: Board | None = None) -> dict:
+    steps = conn.execute("SELECT step_id, position, role FROM steps WHERE task_id = ? ORDER BY position", (task_id,)).fetchall()
+    reasons: list[str] = []
+    active_label: str | None = None
+    done_steps = 0
+    has_decision = conn.execute("SELECT 1 FROM decisions WHERE task_id = ?", (task_id,)).fetchone() is not None
+
+    for step in steps:
+        latest = conn.execute(
+            "SELECT a.state, a.attempt_id, i.status AS intent_status FROM attempts a"
+            " JOIN dispatch_intents i ON i.intent_key = a.intent_key WHERE i.step_id = ? ORDER BY a.seq DESC LIMIT 1",
+            (step["step_id"],),
+        ).fetchone()
+        position = step["position"]
+        if latest is None:
+            waiting = conn.execute(
+                "SELECT status FROM dispatch_intents WHERE step_id = ? ORDER BY rowid DESC LIMIT 1", (step["step_id"],)
+            ).fetchone()
+            if waiting is None and step["role"] == "user" and not has_decision:
+                reasons.append(f"step {position}: a decision is needed")
+            continue
+        state = latest["state"]
+        if state in ACTIVE:
+            active_label = active_label or intents.attempt_view(conn, latest["attempt_id"])["label"]
+        elif state == "succeeded":
+            done_steps += 1
+        elif state == "unknown_sent":
+            reasons.append(f"step {position}: not sure it was sent")
+        elif state in ("failed", "cancelled"):
+            reasons.append(f"step {position}: {state}")
+        if latest["intent_status"] in ("stale", "blocked") and state not in ACTIVE and state != "succeeded":
+            reasons.append(f"step {position}: input is {latest['intent_status']}")
+
+    if board is not None:
+        reasons += _unhealthy_artifacts(board, conn, task_id)
+        reasons += _verdict_reasons(board, conn, task_id)
+
+    if reasons:
+        status = "needs_user"
+    elif active_label is not None:
+        status = "in_progress"
+    elif steps and done_steps == len(steps):
+        status = "done"
+    else:
+        status = "ready"
+    return {
+        "status": status,
+        "reasons": reasons,
+        "steps_total": len(steps),
+        "steps_done": done_steps,
+        "active_label": active_label,
+    }
+
+
+def board_overview(
+    board: Board, repo_id: str | None = None, needs_user_only: bool = False, query: str | None = None
+) -> dict:
+    conn = board.store.conn
+    repos = [
+        {"repo_id": r["repo_id"], "display_name": r["display_name"], "kind": r["kind"]}
+        for r in conn.execute("SELECT repo_id, display_name, kind FROM repos ORDER BY display_name, repo_id")
+    ]
+    names = {r["repo_id"]: r["display_name"] for r in repos}
+    columns: dict[str, list[dict]] = {name: [] for name in COLUMNS}
+    needle = (query or "").strip().lower()
+    rows = conn.execute("SELECT * FROM tasks ORDER BY updated_at DESC, seq DESC").fetchall()
+    for task in rows:
+        if repo_id and task["repo_id"] != repo_id:
+            continue
+        derived = derive_status(conn, task["task_id"], board)
+        if needs_user_only and derived["status"] != "needs_user":
+            continue
+        haystack = " ".join([task["title"], task["task_id"], names.get(task["repo_id"], ""), *derived["reasons"]]).lower()
+        if needle and needle not in haystack:
+            continue
+        columns[derived["status"]].append(
+            {
+                "task_id": task["task_id"],
+                "title": task["title"],
+                "repo_id": task["repo_id"],
+                "repo_name": names.get(task["repo_id"], ""),
+                "status": derived["status"],
+                "reasons": derived["reasons"],
+                "revision": task["revision"],
+                "updated_at": task["updated_at"],
+                "steps_total": derived["steps_total"],
+                "steps_done": derived["steps_done"],
+                "active_label": derived["active_label"],
+            }
+        )
+    return {
+        "repos": repos,
+        "columns": columns,
+        "counts": {name: len(cards) for name, cards in columns.items()},
+    }
+
+
+def _artifact_actions(name: str, kind: str, anchors: list[dict]) -> list[str]:
+    actions = ["download"]
+    if name.lower().endswith(".csv"):
+        actions.insert(0, "open_csv")
+    if anchors:
+        actions.append("view_cells")  # only offered when the source coordinates are known
+    return actions
+
+
+def card_detail(board: Board, task_id: str) -> dict:
+    conn = board.store.conn
+    task = board.get_task(task_id)
+    derived = derive_status(conn, task_id, board)
+    repo = conn.execute("SELECT display_name FROM repos WHERE repo_id = ?", (task["repo_id"],)).fetchone()
+
+    steps = []
+    for step in task["steps"]:
+        latest = conn.execute(
+            "SELECT intent_key FROM dispatch_intents WHERE step_id = ? ORDER BY rowid DESC LIMIT 1", (step["step_id"],)
+        ).fetchone()
+        steps.append({**step, "intent": intents.intent_view(conn, latest["intent_key"]) if latest else None})
+
+    artifacts = []
+    for artifact in task["artifacts"]:
+        versions = [
+            {
+                "version": v["version"],
+                "sha256": v["sha256"],
+                "size_bytes": v["size_bytes"],
+                "created_by": v["created_by"],
+                "created_at": v["created_at"],
+                "anchors": json.loads(v["anchors_json"]) if v["anchors_json"] else [],
+            }
+            for v in conn.execute(
+                "SELECT * FROM artifact_versions WHERE artifact_id = ? ORDER BY version", (artifact["artifact_id"],)
+            )
+        ]
+        newest = versions[-1]["anchors"] if versions else []
+        health = "unchecked"
+        if versions and versions[-1]["size_bytes"] <= HEALTH_HASH_LIMIT_BYTES:
+            try:
+                verify_blob(board.store, versions[-1]["sha256"])
+                health = "ok"
+            except ArtifactMissing:
+                health = "missing"
+            except ChecksumMismatch:
+                health = "corrupt"
+        artifacts.append(
+            {
+                "artifact_id": artifact["artifact_id"],
+                "name": artifact["name"],
+                "kind": artifact["kind"],
+                "latest_version": artifact["latest_version"],
+                "health": health,
+                "versions": versions,
+                "actions": _artifact_actions(artifact["name"], artifact["kind"], newest),
+            }
+        )
+
+    decisions = [
+        {"revision": d["revision"], "text": d["text"], "created_by": d["created_by"], "created_at": d["created_at"]}
+        for d in conn.execute("SELECT * FROM decisions WHERE task_id = ? ORDER BY revision", (task_id,))
+    ]
+    comments = [
+        {
+            "comment_id": c["comment_id"],
+            "author": c["author"],
+            "author_kind": c["author_kind"],
+            "body": c["body"],
+            "created_at": c["created_at"],
+        }
+        for c in conn.execute("SELECT * FROM comments WHERE task_id = ? ORDER BY comment_id", (task_id,))
+    ]
+    return {
+        "task": {
+            "task_id": task["task_id"],
+            "title": task["title"],
+            "repo_id": task["repo_id"],
+            "repo_name": repo["display_name"] if repo else "",
+            "status": derived["status"],
+            "reasons": derived["reasons"],
+            "revision": task["revision"],
+        },
+        "steps": steps,
+        "artifacts": artifacts,
+        "decisions": decisions,
+        "comments": comments,
+    }

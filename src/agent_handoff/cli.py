@@ -1,0 +1,357 @@
+"""Command line entry point. Prints one JSON object on stdout; errors go to stderr as JSON with exit code 2."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import sys
+from pathlib import Path
+
+from .board import ACCEPTANCE_CHECKS, ARTIFACT_KINDS, ROLES, Board
+from .errors import BoardError
+
+DEFAULT_HOME = "~/.agent-handoff"
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(prog="agent-handoff")
+    parser.add_argument("--home", default=os.environ.get("AGENT_HANDOFF_HOME", DEFAULT_HOME), help="data directory")
+    groups = parser.add_subparsers(dest="group", required=True)
+
+    task = groups.add_parser("task").add_subparsers(dest="action", required=True)
+    create = task.add_parser("create")
+    create.add_argument("--repo", required=True, help="any path inside the repo or folder")
+    create.add_argument("--title", required=True)
+    create.add_argument("--event-id")
+    bind = task.add_parser("bind")
+    bind.add_argument("--task", required=True)
+    bind.add_argument("--adapter", required=True)
+    bind.add_argument("--session", required=True)
+    show = task.add_parser("show")
+    show.add_argument("--task", required=True)
+
+    step = groups.add_parser("step").add_subparsers(dest="action", required=True)
+    add_step = step.add_parser("add")
+    add_step.add_argument("--task", required=True)
+    add_step.add_argument("--title", required=True)
+    add_step.add_argument("--role", required=True, choices=ROLES)
+    add_step.add_argument("--accept", action="append", default=[], help="TEXT:machine or TEXT:human")
+    add_step.add_argument("--max-loops", type=int, default=2)
+
+    artifact = groups.add_parser("artifact").add_subparsers(dest="action", required=True)
+    add = artifact.add_parser("add")
+    add.add_argument("--task", required=True)
+    add.add_argument("--file", required=True)
+    add.add_argument("--kind", required=True, choices=ARTIFACT_KINDS)
+    add.add_argument("--name")
+    add.add_argument("--by", default="unknown")
+    add.add_argument("--event-id")
+    export = artifact.add_parser("export")
+    export.add_argument("--artifact", required=True)
+    export.add_argument("--version", type=int, required=True)
+    export.add_argument("--to", required=True, help="directory to copy the verified file into, under its own name")
+    open_cmd = artifact.add_parser("open")
+    open_cmd.add_argument("--artifact", required=True)
+    open_cmd.add_argument("--version", type=int)
+    decision = groups.add_parser("decision").add_subparsers(dest="action", required=True)
+    add_decision = decision.add_parser("add")
+    add_decision.add_argument("--task", required=True)
+    add_decision.add_argument("--text", required=True)
+    add_decision.add_argument("--by", default="user")
+    add_decision.add_argument("--event-id")
+
+    intent = groups.add_parser("intent").add_subparsers(dest="action", required=True)
+    submit = intent.add_parser("submit")
+    submit.add_argument("--task", required=True)
+    submit.add_argument("--step", required=True)
+    submit.add_argument("--adapter", required=True)
+    submit.add_argument("--session", required=True)
+    submit.add_argument("--expect", action="append", default=[], help="KEY=VALUE the target must match")
+    submit.add_argument("--input", action="append", default=[], help="ARTIFACT_ID:VERSION or name:ARTIFACT_NAME")
+    submit.add_argument("--decision-revision", type=int)
+    submit.add_argument("--producer")
+    submit.add_argument("--inherit-producer-inputs", action="store_true",
+                        help="also give this step the inputs the producer received (for a verifier)")
+    submit.add_argument("--by", default="user")
+    submit.add_argument("--event-id")
+    show_intent = intent.add_parser("show")
+    show_intent.add_argument("--key", required=True)
+
+    attempt = groups.add_parser("attempt").add_subparsers(dest="action", required=True)
+    show_attempt = attempt.add_parser("show")
+    show_attempt.add_argument("--attempt", required=True)
+    complete = attempt.add_parser("complete")
+    complete.add_argument("--attempt", required=True)
+    complete.add_argument("--outcome", required=True, choices=("succeeded", "failed"))
+    complete.add_argument("--note", default="")
+    complete.add_argument("--by", default="agent")
+    resend = attempt.add_parser("resend")
+    resend.add_argument("--intent", required=True)
+    resend.add_argument("--confirm-unknown", action="store_true")
+    resend.add_argument("--by", default="user")
+    resend.add_argument("--event-id")
+
+    note = groups.add_parser("note").add_subparsers(dest="action", required=True)
+    add_note = note.add_parser("add")
+    add_note.add_argument("--repo", required=True, help="any path inside the repo")
+    add_note.add_argument("--kind", required=True, choices=("convention", "tool"))
+    add_note.add_argument("--key", required=True)
+    add_note.add_argument("--summary", required=True)
+    add_note.add_argument("--doc", help="document inside the repo that holds the details")
+    add_note.add_argument("--evidence-artifact")
+    add_note.add_argument("--by", default="user")
+    list_notes = note.add_parser("list")
+    list_notes.add_argument("--task", required=True)
+
+    backup = groups.add_parser("backup").add_subparsers(dest="action", required=True)
+    make_backup = backup.add_parser("create")
+    make_backup.add_argument("--dest", required=True)
+    make_backup.add_argument("--git-bundles", action="store_true")
+    check_backup = backup.add_parser("verify")
+    check_backup.add_argument("--src", required=True)
+
+    restore = groups.add_parser("restore")
+    restore.add_argument("--src", required=True)
+    restore.add_argument("--map", action="append", default=[], help="REPO_ID=NEW_PATH")
+
+    serve = groups.add_parser("serve")
+    serve.add_argument("--port", type=int, default=8765, help="0 picks a free port")
+    serve.add_argument("--no-dispatch", action="store_true", help="only record intents; never send")
+
+    dispatch = groups.add_parser("dispatch").add_subparsers(dest="action", required=True)
+    for name in ("pause", "resume", "status"):
+        dispatch.add_parser(name)
+    for name in ("run", "recover", "observe"):
+        command = dispatch.add_parser(name)
+        command.add_argument("--adapter", default="orca-terminal", choices=("orca-terminal",))
+        if name == "recover":
+            command.add_argument("--lease-seconds", type=float, default=60.0)
+    agent = groups.add_parser("agent").add_subparsers(dest="action", required=True)
+    agent.add_parser("list")
+    add_agent = agent.add_parser("add")
+    add_agent.add_argument("--name", required=True)
+    add_agent.add_argument("--orca-agent", required=True, help="Orca agent id, for example codex or antigravity")
+    add_agent.add_argument("--launch", default="new", choices=("new", "terminal"))
+    add_agent.add_argument("--model")
+    add_agent.add_argument("--effort")
+    add_agent.add_argument("--terminal-title")
+    add_agent.add_argument("--account", help="label of the login behind this profile; never a secret")
+    add_agent.add_argument("--expires-on", help="YYYY-MM-DD, the first day the agent is not usable")
+    add_agent.add_argument("--note", default="")
+    add_agent.add_argument("--replace", action="store_true")
+    for name in ("remove", "enable", "disable", "check"):
+        command = agent.add_parser(name)
+        command.add_argument("--name", required=True)
+        if name == "check":
+            command.add_argument("--today", help="YYYY-MM-DD, for testing expiry")
+    return parser
+
+
+def _run_agent(args: argparse.Namespace) -> dict:
+    from datetime import date
+
+    from .agents import AgentProfile, AgentRegistry
+
+    registry = AgentRegistry(Path(args.home).expanduser() / "agents.json")
+    if args.action == "list":
+        return {"agents": [p.to_json() for p in registry.list()]}
+    if args.action == "add":
+        profile = AgentProfile.from_json({
+            "name": args.name, "orca_agent": args.orca_agent, "launch": args.launch, "model": args.model,
+            "effort": args.effort, "terminal_title": args.terminal_title, "account": args.account,
+            "expires_on": args.expires_on, "note": args.note,
+        })
+        registry.add(profile, replace=args.replace)
+        return profile.to_json()
+    if args.action == "remove":
+        registry.remove(args.name)
+        return {"removed": args.name}
+    if args.action in ("enable", "disable"):
+        registry.set_enabled(args.name, args.action == "enable")
+        return registry.get(args.name).to_json()
+    try:
+        today = date.fromisoformat(args.today) if args.today else None
+    except ValueError as error:
+        raise BoardError(f"--today must be YYYY-MM-DD: {error}") from error
+    return registry.require_usable(args.name, today=today).to_json()
+
+
+def _parse_pairs(values: list[str]) -> dict:
+    pairs = {}
+    for value in values:
+        key, sep, rest = value.partition("=")
+        if not sep or not key:
+            raise BoardError(f"expected KEY=VALUE, got {value!r}")
+        pairs[key] = rest
+    return pairs
+
+
+def _parse_inputs(values: list[str]) -> list[dict]:
+    refs = []
+    for value in values:
+        if value.startswith("name:"):
+            refs.append({"artifact_name": value[len("name:"):]})
+            continue
+        artifact_id, sep, version = value.rpartition(":")
+        if not sep or not version.isdigit():
+            raise BoardError(f"--input expects ARTIFACT_ID:VERSION or name:ARTIFACT_NAME, got {value!r}")
+        refs.append({"artifact_id": artifact_id, "version": int(version)})
+    return refs
+
+
+def _parse_acceptance(values: list[str]) -> list[dict]:
+    items = []
+    for value in values:
+        text, _, check = value.rpartition(":")
+        if not text or check not in ACCEPTANCE_CHECKS:
+            raise BoardError(f"--accept expects TEXT:machine or TEXT:human, got {value!r}")
+        items.append({"text": text, "check": check})
+    return items
+
+
+def _run_dispatch(board: Board, args: argparse.Namespace) -> dict:
+    # Imported here so the plain task and artifact commands never need an Orca installation.
+    from .dispatch import Dispatcher
+    from .orca_cli import OrcaCli
+    from .orca_terminal import OrcaTerminalTransport
+    from .prompts import ContextPrompt
+
+    dispatcher = Dispatcher(
+        board, {"orca-terminal": OrcaTerminalTransport(OrcaCli())}, prompt_builder=ContextPrompt(board)
+    )
+    if args.action == "run":
+        handled = []
+        while (view := dispatcher.run_once()) is not None:
+            handled.append({"attempt_id": view["attempt_id"], "state": view["state"]})
+        return {"handled": handled}
+    if args.action == "recover":
+        resolved = dispatcher.recover(lease_seconds=args.lease_seconds)
+        return {"resolved": [{"attempt_id": v["attempt_id"], "state": v["state"]} for v in resolved]}
+    upgraded = dispatcher.observe_progress()
+    return {"upgraded": [{"attempt_id": v["attempt_id"], "state": v["state"]} for v in upgraded]}
+
+
+def _run_serve(args: argparse.Namespace) -> dict:
+    import signal
+    import threading
+
+    from .dispatch import Dispatcher
+    from .orca_cli import OrcaCli
+    from .orca_terminal import OrcaTerminalTransport
+    from .prompts import ContextPrompt
+    from .service import AgentHandoffService, orca_targets_provider
+
+    def make_dispatcher(board: Board) -> Dispatcher:
+        return Dispatcher(board, {"orca-terminal": OrcaTerminalTransport(OrcaCli())}, prompt_builder=ContextPrompt(board))
+
+    service = AgentHandoffService(
+        Path(args.home).expanduser(), port=args.port, targets_provider=orca_targets_provider(),
+        dispatcher_factory=make_dispatcher, auto_dispatch=not args.no_dispatch,
+    )
+    service.start()
+    print(json.dumps({"ok": True, "result": {"url": service.launch_url, "port": service.port,
+                                              "sending": not args.no_dispatch}}), flush=True)
+    stop = threading.Event()
+    for sig in (signal.SIGINT, signal.SIGTERM):
+        signal.signal(sig, lambda *_: stop.set())
+    stop.wait()
+    service.stop()
+    return {"stopped": True}
+
+
+def run(argv: list[str]) -> dict:
+    args = build_parser().parse_args(argv)
+    if args.group == "serve":
+        return _run_serve(args)
+    if args.group == "agent":
+        return _run_agent(args)
+    if args.group == "restore":
+        from .backup import restore_backup
+
+        return restore_backup(args.src, args.home, _parse_pairs(args.map))
+    if args.group == "backup" and args.action == "verify":
+        from .backup import verify_backup
+
+        report = verify_backup(args.src)
+        return {"ok": report["ok"], "problems": report["problems"]}
+    board = Board(Path(args.home))
+    try:
+        if (args.group, args.action) == ("task", "create"):
+            return board.create_task(args.repo, args.title, event_id=args.event_id)
+        if (args.group, args.action) == ("task", "bind"):
+            return board.bind_session(args.task, args.adapter, args.session)
+        if (args.group, args.action) == ("task", "show"):
+            return board.get_task(args.task)
+        if (args.group, args.action) == ("step", "add"):
+            return board.add_step(
+                args.task, args.title, args.role, _parse_acceptance(args.accept), max_loops=args.max_loops
+            )
+        if (args.group, args.action) == ("artifact", "add"):
+            return board.add_artifact(
+                args.task, args.file, args.kind, name=args.name, created_by=args.by, event_id=args.event_id
+            )
+        if (args.group, args.action) == ("artifact", "export"):
+            return board.export_artifact(args.artifact, args.version, args.to)
+        if (args.group, args.action) == ("artifact", "open"):
+            return board.open_artifact(args.artifact, version=args.version)
+        if (args.group, args.action) == ("decision", "add"):
+            return board.record_decision(args.task, args.text, created_by=args.by, event_id=args.event_id)
+        if (args.group, args.action) == ("intent", "submit"):
+            target = {"adapter": args.adapter, "session_ref": args.session}
+            if args.expect:
+                target["expect"] = _parse_pairs(args.expect)
+            return board.submit_intent(
+                args.task, args.step, target, inputs=_parse_inputs(args.input),
+                decision_revision=args.decision_revision, producer_intent=args.producer,
+                inherit_producer_inputs=args.inherit_producer_inputs,
+                created_by=args.by, event_id=args.event_id,
+            )
+        if (args.group, args.action) == ("intent", "show"):
+            return board.get_intent(args.key)
+        if (args.group, args.action) == ("attempt", "show"):
+            return board.get_attempt(args.attempt)
+        if (args.group, args.action) == ("attempt", "complete"):
+            evidence = {"via": "cli", "by": args.by}
+            if args.note:
+                evidence["note"] = args.note[:500]
+            return board.complete_attempt(args.attempt, args.outcome, evidence)
+        if (args.group, args.action) == ("attempt", "resend"):
+            return board.resend(
+                args.intent, created_by=args.by, confirm_unknown=args.confirm_unknown, event_id=args.event_id
+            )
+        if args.group == "note" and args.action == "add":
+            return board.add_repo_note(
+                args.repo, args.kind, args.key, args.summary, doc_relpath=args.doc,
+                evidence_artifact_id=args.evidence_artifact, created_by=args.by,
+            )
+        if args.group == "note" and args.action == "list":
+            return {"notes": board.repo_knowledge(args.task)}
+        if args.group == "backup" and args.action == "create":
+            from .backup import create_backup
+
+            manifest = create_backup(board, args.dest, git_bundles=args.git_bundles)
+            return {"problems": manifest["problems"], "blobs": len(manifest["blobs"]), "repos": len(manifest["repos"])}
+        if args.group == "dispatch" and args.action in ("pause", "resume"):
+            return board.set_dispatch_enabled(args.action == "resume")
+        if args.group == "dispatch" and args.action == "status":
+            return {"dispatch_enabled": board.dispatch_enabled()}
+        if args.group == "dispatch":
+            return _run_dispatch(board, args)
+        raise BoardError(f"unknown command: {args.group} {args.action}")
+    finally:
+        board.close()
+
+
+def main(argv: list[str] | None = None) -> int:
+    try:
+        result = run(sys.argv[1:] if argv is None else argv)
+    except BoardError as error:
+        print(json.dumps({"ok": False, "error": {"code": error.code, "message": error.message}}), file=sys.stderr)
+        return 2
+    print(json.dumps({"ok": True, "result": result}, sort_keys=True))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

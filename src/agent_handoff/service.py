@@ -1,0 +1,440 @@
+"""Local web service: the only process that writes the board database on behalf of the browser.
+
+Security model (design review items 12 and 13, see docs/agent-coordination-security.md):
+  * Binds to 127.0.0.1 only. The `Host` header must name this exact address, which blocks DNS rebinding.
+  * No cookies. The page reads a random token from the URL fragment (never sent to the server) and sends it
+    in the `X-Agent-Handoff-Token` header. A cross-site page cannot set that header without a CORS preflight, and no
+    CORS headers are ever sent, so cross-site requests cannot act as the user.
+  * `Origin`, when present, must be this service's own origin. Writes must be `application/json`.
+  * GET handlers only read. Writes go through the Board facade, which owns every rule.
+  * Agent sessions use narrow, expiring capability tokens bound to one card; they can never list the board.
+  * Logs record method, path and status only: never tokens, bodies or file contents.
+"""
+
+from __future__ import annotations
+
+import csv
+import hmac
+import io
+import json
+import re
+import secrets
+import sys
+import threading
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from typing import Callable
+from urllib.parse import parse_qs, urlparse
+
+from . import views
+from .blobs import verify_blob
+from .board import Board
+from .errors import (
+    ArtifactMissing,
+    BoardError,
+    ChecksumMismatch,
+    Forbidden,
+    InputChanged,
+    InvalidInput,
+    NotFound,
+    RevisionConflict,
+)
+
+WEB_DIR = Path(__file__).with_name("web")
+MAX_BODY_BYTES = 1024 * 1024
+PREVIEW_MAX_ROWS = 200
+PREVIEW_MAX_BYTES = 2 * 1024 * 1024
+STATIC_TYPES = {"index.html": "text/html; charset=utf-8", "app.js": "text/javascript; charset=utf-8", "style.css": "text/css; charset=utf-8"}
+HTML_CSP = (
+    "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src 'self' data:; "
+    "base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
+)
+
+TargetsProvider = Callable[[], dict]
+
+
+class Principal:
+    """Who is calling. `task_id` is None for the user, who may touch every card."""
+
+    def __init__(self, kind: str, task_id: str | None = None, scope: str = "full", label: str = ""):
+        self.kind = kind  # 'user' | 'capability'
+        self.task_id = task_id
+        self.scope = scope
+        self.label = label
+
+    @property
+    def is_user(self) -> bool:
+        return self.kind == "user"
+
+    def require_user(self) -> None:
+        if not self.is_user:
+            raise Forbidden("this action is only for the person using the board")
+
+    def require_task(self, task_id: str) -> None:
+        if not self.is_user and self.task_id != task_id:
+            raise Forbidden("this token does not cover that card")
+
+
+class ApiError(Exception):
+    def __init__(self, status: int, code: str, message: str, data: dict | None = None):
+        super().__init__(message)
+        self.status, self.code, self.message, self.data = status, code, message, data
+
+
+class AgentHandoffService:
+    def __init__(
+        self,
+        home: Path | str,
+        port: int = 0,
+        targets_provider: TargetsProvider | None = None,
+        dispatcher_factory: Callable[[Board], object] | None = None,
+        auto_dispatch: bool = False,
+        log: Callable[[str], None] | None = None,
+    ):
+        self.board = Board(home, shared_across_threads=True)
+        self.lock = threading.RLock()  # one writer at a time; SQLite stays behind this lock
+        self.user_token = secrets.token_urlsafe(32)
+        self._targets_provider = targets_provider or (lambda: {"available": False, "note": "no host connected", "targets": []})
+        self._dispatcher_factory = dispatcher_factory
+        self.auto_dispatch = auto_dispatch
+        self._log = log or (lambda line: print(line, file=sys.stderr, flush=True))
+        self._server = ThreadingHTTPServer(("127.0.0.1", port), self._make_handler())
+        self._thread: threading.Thread | None = None
+
+    # ---- lifecycle ------------------------------------------------------------------------
+
+    @property
+    def port(self) -> int:
+        return self._server.server_address[1]
+
+    @property
+    def origin(self) -> str:
+        return f"http://127.0.0.1:{self.port}"
+
+    @property
+    def launch_url(self) -> str:
+        """The token rides in the fragment: browsers never send it to the server or to other sites."""
+        return f"{self.origin}/#token={self.user_token}"
+
+    def start(self) -> None:
+        self._thread = threading.Thread(
+            target=lambda: self._server.serve_forever(poll_interval=0.05), name="agent-handoff-service", daemon=True
+        )
+        self._thread.start()
+
+    def stop(self) -> None:
+        self._server.shutdown()
+        self._server.server_close()
+        if self._thread:
+            self._thread.join(timeout=5)
+        with self.lock:
+            self.board.close()
+
+    # ---- routing --------------------------------------------------------------------------
+
+    def _routes(self):
+        return [
+            ("GET", r"^/api/board$", self._get_board),
+            ("GET", r"^/api/targets$", self._get_targets),
+            ("GET", r"^/api/tasks/([^/]+)$", self._get_task),
+            ("GET", r"^/api/artifacts/([^/]+)/versions/(\d+)/preview$", self._get_preview),
+            ("GET", r"^/api/artifacts/([^/]+)/versions/(\d+)/content$", self._get_content),
+            ("POST", r"^/api/tasks/([^/]+)/comments$", self._post_comment),
+            ("POST", r"^/api/tasks/([^/]+)/decisions$", self._post_decision),
+            ("POST", r"^/api/tasks/([^/]+)/dispatch$", self._post_dispatch),
+            ("POST", r"^/api/intents/([^/]+)/resend$", self._post_resend),
+            ("POST", r"^/api/dispatch/run$", self._post_dispatch_run),
+        ]
+
+    # ---- read handlers --------------------------------------------------------------------
+
+    def _get_board(self, who, query, _body):
+        who.require_user()
+        with self.lock:
+            return views.board_overview(
+                self.board,
+                repo_id=_first(query, "repo"),
+                needs_user_only=_first(query, "needs") in ("1", "true"),
+                query=_first(query, "q"),
+            )
+
+    def _get_targets(self, who, _query, _body):
+        who.require_user()
+        return self._targets_provider()
+
+    def _get_task(self, who, _query, _body, task_id):
+        who.require_task(task_id)
+        with self.lock:
+            return views.card_detail(self.board, task_id)
+
+    def _artifact_blob(self, who, artifact_id: str, version: int) -> tuple[dict, Path]:
+        with self.lock:
+            task_id = self.board.artifact_task(artifact_id)
+            if task_id is None:
+                raise NotFound(f"artifact {artifact_id} not found")
+            who.require_task(task_id)  # checked before any bytes are read
+            opened = self.board.open_artifact(artifact_id, version=version)
+            return opened, Path(opened["path"])
+
+    def _get_preview(self, who, query, _body, artifact_id, version):
+        opened, path = self._artifact_blob(who, artifact_id, int(version))
+        with self.lock:
+            name = self.board.store.conn.execute(
+                "SELECT name FROM artifacts WHERE artifact_id = ?", (artifact_id,)
+            ).fetchone()["name"]
+        if not name.lower().endswith(".csv"):
+            raise ApiError(415, "not_previewable", "only CSV artifacts have an inline preview")
+        limit = min(int(_first(query, "rows") or 50), PREVIEW_MAX_ROWS)
+        raw = path.read_bytes()[:PREVIEW_MAX_BYTES]
+        rows = list(csv.reader(io.StringIO(raw.decode("utf-8", errors="replace"))))
+        header, data = (rows[0], rows[1:]) if rows else ([], [])
+        return {
+            "columns": header,
+            "rows": data[:limit],
+            "total_rows": len(data),
+            "truncated": len(data) > limit or opened["size_bytes"] > PREVIEW_MAX_BYTES,
+        }
+
+    def _get_content(self, who, _query, _body, artifact_id, version):
+        opened, path = self._artifact_blob(who, artifact_id, int(version))
+        return _Raw(path.read_bytes(), "application/octet-stream", f'attachment; filename="{artifact_id}-v{version}.bin"')
+
+    # ---- write handlers -------------------------------------------------------------------
+
+    def _post_comment(self, who, _query, body, task_id):
+        who.require_task(task_id)
+        if not who.is_user and who.scope != "comment":
+            raise Forbidden("this token is read-only")
+        author = "user" if who.is_user else (who.label or "agent")
+        kind = "user" if who.is_user else "agent"
+        with self.lock:
+            return self.board.add_comment(task_id, str(body.get("body", "")), author, kind, event_id=body.get("event_id"))
+
+    def _post_decision(self, who, _query, body, task_id):
+        who.require_user()
+        with self.lock:
+            decision = self.board.record_decision(
+                task_id, str(body.get("text", "")), created_by="user", event_id=body.get("event_id"),
+                expected_revision=body.get("expected_revision"), viewed_artifacts=body.get("viewed_artifacts"),
+            )
+            return {**decision, "task_revision": self.board.get_task(task_id)["revision"]}
+
+    def _post_dispatch(self, who, _query, body, task_id):
+        who.require_user()
+        event_id = body.get("event_id")
+        if not event_id:
+            raise InvalidInput("event_id is required: it is what makes a double click harmless")
+        target = body.get("target") or {}
+        with self.lock:
+            result = self.board.decide_and_dispatch(
+                task_id, str(body.get("step_id", "")), str(body.get("text", "")), target, event_id=event_id,
+                created_by="user", expected_revision=body.get("expected_revision"),
+                viewed_artifacts=body.get("viewed_artifacts"),
+            )
+        if self.auto_dispatch:
+            self._dispatch_in_background()
+        return result
+
+    def _post_resend(self, who, _query, body, intent_key):
+        who.require_user()
+        with self.lock:
+            result = self.board.resend(
+                intent_key, created_by="user", confirm_unknown=bool(body.get("confirm_unknown")),
+                event_id=body.get("event_id"),
+            )
+        if self.auto_dispatch:
+            self._dispatch_in_background()
+        return result
+
+    def _post_dispatch_run(self, who, _query, _body):
+        who.require_user()
+        return {"handled": self._run_dispatcher()}
+
+    def _run_dispatcher(self) -> list[dict]:
+        if self._dispatcher_factory is None:
+            raise ApiError(409, "no_dispatcher", "no transport is configured for sending")
+        with self.lock:
+            dispatcher = self._dispatcher_factory(self.board)
+            handled = []
+            while (view := dispatcher.run_once()) is not None:
+                handled.append({"attempt_id": view["attempt_id"], "state": view["state"]})
+            return handled
+
+    def _dispatch_in_background(self) -> None:
+        if self._dispatcher_factory is not None:
+            threading.Thread(target=self._run_dispatcher, name="agent-handoff-dispatch", daemon=True).start()
+
+    # ---- request handling -----------------------------------------------------------------
+
+    def _authenticate(self, token: str | None) -> Principal:
+        if not token:
+            raise ApiError(401, "unauthorized", "missing token")
+        if hmac.compare_digest(token, self.user_token):
+            return Principal("user")
+        with self.lock:
+            capability = self.board.verify_capability(token)
+        if capability is None:
+            raise ApiError(401, "unauthorized", "unknown or expired token")
+        return Principal("capability", capability["task_id"], capability["scope"], capability["label"])
+
+    def _make_handler(self):
+        service = self
+
+        class Handler(BaseHTTPRequestHandler):
+            server_version = "agent-handoff"
+            sys_version = ""
+
+            def log_message(self, format, *args):  # noqa: A002 - signature fixed by the base class
+                service._log(f"{self.command} {urlparse(self.path).path} -> {args[1] if len(args) > 1 else '-'}")
+
+            # -- helpers
+            def _send(self, status: int, payload: bytes, content_type: str, extra: dict | None = None):
+                self.send_response(status)
+                self.send_header("Content-Type", content_type)
+                self.send_header("Content-Length", str(len(payload)))
+                self.send_header("Cache-Control", "no-store")
+                self.send_header("X-Content-Type-Options", "nosniff")
+                self.send_header("Referrer-Policy", "no-referrer")
+                for key, value in (extra or {}).items():
+                    self.send_header(key, value)
+                self.end_headers()
+                self.wfile.write(payload)
+
+            def _json(self, status: int, body: dict, extra: dict | None = None):
+                self._send(status, json.dumps(body).encode("utf-8"), "application/json", extra)
+
+            def _fail(self, status: int, code: str, message: str, data: dict | None = None):
+                error = {"code": code, "message": message}
+                if data:
+                    error["data"] = data
+                self._json(status, {"ok": False, "error": error})
+
+            def _check_host_and_origin(self) -> None:
+                host = self.headers.get("Host", "")
+                if host not in (f"127.0.0.1:{service.port}", f"localhost:{service.port}"):
+                    raise ApiError(421, "bad_host", "unexpected Host header")
+                origin = self.headers.get("Origin")
+                if origin is not None and origin not in (f"http://127.0.0.1:{service.port}", f"http://localhost:{service.port}"):
+                    raise ApiError(403, "bad_origin", "cross-site requests are refused")
+
+            def _read_json(self) -> dict:
+                if (self.headers.get("Content-Type") or "").split(";")[0].strip().lower() != "application/json":
+                    raise ApiError(415, "unsupported_media_type", "send application/json")
+                length = int(self.headers.get("Content-Length") or 0)
+                if length > MAX_BODY_BYTES:
+                    raise ApiError(413, "too_large", "request body is too large")
+                try:
+                    data = json.loads(self.rfile.read(length) or b"{}")
+                except json.JSONDecodeError as error:
+                    raise ApiError(400, "bad_json", "body is not valid JSON") from error
+                if not isinstance(data, dict):
+                    raise ApiError(400, "bad_json", "body must be a JSON object")
+                return data
+
+            # -- dispatch
+            def _handle(self, method: str):
+                try:
+                    self._check_host_and_origin()
+                    parsed = urlparse(self.path)
+                    if method == "GET" and parsed.path in ("/", "/index.html", "/app.js", "/style.css"):
+                        return self._static(parsed.path)
+                    if not parsed.path.startswith("/api/"):
+                        raise ApiError(404, "not_found", "no such path")
+                    for route_method, pattern, handler in service._routes():
+                        match = re.match(pattern, parsed.path)
+                        if match and route_method == method:
+                            who = service._authenticate(self.headers.get("X-Agent-Handoff-Token"))
+                            body = self._read_json() if method == "POST" else {}
+                            result = handler(who, parse_qs(parsed.query), body, *match.groups())
+                            if isinstance(result, _Raw):
+                                return self._send(200, result.data, result.content_type, {"Content-Disposition": result.disposition})
+                            return self._json(200, {"ok": True, "result": result})
+                    raise ApiError(404, "not_found", "no such endpoint")
+                except ApiError as error:
+                    self._fail(error.status, error.code, error.message, error.data)
+                except Forbidden as error:
+                    self._fail(403, error.code, error.message)
+                except NotFound as error:
+                    self._fail(404, error.code, error.message)
+                except (RevisionConflict, InputChanged) as error:
+                    detail = dict(error.data)
+                    if isinstance(error, RevisionConflict):
+                        with service.lock:
+                            task_id = re.search(r"/api/tasks/([^/]+)/", self.path)
+                            if task_id:
+                                detail["task"] = views.card_detail(service.board, task_id.group(1))["task"]
+                    self._fail(409, error.code, error.message, detail)
+                except (ArtifactMissing, ChecksumMismatch) as error:
+                    self._fail(409, error.code, error.message)
+                except BoardError as error:
+                    self._fail(400, error.code, error.message)
+                except Exception:  # noqa: BLE001 - never leak internals to the client
+                    service._log(f"{method} {urlparse(self.path).path} -> internal error")
+                    self._fail(500, "internal_error", "internal error")
+
+            def _static(self, path: str):
+                name = "index.html" if path in ("/", "/index.html") else path.lstrip("/")
+                file = WEB_DIR / name
+                if not file.is_file():
+                    raise ApiError(404, "not_found", "page is not installed")
+                extra = {"Content-Security-Policy": HTML_CSP} if name == "index.html" else {}
+                self._send(200, file.read_bytes(), STATIC_TYPES[name], extra)
+
+            def do_GET(self):  # noqa: N802
+                self._handle("GET")
+
+            def do_POST(self):  # noqa: N802
+                self._handle("POST")
+
+            def do_OPTIONS(self):  # noqa: N802 - no CORS: preflights are refused
+                self._fail(405, "method_not_allowed", "no cross-origin access")
+
+            do_PUT = do_DELETE = do_PATCH = do_OPTIONS  # noqa: N815
+
+        return Handler
+
+
+class _Raw:
+    def __init__(self, data: bytes, content_type: str, disposition: str):
+        self.data, self.content_type, self.disposition = data, content_type, disposition
+
+
+def _first(query: dict, key: str) -> str | None:
+    values = query.get(key)
+    return values[0] if values else None
+
+
+def orca_targets_provider() -> TargetsProvider:
+    """List live Claude and Codex terminals as send targets, with the `expect` facts the dispatcher will check."""
+    from .orca_cli import OrcaCli
+    from .errors import TransportError
+
+    def provide() -> dict:
+        try:
+            rows = OrcaCli().call("terminal", "list").get("terminals") or []
+        except TransportError as error:
+            return {"available": False, "note": f"Orca is not reachable ({error.code})", "targets": []}
+        targets = []
+        for row in rows:
+            identity = row.get("agentIdentity")
+            if identity not in ("claude", "codex") or not row.get("writable"):
+                continue
+            worktree = Path(str(row.get("worktreePath") or "")).name
+            targets.append(
+                {
+                    "adapter": "orca-terminal",
+                    "session_ref": row["handle"],
+                    "label": f"{identity} · {worktree} · {str(row.get('title') or '')[:40]}",
+                    "agent": identity,
+                    "worktree_label": worktree,
+                    "expect": {
+                        "agent": identity,
+                        "worktree_id": str(row.get("worktreeId") or ""),
+                        "host": str(row.get("executionHostId") or ""),
+                        "incarnation": str(row.get("incarnationId") or ""),
+                    },
+                }
+            )
+        return {"available": True, "note": "", "targets": targets}
+
+    return provide
