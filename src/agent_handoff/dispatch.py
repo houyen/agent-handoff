@@ -19,9 +19,9 @@ from typing import Callable, Mapping
 from . import attempt_worktrees
 from .acceptance_checks import run_check
 from .attempts import InvalidTransition
-from .intents import NotStalled
+from .intents import NotStalled, NotSupervised, SessionReleased
 from .board import CHECK_DEFAULT_SECONDS, Board
-from .errors import BoardError, TransportError
+from .errors import BoardError, InvalidInput, TransportError
 from .worktree_manager import WorktreeManager, parse_isolated
 from .lifecycle import Action, Opener, SessionFacts, decide
 from .transport import AGENT_KINDS, AmbiguousSend, Presence, Receipt, SessionTransport, Tri
@@ -420,6 +420,26 @@ class Dispatcher:
                 self.board.set_session_mark(view["attempt_id"], "released")
                 released.append(view)
         return released
+
+    def close_session(self, attempt_id: str) -> dict:
+        """The user closes the host session behind a finished attempt now. A worker the host still calls unfinished,
+        because the agent reported to the board only, is stopped instead of released."""
+        view = self.board.get_attempt(attempt_id)
+        session = view["session"]
+        if session is None or session["reusable"]:
+            raise NotSupervised("the board does not supervise a closable host session for this attempt")
+        if session["released"]:
+            raise SessionReleased("the session was already released")
+        if view["state"] not in ("succeeded", "failed"):
+            raise InvalidInput("the attempt has not finished, so its session is still in use")
+        transport = self.transports.get(view["target"]["adapter"])
+        ref = _latest_ref(view)
+        if transport.settled(ref):
+            transport.release(ref)
+        else:
+            transport.stop(ref)
+        self.board.set_session_mark(attempt_id, "released")
+        return self.board.get_attempt(attempt_id)["session"]
 
     def _stoppable(self, attempt_id: str, transport, ref: dict) -> bool:
         """True once the host has shown this unsettled worker idle on two passes at least the grace time apart.

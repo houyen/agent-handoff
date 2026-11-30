@@ -8,7 +8,7 @@ Policy (see the per-attempt worktree section of docs/agent-coordination-orca-orc
   * A worktree is removed only when the attempt is finished, its changes are saved, and the tree on disk still
     equals the saved tree. If it changed, the changes are saved again and nothing is removed.
   * A failed attempt keeps its worktree as evidence until the user removes it, unless nothing changed in it.
-    (The `kept` state exists in the table but this policy does not use it.)
+    A working copy the user pins (`kept`) is left alone by every pass until the user removes or unpins it.
   * Nothing is ever removed because of age.
 """
 
@@ -22,7 +22,7 @@ from pathlib import Path
 from . import attempt_worktrees as store
 from . import intents
 from .board import Board
-from .errors import BoardError, NotFound, TransportError
+from .errors import BoardError, InvalidInput, NotFound, TransportError
 from .orca_cli import OrcaCli
 from .store import utc_now
 from typing import Callable, NamedTuple
@@ -226,6 +226,30 @@ class WorktreeManager:
             return store.mark_needs_attention(txn, attempt_id, note)
 
     # ---- remove -------------------------------------------------------------------------------
+
+    def keep(self, attempt_id: str) -> dict:
+        """Pin a saved working copy: no pass removes it, and the user can still remove it by hand.
+
+        Only after its changes are saved, so pinning never stops them being captured. Repeating it changes nothing."""
+        row = store.get(self._board.store.conn, attempt_id)
+        if row is None:
+            raise NotFound(f"attempt {attempt_id} has no worktree")
+        if row["state"] == "kept":
+            return row
+        if row["state"] not in ("captured", "needs_attention"):
+            raise InvalidInput("a working copy can be kept once its changes are saved and while it still exists")
+        with self._board.store.transaction() as txn:
+            return store.mark_kept(txn, attempt_id)
+
+    def unkeep(self, attempt_id: str) -> dict:
+        """Let go of a pinned working copy; the passes may remove it again once it is safe."""
+        row = store.get(self._board.store.conn, attempt_id)
+        if row is None:
+            raise NotFound(f"attempt {attempt_id} has no worktree")
+        if row["state"] != "kept":
+            return row
+        with self._board.store.transaction() as txn:
+            return store.mark_unkept(txn, attempt_id)
 
     def remove(self, attempt_id: str) -> dict:
         """Remove the worktree if the attempt is finished and its saved changes are still exactly what is on disk."""

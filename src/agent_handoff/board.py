@@ -801,6 +801,21 @@ class Board:
             )
             return intents.attempt_view(conn, attempt_id)["session"]
 
+    def cancel_keep_open(self, attempt_id: str) -> dict:
+        """The user takes back "keep this session open": the lifecycle policy decides again on its next pass.
+
+        Safe to repeat. Refused, like asking to keep it, when there is no closable session or it is already released."""
+        with self.store.transaction() as conn:
+            view = intents.attempt_view(conn, attempt_id)
+            if view["session"] is None or view["session"]["reusable"]:
+                raise intents.NotSupervised("the board does not supervise a closable host session for this attempt")
+            if view["session"]["released"]:
+                raise intents.SessionReleased("the session was already released")
+            conn.execute("DELETE FROM settings WHERE key = ?", (f"keepopen:{attempt_id}",))
+            # "kept_open" is the policy's final mark; clear it so the next pass can make the decision again.
+            conn.execute("DELETE FROM settings WHERE key = ? AND value = 'kept_open'", (f"session:{attempt_id}",))
+            return intents.attempt_view(conn, attempt_id)["session"]
+
     def stall_state(self, attempt_id: str) -> dict | None:
         row = self.store.conn.execute("SELECT value FROM settings WHERE key = ?", (f"stall:{attempt_id}",)).fetchone()
         return json.loads(row["value"]) if row else None

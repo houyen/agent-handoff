@@ -210,6 +210,10 @@ class AgentHandoffService:
             ("POST", r"^/api/attempts/([^/]+)/complete$", self._post_attempt_complete),
             ("POST", r"^/api/agents/([^/]+)/unblock$", self._post_unblock),
             ("POST", r"^/api/attempts/([^/]+)/keep-open$", self._post_keep_open),
+            ("POST", r"^/api/attempts/([^/]+)/keep-open/undo$", self._post_keep_open_undo),
+            ("POST", r"^/api/attempts/([^/]+)/close-session$", self._post_close_session),
+            ("POST", r"^/api/attempts/([^/]+)/worktree/keep$", self._post_worktree_keep),
+            ("POST", r"^/api/attempts/([^/]+)/worktree/unkeep$", self._post_worktree_unkeep),
             ("POST", r"^/api/attempts/([^/]+)/worktree/remove$", self._post_worktree_remove),
             ("POST", r"^/api/attempts/([^/]+)/abandon$", self._post_abandon),
             ("POST", r"^/api/dispatch/run$", self._post_dispatch_run),
@@ -436,6 +440,38 @@ class AgentHandoffService:
         who.require_user()
         with self.lock:  # serialized with the session lifecycle pass, so a release cannot slip past the request
             return self.board.request_keep_open(attempt_id)
+
+    def _post_keep_open_undo(self, who, _query, _body, attempt_id):
+        who.require_user()
+        with self.lock:
+            return self.board.cancel_keep_open(attempt_id)
+
+    def _post_close_session(self, who, _query, _body, attempt_id):
+        who.require_user()
+        if self._dispatcher_factory is None:
+            raise ApiError(409, "no_dispatcher", "no transport is configured")
+        with self.lock:
+            return self._dispatcher_factory(self.board).close_session(attempt_id)
+
+    def _worktree_manager(self):
+        if self._dispatcher_factory is None:
+            raise ApiError(409, "no_dispatcher", "no worktree manager is configured")
+        manager = self._dispatcher_factory(self.board).worktrees
+        if manager is None:
+            raise ApiError(409, "no_worktrees", "this service does not manage worktrees")
+        return manager
+
+    def _post_worktree_keep(self, who, _query, _body, attempt_id):
+        who.require_user()
+        with self.lock:
+            row = self._worktree_manager().keep(attempt_id)
+            return {"state": row["state"], "name": row["name"]}
+
+    def _post_worktree_unkeep(self, who, _query, _body, attempt_id):
+        who.require_user()
+        with self.lock:
+            row = self._worktree_manager().unkeep(attempt_id)
+            return {"state": row["state"], "name": row["name"]}
 
     def _post_abandon(self, who, _query, _body, attempt_id):
         who.require_user()

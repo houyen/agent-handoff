@@ -135,5 +135,10 @@ def mark_needs_attention(conn: sqlite3.Connection, attempt_id: str, note: str) -
     return _move(conn, attempt_id, ("created", "captured"), "needs_attention", note=note)
 
 
+def mark_unkept(conn: sqlite3.Connection, attempt_id: str) -> dict:
+    """The user lets go of a pinned working copy: it is a saved, ordinary one again."""
+    return _move(conn, attempt_id, ("kept",), "captured")
+
+
 def mark_removed(conn: sqlite3.Connection, attempt_id: str) -> dict:
     return _move(conn, attempt_id, ("created", "captured", "kept", "needs_attention"), "removed")
