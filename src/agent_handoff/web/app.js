@@ -255,7 +255,8 @@ function cardButton(card, column, nowMs) {
     'aria-haspopup': 'dialog', 'aria-controls': 'detail', 'aria-expanded': String(currentId === card.task_id),
     onclick: () => openDetail(card.task_id, card.title) },
     h('strong', { className: 'card-title', text: card.title }),
-    h('span', { className: 'card-meta' }, repoChip(card.repo_name),
+    h('span', { className: 'card-meta' },
+      h('span', { className: 'id-chip', text: card.task_id }), repoChip(card.repo_name),
       card.agent ? h('span', { className: 'agent-chip', title: card.agent },
         h('span', { 'aria-hidden': 'true', text: '●' }), card.agent) : null,
       time ? h('time', { className: 'card-time', dateTime: card.updated_at, title: card.updated_at, text: time }) : null),
@@ -339,7 +340,8 @@ function renderDetail(data, targetData, banner) {
   const active = document.activeElement;
   $('detail-title').textContent = task.title;
   $('detail-title').title = task.title;
-  $('detail-meta').replaceChildren(statusLabel(taskStatus(task.status, task.reasons), 'status-badge'));
+  $('detail-meta').replaceChildren(h('span', { className: 'id-chip', text: task.task_id }),
+    statusLabel(taskStatus(task.status, task.reasons), 'status-badge'));
   const repo = repoChip(task.repo_name);
   if (repo) $('detail-meta').append(repo);
   const attention = task.reasons?.length ? h('section', { className: 'attention-summary' },
@@ -350,7 +352,8 @@ function renderDetail(data, targetData, banner) {
   const historyGroups = steps.filter((step) => step.intent?.attempts?.length).map((step) =>
     h('div', { className: 'history-group' }, h('h4', { text: step.title }),
       step.intent.attempts.map((attempt) => h('p', { className: 'history-row' },
-        h('span', { className: 'meta', text: `Attempt ${attempt.number}` }), statusLabel(attemptStatus(attempt), 'status-badge')))));
+        h('span', { className: 'meta', text: `Attempt ${attempt.number} · ${attempt.attempt_id}` }),
+        statusLabel(attemptStatus(attempt), 'status-badge')))));
   const history = h('section', {}, h('h3', { text: 'Attempt history' }),
     historyGroups.length ? historyGroups : h('p', { className: 'empty', text: 'No attempts yet' }));
   const artifactSection = h('section', {}, h('h3', { text: 'Artifacts' }),

@@ -442,7 +442,7 @@ button, input, select, textarea {
   box-shadow: 0 0 0 1px var(--accent);
 }
 
-.repo-chip, .agent-chip, .badge, .status-badge {
+.id-chip, .repo-chip, .agent-chip, .badge, .status-badge {
   max-width: 100%;
   padding: 2px var(--space-2);
   border-radius: var(--radius-control);
@@ -460,8 +460,13 @@ button, input, select, textarea {
   white-space: nowrap;
 }
 
-.agent-chip {
+.id-chip, .agent-chip {
   font-family: ui-monospace, monospace;
+}
+
+.id-chip { white-space: nowrap; }
+
+.agent-chip {
   font-weight: 500;
 }
 
