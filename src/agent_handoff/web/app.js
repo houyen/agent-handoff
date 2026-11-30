@@ -17,11 +17,28 @@ function h(tag, attrs = {}, ...children) {
 function storage(name) { try { return window[name]; } catch { return null; } }
 function read(name, key, fallback = '') { try { return storage(name).getItem(key) ?? fallback; } catch { return fallback; } }
 function write(name, key, value) { try { storage(name).setItem(key, value); } catch { /* Memory remains authoritative. */ } }
-let token = read('sessionStorage', 'agent-handoff-token');
-const fragment = new URLSearchParams(location.hash.slice(1));
-if (fragment.has('token')) {
-  token = fragment.get('token');
-  write('sessionStorage', 'agent-handoff-token', token);
+function loadToken(locationHash) {
+  const key = 'agent-handoff-token';
+  const fragmentToken = new URLSearchParams(locationHash.slice(1)).get('token');
+  if (fragmentToken !== null) {
+    write('localStorage', key, fragmentToken);
+    try { storage('sessionStorage')?.removeItem(key); } catch { /* Storage may be blocked. */ }
+    return fragmentToken;
+  }
+  const savedToken = read('localStorage', key, null);
+  if (savedToken !== null) return savedToken;
+
+  const legacyToken = read('sessionStorage', key, null);
+  if (legacyToken !== null) write('localStorage', key, legacyToken);
+  return legacyToken ?? '';
+}
+function forgetToken() {
+  for (const name of ['localStorage', 'sessionStorage']) {
+    try { storage(name)?.removeItem('agent-handoff-token'); } catch { /* Storage may be blocked. */ }
+  }
+}
+let token = loadToken(location.hash);
+if (new URLSearchParams(location.hash.slice(1)).has('token')) {
   history.replaceState(null, '', location.pathname + location.search);
 }
 let signedOut = false;
@@ -69,8 +86,10 @@ async function api(path, { quiet = false, ...options } = {}) {
     if (options.body) headers['Content-Type'] = 'application/json';
     const response = await fetch(path, { ...options, headers });
     if (response.status === 401) {
+      forgetToken();
+      token = '';
       signedOut = true;
-      $('auth-message').textContent = 'Open the link printed by `agent-handoff serve` to sign in.';
+      $('auth-message').textContent = 'Signed out. Run "agent-handoff serve --print-url" and open the link it prints.';
       $('auth-message').hidden = false;
       throw new Error('Authentication required');
     }
