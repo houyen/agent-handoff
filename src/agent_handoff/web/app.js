@@ -40,7 +40,20 @@ const columns = [
   ['done', 'Done', 'done'],
 ];
 const statusIcons = { waiting: '○', running: '▶', attention: '◆', done: '✓', failed: '×', stalled: 'Ⅱ' };
-const live = (message) => { $(currentId ? 'detail-live' : 'live').textContent = message; };
+const liveTimers = new Map();
+const live = (message, { persistent = false } = {}) => {
+  const region = $(currentId ? 'detail-live' : 'live');
+  clearTimeout(liveTimers.get(region));
+  liveTimers.delete(region);
+  region.classList.toggle('toast', !persistent);
+  region.textContent = message;
+  if (!persistent) {
+    liveTimers.set(region, setTimeout(() => {
+      region.textContent = '';
+      liveTimers.delete(region);
+    }, 3000));
+  }
+};
 function eventId() { return globalThis.crypto?.randomUUID?.() || `${Date.now()}-${Math.random().toString(36).slice(2)}-${Math.random().toString(36).slice(2)}`; }
 function actionId(key, payload) {
   const signature = JSON.stringify(payload);
@@ -73,7 +86,7 @@ async function api(path, options = {}) {
     }
     return data.result;
   } catch (error) {
-    live(`${options.method === 'POST' ? 'Could not save' : 'Could not load'}: ${error.message}`);
+    live(`${options.method === 'POST' ? 'Could not save' : 'Could not load'}: ${error.message}`, { persistent: true });
     throw error;
   }
 }
@@ -95,10 +108,18 @@ function setNeedsFilter(needs) {
 }
 syncNeedsFilter();
 function saveFilters() { for (const [key, value] of Object.entries(filters)) write('localStorage', `agent-handoff-${key === 'q' ? 'search' : key}`, String(value)); }
-$('repo').addEventListener('change', (event) => { filters.repo = event.target.value; saveFilters(); refreshBoard(); });
+function syncSelectTitle(select) { select.title = select.selectedOptions[0]?.textContent || ''; }
+$('repo').addEventListener('change', (event) => { filters.repo = event.target.value; syncSelectTitle(event.target); saveFilters(); refreshBoard(); });
 $('all').addEventListener('click', () => setNeedsFilter(false));
 $('needs').addEventListener('click', () => setNeedsFilter(true));
 $('search').addEventListener('input', (event) => { filters.q = event.target.value; saveFilters(); refreshBoard(); });
+document.addEventListener('keydown', (event) => {
+  if (event.key !== '/' || event.defaultPrevented || event.ctrlKey || event.metaKey ||
+      event.altKey || event.isComposing || $('detail').open) return;
+  if (event.target.isContentEditable || event.target.closest?.('input, textarea, select, [role="textbox"]')) return;
+  event.preventDefault();
+  $('search').focus();
+});
 async function refreshBoard() {
   if (signedOut || document.visibilityState !== 'visible') return;
   const sequence = ++boardSequence;
@@ -109,12 +130,19 @@ async function refreshBoard() {
   try {
     const data = await api(`/api/board?${query}`);
     if (sequence !== boardSequence) return;
+    const noMatches = Object.values(data.counts).every((count) => count === 0);
+    // Board counts respect the filters. Check the unfiltered counts before showing the first-card prompt.
+    const totals = noMatches && query.size ? (await api('/api/board')).counts : data.counts;
+    if (sequence !== boardSequence) return;
+    const emptyBoard = Object.values(totals).every((count) => count === 0);
+    const nowMs = Date.now();
     const active = document.activeElement;
     const focusedCard = active?.dataset?.taskId;
     const scrollX = window.scrollX, scrollY = window.scrollY;
     const repo = $('repo');
     repo.replaceChildren(h('option', { value: '', text: 'All repos' }), ...data.repos.map((item) => h('option', { value: item.repo_id, text: item.display_name })));
     repo.value = filters.repo;
+    syncSelectTitle(repo);
     $('needs-count').textContent = data.counts.needs_user;
     const nodes = columns.map(([key, title, tone]) => {
       const cards = data.columns[key] || [];
@@ -122,11 +150,14 @@ async function refreshBoard() {
         h('span', { className: 'column-dot', 'aria-hidden': 'true' }), title,
         h('span', { className: 'count', text: String(data.counts[key]) }));
       return h('section', { className: `column tone-${tone}`, 'aria-label': title }, heading,
-        cards.length ? cards.map((card) => cardButton(card, key)) : h('p', { className: 'empty', text: 'Nothing here' }));
+        cards.length ? cards.map((card) => cardButton(card, key, nowMs)) : h('p', { className: 'empty', text: 'Nothing here' }));
     });
     const board = $('board');
     const scrollLeft = board.scrollLeft;
-    board.replaceChildren(...nodes);
+    board.classList.toggle('board-empty', emptyBoard);
+    board.replaceChildren(...(emptyBoard
+      ? [h('p', { className: 'empty board-empty-message', text: 'No cards yet. Create a card with the CLI.' })]
+      : nodes));
     board.scrollLeft = scrollLeft;
     if (focusedCard) findCard(focusedCard)?.focus({ preventScroll: true });
     window.scrollTo(scrollX, scrollY);
@@ -165,24 +196,54 @@ function statusIcon(tone, className = 'status-icon') {
 function statusLabel([tone, label], className = 'status-line') {
   return h('span', { className: `${className} tone-${tone}` }, statusIcon(tone), label);
 }
-function reasonList(reasons, compact = false) {
-  return h(compact ? 'span' : 'ul', { className: 'reasons', role: 'list' }, reasons.map((reason) =>
-    h(compact ? 'span' : 'li', { className: 'reason', role: 'listitem' }, statusIcon(reasonStatus(reason)[0]),
+function reasonList(reasons) {
+  return h('ul', { className: 'reasons', role: 'list' }, reasons.map((reason) =>
+    h('li', { className: 'reason', role: 'listitem' }, statusIcon(reasonStatus(reason)[0]),
       h('span', { text: reason.replace(/^step /, 'Step ') }))));
 }
 function repoChip(name) {
   return name ? h('span', { className: 'repo-chip', title: name, text: name }) : null;
 }
-function cardButton(card, column) {
-  const status = taskStatus(column, card.reasons, card.active_label);
+// Relative time
+function relativeTime(iso, nowMs) {
+  if (typeof iso !== 'string' ||
+      !/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]00:00)$/.test(iso) ||
+      !Number.isFinite(nowMs)) return '';
+  const timestamp = Date.parse(iso);
+  if (!Number.isFinite(timestamp)) return '';
+  const date = new Date(timestamp).toISOString().slice(0, 10);
+  if (date !== iso.slice(0, 10)) return '';
+  const minutes = Math.floor((nowMs - timestamp) / 60000);
+  if (minutes < 1) return 'just now';
+  if (minutes < 60) return `${minutes} min ago`;
+  if (minutes < 1440) return `${Math.floor(minutes / 60)} h ago`;
+  if (minutes < 10080) return `${Math.floor(minutes / 1440)} d ago`;
+  return date;
+}
+// End relative time
+function cardButton(card, column, nowMs) {
+  const reasons = card.reasons || [];
+  const status = reasons.length
+    ? [reasonStatus(reasons[0])[0], reasons[0].replace(/^step /, 'Step ')]
+    : taskStatus(column, reasons, card.active_label);
+  const states = card.step_states || [];
+  const time = relativeTime(card.updated_at, nowMs);
   const button = h('button', { type: 'button', className: `card tone-${status[0]}`, title: card.title,
     'aria-haspopup': 'dialog', 'aria-controls': 'detail', 'aria-expanded': String(currentId === card.task_id),
     onclick: () => openDetail(card.task_id, card.title) },
     h('strong', { className: 'card-title', text: card.title }),
     h('span', { className: 'card-meta' }, repoChip(card.repo_name),
+      card.agent ? h('span', { className: 'agent-chip', title: card.agent },
+        h('span', { 'aria-hidden': 'true', text: '●' }), card.agent) : null,
+      time ? h('time', { className: 'card-time', dateTime: card.updated_at, title: card.updated_at, text: time }) : null),
+    h('span', { className: 'step-progress' },
+      states.length ? h('span', { className: 'step-bar', role: 'img', 'aria-label': `Steps: ${states.join(', ')}` },
+        states.map((state) => h('span', { className: `step-segment tone-${state}` }))) : null,
       h('span', { className: 'step-count', text: `${card.steps_done}/${card.steps_total} steps` })),
-    statusLabel(status),
-    card.reasons?.length ? reasonList(card.reasons, true) : null);
+    h('span', { className: 'card-status' }, statusLabel(status),
+      reasons.length > 1 ? h('span', { className: 'badge more-reasons' },
+        h('span', { 'aria-hidden': 'true', text: `+${reasons.length - 1}` }),
+        h('span', { className: 'sr-only', text: `${reasons.length - 1} more ${reasons.length === 2 ? 'reason' : 'reasons'}` })) : null));
   button.dataset.taskId = card.task_id;
   return button;
 }
@@ -195,7 +256,11 @@ async function openDetail(id, title) {
   $('detail-meta').replaceChildren();
   $('detail-live').textContent = '';
   $('decision-jump').hidden = true;
-  $('detail-content').replaceChildren(h('p', { className: 'empty', role: 'status', text: 'Loading task…' }));
+  $('detail-content').replaceChildren(h('div', { className: 'loading-skeleton', role: 'status' },
+    h('span', { className: 'sr-only', text: 'Loading task…' }),
+    h('span', { className: 'skeleton-line', 'aria-hidden': 'true' }),
+    h('span', { className: 'skeleton-line', 'aria-hidden': 'true' }),
+    h('span', { className: 'skeleton-line', 'aria-hidden': 'true' })));
   $('detail-content').scrollTop = 0;
   $('detail').showModal();
   await loadDetail(id);
@@ -227,6 +292,19 @@ function closeDetail() {
 }
 $('detail-close').addEventListener('click', closeDetail);
 $('detail').addEventListener('cancel', (event) => { event.preventDefault(); closeDetail(); });
+function onBackdrop(event) {
+  const drawer = event.currentTarget;
+  if (event.target !== drawer) return false;
+  const bounds = drawer.getBoundingClientRect();
+  return event.clientX < bounds.left || event.clientX >= bounds.right ||
+    event.clientY < bounds.top || event.clientY >= bounds.bottom;
+}
+let backdropPress = false;
+$('detail').addEventListener('pointerdown', (event) => { backdropPress = onBackdrop(event); });
+$('detail').addEventListener('click', (event) => {
+  if (backdropPress && onBackdrop(event)) closeDetail();
+  backdropPress = false;
+});
 $('decision-jump').addEventListener('click', () => {
   $('decision').scrollIntoView({ block: 'start' });
   $('decision-text').focus({ preventScroll: true });
@@ -301,23 +379,23 @@ function renderStep(step) {
 function renderStalled(attempt) {
   const minutes = Math.max(1, Math.round(Number(attempt.stalled.idle_seconds || 0) / 60));
   const button = h('button', { type: 'button', className: 'danger', text: 'Stop waiting and cancel this attempt', onclick: () => abandonAttempt(attempt.attempt_id, button) });
+  let summary, explanation;
   if (attempt.stalled.cause === 'quota') {
-    return h('div', { className: 'alert stalled-alert', role: 'alert' },
-      h('p', { text: `The agent hit a usage limit and has been idle for ${minutes} min.` }),
-      attempt.stalled.excerpt ? h('p', { className: 'note', text: attempt.stalled.excerpt }) : null,
-      h('p', { className: 'note', text: 'That model is paused. Cancel and send again: if the profile lists a fallback model, the next send uses it. Otherwise lift the pause under Target, or run: agent unblock --name <profile>' }),
-      h('div', { className: 'actions' }, button));
-  }
-  if (attempt.stalled.cause === 'auth') {
-    return h('div', { className: 'alert stalled-alert', role: 'alert' },
-      h('p', { text: `The agent needs to sign in again and has been idle for ${minutes} min.` }),
-      attempt.stalled.excerpt ? h('p', { className: 'note', text: attempt.stalled.excerpt }) : null,
-      h('p', { className: 'note', text: 'This agent profile is paused. After you sign in, lift the pause under Target, or run: agent unblock --name <profile>' }),
-      h('div', { className: 'actions' }, button));
+    summary = `The agent hit a usage limit and has been idle for ${minutes} min.`;
+    explanation = 'That model is paused. Cancel and send again: if the profile lists a fallback model, the next send uses it. Otherwise lift the pause under Target, or run: agent unblock --name <profile>';
+  } else if (attempt.stalled.cause === 'auth') {
+    summary = `The agent needs to sign in again and has been idle for ${minutes} min.`;
+    explanation = 'This agent profile is paused. After you sign in, lift the pause under Target, or run: agent unblock --name <profile>';
+  } else {
+    summary = `The agent looks stopped: the host has seen it idle for ${minutes} min and this step is not finished.`;
+    explanation = 'It may have hit an error or a usage limit. Cancelling lets you send the step again.';
   }
   return h('div', { className: 'alert stalled-alert', role: 'alert' },
-    h('p', { text: `The agent looks stopped: the host has seen it idle for ${minutes} min and this step is not finished.` }),
-    h('p', { className: 'note', text: 'It may have hit an error or a usage limit. Cancelling lets you send the step again.' }),
+    h('p', {}, h('strong', { text: summary })),
+    h('details', { className: 'stalled-details' },
+      h('summary', { text: 'Why and what to do' }),
+      attempt.stalled.excerpt ? h('p', { className: 'note', text: attempt.stalled.excerpt }) : null,
+      h('p', { className: 'note', text: explanation })),
     h('div', { className: 'actions' }, button));
 }
 async function abandonAttempt(attemptId, button) {
@@ -486,6 +564,8 @@ function renderDecision(data, targetData) {
   const isolation = h('select', { id: 'decision-isolation' }, ISOLATION_MODES.map(([value, text]) => h('option', { value, text })));
   const isolationRow = h('div', { hidden: true }, h('label', { htmlFor: 'decision-isolation', text: 'Worktree' }), isolation);
   const tier = h('select', { id: 'decision-tier' }, TIER_CHOICES.map(([value, text]) => h('option', { value, text })));
+  const selects = [step, target, isolation, tier];
+  for (const select of selects) select.addEventListener('change', () => syncSelectTitle(select));
   const tierRow = h('div', { hidden: true }, h('label', { htmlFor: 'decision-tier', text: 'Model' }), tier);
   const quotaBox = h('div', {});
   const syncIsolation = () => {
@@ -504,9 +584,10 @@ function renderDecision(data, targetData) {
   if (savedTarget >= 0) target.value = String(savedTarget);
   const defaultFor = () => defaultIsolation(data.steps.find((item) => item.step_id === step.value)?.role);
   isolation.value = defaultFor();
-  step.addEventListener('change', () => { selections.set(id, { ...selections.get(id), step: step.value }); isolation.value = defaultFor(); update(); });
+  step.addEventListener('change', () => { selections.set(id, { ...selections.get(id), step: step.value }); isolation.value = defaultFor(); syncSelectTitle(isolation); update(); });
   target.addEventListener('change', () => { selections.set(id, { ...selections.get(id), target: targets[Number(target.value)]?.session_ref }); syncIsolation(); update(); });
   syncIsolation();
+  selects.forEach(syncSelectTitle);
   update();
   save.addEventListener('click', () => submitDecision(false, data, textarea, step, target, isolation, tier, save, send));
   send.addEventListener('click', () => submitDecision(true, data, textarea, step, target, isolation, tier, save, send));

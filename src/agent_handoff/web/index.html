@@ -26,7 +26,7 @@
     </div>
   </header>
   <p id="auth-message" class="notice" hidden></p>
-  <div id="live" class="live" role="status" aria-live="polite"></div>
+  <div id="live" class="live" role="status" aria-live="polite" aria-atomic="true"></div>
   <main id="main" class="workspace">
     <section id="board" class="board" aria-label="Kanban board" tabindex="0"></section>
   </main>
@@ -41,7 +41,7 @@
         <button id="detail-close" class="secondary detail-close" type="button" autofocus>Close</button>
       </div>
     </header>
-    <div id="detail-live" class="live" role="status" aria-live="polite"></div>
+    <div id="detail-live" class="live" role="status" aria-live="polite" aria-atomic="true"></div>
     <div id="detail-content" class="detail-content"></div>
   </dialog>
 </body>
