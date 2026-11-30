@@ -159,6 +159,11 @@ def build_parser() -> argparse.ArgumentParser:
                 command.add_argument("--attempt", required=True)
                 command.add_argument("--outcome", required=True, choices=("succeeded", "failed"))
                 command.add_argument("--note", default="")
+    session = groups.add_parser("session", help="agent terminals driven by hand in Orca, and their cards").add_subparsers(dest="action", required=True)
+    session.add_parser("list", help="agent terminals, each with its card or none")
+    make_card = session.add_parser("card", help="make a card for a terminal that has none")
+    make_card.add_argument("--handle", required=True)
+    make_card.add_argument("--title")
     report = groups.add_parser("report").add_subparsers(dest="action", required=True)
     report.add_parser("models", help="per model: attempts, outcomes, time and the quota the work used")
     agent = groups.add_parser("agent").add_subparsers(dest="action", required=True)
@@ -344,7 +349,7 @@ def _run_serve(args: argparse.Namespace) -> dict:
 
     from .agent_quota import QuotaReader
     from .agents import AgentRegistry
-    from .service import AgentHandoffService, orca_targets_provider
+    from .service import AgentHandoffService, orca_sessions_provider, orca_targets_provider
 
     def make_dispatcher(board: Board):
         # the service itself holds the lock, and agents it dispatches report back to it over HTTP
@@ -354,6 +359,7 @@ def _run_serve(args: argparse.Namespace) -> dict:
     quota = QuotaReader()
     service = AgentHandoffService(
         Path(args.home).expanduser(), port=args.port, targets_provider=orca_targets_provider(registry, quota=quota), agent_registry=registry,
+        sessions_provider=orca_sessions_provider(),
         dispatcher_factory=make_dispatcher, auto_dispatch=not args.no_dispatch,
         collect_interval=0.0 if args.no_dispatch else 15.0,
     )
@@ -393,6 +399,17 @@ def run(argv: list[str]) -> dict:
         return {"ok": report["ok"], "problems": report["problems"]}
     board = Board(Path(args.home))
     try:
+        if args.group == "session":
+            from .orca_cli import OrcaCli
+            from .sessions import create_card_from_session, list_sessions
+
+            rows = OrcaCli().call("terminal", "list").get("terminals") or []
+            if args.action == "list":
+                return {"sessions": list_sessions(board, rows)}
+            row = next((r for r in rows if r.get("handle") == args.handle), None)
+            if row is None:
+                raise BoardError(f"no such session: {args.handle!r}")
+            return create_card_from_session(board, row, args.title)
         if (args.group, args.action) == ("report", "models"):
             from .model_report import model_report
 

@@ -32,6 +32,7 @@ from .blobs import verify_blob
 from .board import Board
 from .acceptance_checks import run_check
 from .agents import is_pool_ref
+from .sessions import create_card_from_session, list_sessions
 from .process_lock import DispatcherLock
 from .errors import (
     ArtifactMissing,
@@ -98,11 +99,13 @@ class AgentHandoffService:
         log: Callable[[str], None] | None = None,
         collect_interval: float = 0.0,
         agent_registry=None,
+        sessions_provider=None,
     ):
         self._home = Path(home).expanduser()
         self._dispatcher_lock: DispatcherLock | None = None
         self.board = Board(home, shared_across_threads=True)
         self._agent_registry = agent_registry
+        self._sessions_provider = sessions_provider or (lambda: {"available": False, "note": "no host connected", "sessions": []})
         self.lock = threading.RLock()  # one writer at a time; SQLite stays behind this lock
         self.user_token = secrets.token_urlsafe(32)
         self._targets_provider = targets_provider or (lambda: {"available": False, "note": "no host connected", "targets": []})
@@ -194,6 +197,8 @@ class AgentHandoffService:
         return [
             ("GET", r"^/api/board$", self._get_board),
             ("GET", r"^/api/targets$", self._get_targets),
+            ("GET", r"^/api/sessions$", self._get_sessions),
+            ("POST", r"^/api/sessions/card$", self._post_session_card),
             ("GET", r"^/api/tasks/([^/]+)$", self._get_task),
             ("GET", r"^/api/artifacts/([^/]+)/versions/(\d+)/preview$", self._get_preview),
             ("GET", r"^/api/artifacts/([^/]+)/versions/(\d+)/content$", self._get_content),
@@ -225,6 +230,32 @@ class AgentHandoffService:
     def _get_targets(self, who, _query, _body):
         who.require_user()
         return self._targets_provider()
+
+    def _board_started_terminals(self) -> set:
+        """Terminals the board opened for its own agents (one per model of a profile), which are not hand-driven sessions."""
+        if self._agent_registry is None:
+            return set()
+        from .json_map import JsonMap
+
+        lanes = JsonMap(self._agent_registry.path.parent / "lanes.json")
+        return set(lanes._load().values())
+
+    def _get_sessions(self, who, _query, _body):
+        who.require_user()
+        data = self._sessions_provider()
+        with self.lock:
+            sessions = list_sessions(self.board, data.get("sessions") or [], hide=self._board_started_terminals())
+        return {"available": data.get("available", False), "note": data.get("note", ""), "sessions": sessions}
+
+    def _post_session_card(self, who, _query, body):
+        who.require_user()
+        handle = str(body.get("handle") or "")
+        rows = (self._sessions_provider().get("sessions")) or []
+        row = next((r for r in rows if r.get("handle") == handle), None)
+        if row is None:
+            raise NotFound(f"no such session: {handle!r}")
+        with self.lock:
+            return create_card_from_session(self.board, row, body.get("title"), event_id=body.get("event_id"))
 
     def _get_task(self, who, _query, _body, task_id):
         who.require_task(task_id)
@@ -641,6 +672,21 @@ def _pool_target(registry, pool: str, reader) -> dict:
         "usable": bool(usable), "paused": False,
         "note": "" if usable else "no account of this pool can be used right now", "expect": {"agent": ref},
     }
+
+
+def orca_sessions_provider() -> Callable[[], dict]:
+    """The terminals Orca has open, for the sessions list. Orca not being reachable is an answer, not an error."""
+    from .errors import TransportError
+    from .orca_cli import OrcaCli
+
+    def provide() -> dict:
+        try:
+            rows = OrcaCli().call("terminal", "list").get("terminals") or []
+        except TransportError as error:
+            return {"available": False, "note": f"Orca is not reachable ({error.code})", "sessions": []}
+        return {"available": True, "note": "", "sessions": rows}
+
+    return provide
 
 
 def _quota_summary(profile, reader) -> list[dict]:
