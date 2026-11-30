@@ -23,6 +23,7 @@
         <span class="search-icon" aria-hidden="true"></span>
         <input id="search" type="search" placeholder="Search cards">
       </label>
+      <button id="sessions-open" class="secondary" type="button" aria-haspopup="dialog" aria-controls="sessions">Sessions</button>
     </div>
   </header>
   <p id="auth-message" class="notice" hidden></p>
@@ -43,6 +44,14 @@
     </header>
     <div id="detail-live" class="live" role="status" aria-live="polite" aria-atomic="true"></div>
     <div id="detail-content" class="detail-content"></div>
+  </dialog>
+  <dialog id="sessions" class="detail" aria-labelledby="sessions-title">
+    <header class="detail-header sessions-header">
+      <h2 id="sessions-title">Sessions</h2>
+      <button id="sessions-close" class="secondary" type="button" autofocus>Close</button>
+    </header>
+    <div id="sessions-live" class="live" role="status" aria-live="polite" aria-atomic="true"></div>
+    <div id="sessions-content" class="detail-content"></div>
   </dialog>
 </body>
 </html>

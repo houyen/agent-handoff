@@ -82,8 +82,8 @@ class SessionBlockTest(unittest.TestCase):
         self.assertTrue(any("stays open" in t for t in got["texts"]), got["texts"])
         self.assertFalse(any("closed" in t or "close" in t for t in got["texts"]), got["texts"])
 
-    def test_the_other_states_keep_their_messages_and_never_show_a_button(self):
-        self.assertFalse(self.out["requested"]["button"])
+    def test_the_other_states_keep_their_messages_and_only_a_kept_open_session_offers_to_let_go(self):
+        self.assertTrue(self.out["requested"]["button"])  # "Let it close again": the user may take the request back
         self.assertIn("This agent session will stay open.", self.out["requested"]["texts"])
         self.assertFalse(self.out["released"]["button"])
         self.assertIn("The agent session was closed after its result was stored.", self.out["released"]["texts"])

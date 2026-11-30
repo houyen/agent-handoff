@@ -43,6 +43,8 @@ async function loadDetail(id, banner) { calls.push(['loadDetail', id, banner ?? 
 const live = (message) => { calls.push(['live', message]); };
 __H__
 __FUNCS__
+function findByText(node, tag, text) { if (node.tagName === tag && node.textContent === text) return node;
+  for (const child of node.children || []) { const hit = findByText(child, tag, text); if (hit) return hit; } return null; }
 function find(node, tag) { if (node.tagName === tag) return node;
   for (const child of node.children || []) { const hit = find(child, tag); if (hit) return hit; } return null; }
 function paragraphs(node, out = []) { if (node.tagName === 'p') out.push(node.textContent);
@@ -53,14 +55,14 @@ function paragraphs(node, out = []) { if (node.tagName === 'p') out.push(node.te
   for (const state of states) {
     const node = renderWorktree({ attempt_id: 'AT-1', worktree: { state, name: '<b>wt-1</b>', branch: 'b', can_remove: false,
       diff_artifact_id: null, note: state === 'needs_attention' ? '<i>dirty files</i>' : null } });
-    result.render[state] = { lines: paragraphs(node), button: Boolean(find(node, 'button')) };
+    result.render[state] = { lines: paragraphs(node), button: Boolean(findByText(node, 'button', 'Remove working copy')) };
   }
   const based = renderWorktree({ attempt_id: 'AT-1', worktree: { state: 'created', name: 'wt', base: 'working_tree', can_remove: false } });
   const headed = renderWorktree({ attempt_id: 'AT-1', worktree: { state: 'created', name: 'wt', base: 'head', can_remove: false } });
   const gone = renderWorktree({ attempt_id: 'AT-1', worktree: { state: 'removed', name: 'wt', base: 'working_tree', can_remove: false } });
   result.render.base = { workingTree: paragraphs(based), head: paragraphs(headed), removed: paragraphs(gone) };
   const withButton = renderWorktree({ attempt_id: 'AT-1', worktree: { state: 'captured', name: 'wt', branch: 'b', can_remove: true, diff_artifact_id: 'AR-1', note: null } });
-  const button = find(withButton, 'button');
+  const button = findByText(withButton, 'button', 'Remove working copy');
   result.render.button = { text: button.textContent, type: button.type };
   await button.listeners.click();
   result.remove.success = { calls: calls.splice(0), disabled: button.disabled };
@@ -134,12 +136,12 @@ class WorktreeUiBehaviourTest(unittest.TestCase):
         render = self.result["render"]
         self.assertEqual(render["created"]["lines"], ["Working copy in use: <b>wt-1</b>"])
         self.assertEqual(render["captured"]["lines"], ["Changes saved to the card. Working copy: <b>wt-1</b>"])
-        self.assertEqual(render["kept"]["lines"], ["Working copy kept: <b>wt-1</b>"])
+        self.assertEqual(render["kept"]["lines"], ["Working copy kept: <b>wt-1</b>", "Kept: the board will not remove it."])
         self.assertEqual(render["needs_attention"]["lines"],
                          ["Working copy needs your attention: <b>wt-1</b>", "<i>dirty files</i>"])
         self.assertEqual(render["removed"]["lines"], ["Working copy removed after its changes were saved."])
 
-    def test_the_button_appears_only_when_removal_is_allowed(self):
+    def test_the_remove_button_appears_only_when_removal_is_allowed(self):
         for state in ["created", "captured", "kept", "needs_attention", "removed"]:
             self.assertFalse(self.result["render"][state]["button"], state)
         self.assertEqual(self.result["render"]["button"], {"text": "Remove working copy", "type": "button"})

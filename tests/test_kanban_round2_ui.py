@@ -203,7 +203,7 @@ async function check() {
   assert.equal($('board').children.length, 4);
   hasCards = false;
   await refreshBoard();
-  assert.equal($('board').textContent, 'No cards yet. Create a card with the CLI.');
+  assert.equal($('board').textContent, 'No cards yet. Create a card with the CLI. Or open Sessions to make a card from a terminal.');
   assert.equal(byClass($('board'), 'board-empty'), true);
 
   const press = (props = {}) => {

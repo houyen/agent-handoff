@@ -42,7 +42,7 @@ const columns = [
 const statusIcons = { waiting: '○', running: '▶', attention: '◆', done: '✓', failed: '×', stalled: 'Ⅱ' };
 const liveTimers = new Map();
 const live = (message, { persistent = false } = {}) => {
-  const region = $(currentId ? 'detail-live' : 'live');
+  const region = $(currentId ? 'detail-live' : $('sessions').open ? 'sessions-live' : 'live');
   clearTimeout(liveTimers.get(region));
   liveTimers.delete(region);
   region.classList.toggle('toast', !persistent);
@@ -115,7 +115,7 @@ $('needs').addEventListener('click', () => setNeedsFilter(true));
 $('search').addEventListener('input', (event) => { filters.q = event.target.value; saveFilters(); refreshBoard(); });
 document.addEventListener('keydown', (event) => {
   if (event.key !== '/' || event.defaultPrevented || event.ctrlKey || event.metaKey ||
-      event.altKey || event.isComposing || $('detail').open) return;
+      event.altKey || event.isComposing || $('detail').open || $('sessions').open) return;
   if (event.target.isContentEditable || event.target.closest?.('input, textarea, select, [role="textbox"]')) return;
   event.preventDefault();
   $('search').focus();
@@ -156,7 +156,7 @@ async function refreshBoard() {
     const scrollLeft = board.scrollLeft;
     board.classList.toggle('board-empty', emptyBoard);
     board.replaceChildren(...(emptyBoard
-      ? [h('p', { className: 'empty board-empty-message', text: 'No cards yet. Create a card with the CLI.' })]
+      ? [h('p', { className: 'empty board-empty-message', text: 'No cards yet. Create a card with the CLI. Or open Sessions to make a card from a terminal.' })]
       : nodes));
     board.scrollLeft = scrollLeft;
     if (focusedCard) findCard(focusedCard)?.focus({ preventScroll: true });
@@ -247,10 +247,10 @@ function cardButton(card, column, nowMs) {
   button.dataset.taskId = card.task_id;
   return button;
 }
-async function openDetail(id, title) {
-  openerId = id;
+async function openDetail(id, title, returnFocus = null) {
+  openerId = returnFocus || id;
   currentId = id;
-  findCard(id)?.setAttribute('aria-expanded', 'true');
+  if (!returnFocus) findCard(id)?.setAttribute('aria-expanded', 'true');
   $('detail-title').textContent = title;
   $('detail-title').title = title;
   $('detail-meta').replaceChildren();
@@ -286,9 +286,10 @@ async function loadDetail(id, banner = '') {
 function closeDetail() {
   currentId = null;
   $('detail').close();
-  const card = findCard(openerId);
+  const card = typeof openerId === 'string' ? findCard(openerId) : null;
   card?.setAttribute('aria-expanded', 'false');
-  (card || $('board')).focus({ preventScroll: true });
+  const returnFocus = typeof openerId === 'string' ? card : openerId;
+  (returnFocus || $('board')).focus({ preventScroll: true });
 }
 $('detail-close').addEventListener('click', closeDetail);
 $('detail').addEventListener('cancel', (event) => { event.preventDefault(); closeDetail(); });
@@ -352,10 +353,11 @@ function renderStep(step) {
   ];
   if (step.acceptance?.length) children.push(h('ul', { className: 'acceptance' },
     step.acceptance.map((item, index) => {
-      const line = acceptanceLine(item, latest?.checks?.[index]);
+      const check = latest?.checks?.[index];
+      const line = acceptanceLine(item, check);
       return h('li', { className: `acceptance-item acceptance-${line.status}` },
         h('span', { className: 'acceptance-text', text: item.text }),
-        h('span', { className: 'acceptance-state', text: line.detail }));
+        h('span', { className: 'acceptance-state', text: line.detail }), failedCheckOutput(check));
     })));
   if (latest) {
     const event = latest.events?.[latest.events.length - 1];
@@ -418,14 +420,23 @@ function renderSession(attempt) {
   const session = attempt.session;
   if (session.reusable) return h('p', { className: 'note', text: 'This agent terminal is shared and stays open.' });
   if (session.released) return h('p', { className: 'note', text: 'The agent session was closed after its result was stored.' });
-  if (session.keep_open_requested) return h('p', { className: 'note', text: 'This agent session will stay open.' });
+  const close = ['succeeded', 'failed'].includes(attempt.state) ? closeSessionControls(attempt.attempt_id) : null;
+  if (session.keep_open_requested) {
+    const undo = h('button', { type: 'button', className: 'secondary', text: 'Let it close again',
+      onclick: () => updateAttemptControl(attempt.attempt_id, 'keep-open/undo', undo, 'Keep-open request undone') });
+    return h('div', { className: 'session-controls' }, h('p', { className: 'note', text: 'This agent session will stay open.' }),
+      h('div', { className: 'actions' }, undo, close));
+  }
   // Only a read-only role's session is ever closed by the board. A writing role's stays open for you.
-  if (session.closes_after_result === false) return h('p', { className: 'note', text: 'This agent session stays open so you can continue it.' });
-  if (session.can_keep_open === false) return null; // for example a cancelled attempt: its worker is stopped
+  if (session.closes_after_result === false) {
+    const note = h('p', { className: 'note', text: 'This agent session stays open so you can continue it.' });
+    return close ? h('div', { className: 'session-controls' }, note, close) : note;
+  }
+  if (session.can_keep_open === false) return close;
   const button = h('button', { type: 'button', text: 'Keep session open', onclick: () => keepOpen(attempt.attempt_id, button) });
   // An older server does not say whether the policy applies, so the page then claims nothing about it.
   return h('div', { className: 'actions' }, button, session.closes_after_result === true
-    ? h('span', { className: 'note', text: 'This read-only session will be closed once its result is saved.' }) : null);
+    ? h('span', { className: 'note', text: 'This read-only session will be closed once its result is saved.' }) : null, close);
 }
 async function keepOpen(attemptId, button) {
   button.disabled = true;
@@ -436,6 +447,7 @@ async function keepOpen(attemptId, button) {
     button.disabled = false;
     // The session may have closed while the panel was open: show the real state instead of a stale button.
     if (error.code === 'session_released') await loadDetail(currentId, 'That session was already closed.');
+    if (error.code === 'not_supervised') await loadDetail(currentId, error.message);
   }
 }
 function renderWorktree(attempt) {
@@ -456,10 +468,20 @@ function renderWorktree(attempt) {
     lines.push(`Not copied because they look like secrets: ${shown}${leftOut.length > 5 ? ` and ${leftOut.length - 5} more` : ''}`);
   }
   const block = h('div', { className: 'worktree' }, lines.map((line) => h('p', { className: 'note', text: line })));
+  const actions = [];
   if (worktree.can_remove === true) {
     const button = h('button', { type: 'button', className: 'danger', text: 'Remove working copy', onclick: () => removeWorktree(attempt.attempt_id, button) });
-    block.append(h('div', { className: 'actions' }, button));
+    actions.push(button);
   }
+  const kept = worktree.state === 'kept';
+  if (kept) block.append(h('p', { className: 'note', text: 'Kept: the board will not remove it.' }));
+  if (kept || ['captured', 'needs_attention'].includes(worktree.state)) {
+    const button = h('button', { type: 'button', className: 'secondary', text: kept ? 'Stop keeping it' : 'Keep this working copy',
+      onclick: () => updateAttemptControl(attempt.attempt_id, kept ? 'worktree/unkeep' : 'worktree/keep', button,
+        kept ? 'Working copy is no longer kept' : 'Working copy kept') });
+    actions.push(button);
+  }
+  if (actions.length) block.append(h('div', { className: 'actions' }, actions));
   return block;
 }
 async function removeWorktree(attemptId, button) {
@@ -473,6 +495,54 @@ async function removeWorktree(attemptId, button) {
     else button.disabled = false;
   }
 }
+
+// Round 3 attempt controls and check output
+function failedCheckOutput(check) {
+  if (check?.status !== 'failed' || !check.tail) return null;
+  return h('details', { className: 'check-output' },
+    h('summary', { text: 'Output' }), h('pre', { className: 'note', text: check.tail }));
+}
+function closeSessionControls(attemptId) {
+  const close = h('button', { type: 'button', className: 'danger', text: 'Close session', onclick: () => {
+    close.hidden = true;
+    confirmation.hidden = false;
+    no.focus();
+  } });
+  const yes = h('button', { type: 'button', className: 'danger', text: 'Yes', onclick: async () => {
+    no.disabled = true;
+    await updateAttemptControl(attemptId, 'close-session', yes, 'Session closed');
+    no.disabled = false;
+  } });
+  const no = h('button', { type: 'button', className: 'secondary', text: 'No', onclick: () => {
+    confirmation.hidden = true;
+    close.hidden = false;
+    close.focus();
+  } });
+  const confirmation = h('div', { className: 'actions', role: 'group', 'aria-label': 'Close it?' },
+    h('span', { className: 'note', text: 'Close it?' }), yes, no);
+  confirmation.hidden = true;
+  return h('div', {}, close, confirmation);
+}
+async function updateAttemptControl(attemptId, action, button, message) {
+  if (button.disabled) return;
+  const taskId = currentId;
+  button.disabled = true;
+  try {
+    await api(`/api/attempts/${encodeURIComponent(attemptId)}/${action}`, { method: 'POST', body: JSON.stringify({}) });
+    live(message);
+    if (currentId === taskId) await loadDetail(taskId);
+  } catch (error) {
+    if (currentId === taskId && error.code === 'session_released') {
+      await loadDetail(taskId, 'That session was already closed.');
+    } else if (currentId === taskId && error.code === 'not_supervised') {
+      await loadDetail(taskId, error.message);
+    }
+  } finally {
+    button.disabled = false;
+  }
+}
+// End Round 3 attempt controls and check output
+
 async function resend(intent, confirmUnknown, button) {
   const payload = { confirm_unknown: confirmUnknown };
   const key = `resend:${intent}:${confirmUnknown}`;
@@ -655,6 +725,96 @@ function renderComments(id, comments) {
     h('div', { className: 'field' }, h('label', { htmlFor: 'comment-text', text: 'Comment' }), textarea),
     h('div', { className: 'actions' }, button));
 }
+
+// Sessions drawer
+let sessionsSequence = 0;
+async function openSessions() {
+  $('sessions-live').textContent = '';
+  const panel = $('sessions-content');
+  panel.replaceChildren(h('div', { className: 'loading-skeleton', role: 'status' },
+    h('span', { className: 'sr-only', text: 'Loading sessions…' }),
+    Array.from({ length: 3 }, () => h('span', { className: 'skeleton-line', 'aria-hidden': 'true' }))));
+  panel.scrollTop = 0;
+  $('sessions').showModal();
+  await loadSessions();
+}
+function closeSessions() {
+  ++sessionsSequence;
+  $('sessions').close();
+  $('sessions-open').focus({ preventScroll: true });
+}
+async function loadSessions(focusHandle) {
+  const sequence = ++sessionsSequence;
+  const panel = $('sessions-content');
+  try {
+    const data = await api('/api/sessions');
+    if (sequence !== sessionsSequence || !$('sessions').open) return;
+    const restoreFocus = focusHandle && (document.activeElement === document.body || panel.contains(document.activeElement));
+    panel.replaceChildren(...renderSessions(data));
+    if (restoreFocus) {
+      const button = [...panel.querySelectorAll('button[data-session-handle]')].find((item) => item.dataset.sessionHandle === focusHandle);
+      (button || $('sessions-close')).focus({ preventScroll: true });
+    }
+  } catch {
+    if (sequence === sessionsSequence && $('sessions').open) {
+      panel.replaceChildren(h('button', { className: 'secondary', type: 'button', text: 'Retry', onclick: () => {
+        $('sessions-live').textContent = '';
+        $('sessions-close').focus();
+        loadSessions();
+      } }));
+    }
+  }
+}
+function renderSessions({ available, note, sessions }) {
+  if (!available) return [h('p', { className: 'note', text: note || 'Orca is not reachable' })];
+  if (!sessions.length) return [h('p', { className: 'empty', text: 'No agent terminals are open.' })];
+  const groups = [
+    ['Without a card', sessions.filter((session) => !session.task_id)],
+    ['With a card', sessions.filter((session) => session.task_id)],
+  ];
+  return groups.filter(([, rows]) => rows.length).map(([heading, rows]) => h('section', {},
+    h('h3', { className: 'sessions-group-title', text: heading }),
+    h('ul', { className: 'sessions-list', role: 'list' }, rows.map(renderSessionRow))));
+}
+function renderSessionRow(session) {
+  const title = session.title || 'Untitled session';
+  const context = [session.worktree_label, session.branch].filter(Boolean).join(' · ');
+  const button = session.task_id
+    ? h('button', { type: 'button', className: 'secondary', text: session.task_id, 'aria-label': `Open card ${session.task_id} for ${title}`, onclick: () => {
+      closeSessions();
+      openDetail(session.task_id, title, $('sessions-open'));
+    } })
+    : h('button', { type: 'button', className: 'secondary', text: 'Create card', 'aria-label': `Create card for ${title}`,
+      onclick: () => createSessionCard(session.handle, button) });
+  button.dataset.sessionHandle = session.handle;
+  return h('li', { className: 'session-row' },
+    h('div', { className: 'session-description' },
+      h('div', { className: 'step-meta' }, h('span', { className: 'agent-chip', text: session.agent || 'Agent' }), h('strong', { text: title })),
+      context ? h('p', { className: 'note', text: context }) : null), button);
+}
+async function createSessionCard(handle, button) {
+  if (button.disabled) return;
+  const key = `session-card:${handle}`;
+  const payload = { handle };
+  button.disabled = true;
+  try {
+    await api('/api/sessions/card', { method: 'POST', body: JSON.stringify({ ...payload, event_id: actionId(key, payload) }) });
+    pending.delete(key);
+    await Promise.all([$('sessions').open && loadSessions(handle), refreshBoard()]);
+  } catch { /* The request reports its own error. */ }
+  finally { button.disabled = false; }
+}
+$('sessions-open').addEventListener('click', openSessions);
+$('sessions-close').addEventListener('click', closeSessions);
+$('sessions').addEventListener('cancel', (event) => { event.preventDefault(); closeSessions(); });
+let sessionsBackdropPress = false;
+$('sessions').addEventListener('pointerdown', (event) => { sessionsBackdropPress = onBackdrop(event); });
+$('sessions').addEventListener('click', (event) => {
+  if (sessionsBackdropPress && onBackdrop(event)) closeSessions();
+  sessionsBackdropPress = false;
+});
+// End Sessions drawer
+
 document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible') refreshBoard(); });
 refreshBoard();
 setInterval(() => { if (!signedOut && document.visibilityState === 'visible') refreshBoard(); }, 5000);
