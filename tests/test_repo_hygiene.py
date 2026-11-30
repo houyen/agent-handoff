@@ -26,7 +26,6 @@ ALLOWED_EXACT_FILES = frozenset({
     "LICENSE",
     ".gitignore",
     "pyproject.toml",
-    ".github/workflows/ci.yml",
 })
 
 CODE_SUFFIXES = frozenset({".py", ".sql", ".html", ".js", ".css"})
@@ -166,19 +165,13 @@ class RepoHygieneTest(unittest.TestCase):
             violations.extend(find_content_violations(rel, text))
         self.assertEqual(violations, [])
 
-    def test_ci_workflow_is_tracked_while_other_github_files_stay_ignored(self) -> None:
+    def test_github_directory_is_ignored(self) -> None:
         git_bin = _require_git_checkout(REPO_ROOT)
-        ci_rel = ".github/workflows/ci.yml"
-        self.assertTrue((REPO_ROOT / ci_rel).is_file(), f"missing {ci_rel}")
-
-        ci_ignored = subprocess.run(
-            [git_bin, "-C", str(REPO_ROOT), "check-ignore", ci_rel],
-            capture_output=True,
-            text=True,
-        )
-        self.assertEqual(ci_ignored.returncode, 1, f"{ci_rel} must not be ignored")
-
-        for ignored_rel in (".github/workflows/harness.yml", ".github/other.yml"):
+        for ignored_rel in (
+            ".github/workflows/ci.yml",
+            ".github/workflows/harness.yml",
+            ".github/other.yml",
+        ):
             res = subprocess.run(
                 [git_bin, "-C", str(REPO_ROOT), "check-ignore", ignored_rel],
                 capture_output=True,
@@ -199,7 +192,6 @@ class HygieneRulesUnitTest(unittest.TestCase):
             "LICENSE",
             ".gitignore",
             "pyproject.toml",
-            ".github/workflows/ci.yml",
             "docs/plan.md",
             ".github/workflows/harness.yml",
             "NOTES.md",
