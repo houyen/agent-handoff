@@ -230,6 +230,13 @@ class OrcaOrchestration:
             activity=result.get("activity"),
         )
 
+    def worker_tail(self, dispatch_id: str, limit: int = 20) -> list:
+        """The last output rows of the worker's terminal. A bounded read that consumes nothing on the host."""
+        result = self._cli.call("orchestration", "worker-read", "--dispatch", dispatch_id,
+                                "--source", "terminal", "--limit", str(limit))
+        rows = (result.get("terminal") or {}).get("tail")
+        return rows if isinstance(rows, list) else []
+
     def keep_open(self, dispatch_id: str) -> dict:
         """Cancel a pending automatic release (used while the result is not stored yet)."""
         return self._cli.call("orchestration", "worker-keep-open", "--dispatch", dispatch_id)

@@ -15,7 +15,7 @@ import os
 import re
 import tempfile
 from dataclasses import asdict, dataclass, fields
-from datetime import date
+from datetime import date, datetime, timezone
 from pathlib import Path
 
 from .errors import InvalidInput, NotFound, TransportError
@@ -41,6 +41,10 @@ class AgentProfile:
     enabled: bool = True
     expires_on: date | None = None
     note: str = ""
+    # Set by the board when the agent stopped for a reason that will not fix itself (a spent quota). Dispatch
+    # refuses the profile until `agent unblock`, or until the profile is replaced, for example with another model.
+    blocked_at: str | None = None
+    blocked_reason: str | None = None
 
     def validate(self) -> None:
         if not _NAME.match(self.name or ""):
@@ -158,8 +162,23 @@ class AgentRegistry:
         profiles[name] = AgentProfile.from_json({**profiles[name].to_json(), "enabled": enabled})
         self._save(profiles)
 
+    def set_blocked(self, name: str, reason: str, when: datetime | None = None) -> None:
+        profiles = self._load()
+        if name not in profiles:
+            raise NotFound(f"no agent named {name!r}")
+        stamp = (when or datetime.now(timezone.utc)).isoformat()
+        profiles[name] = AgentProfile.from_json({**profiles[name].to_json(), "blocked_at": stamp, "blocked_reason": reason})
+        self._save(profiles)
+
+    def clear_blocked(self, name: str) -> None:
+        profiles = self._load()
+        if name not in profiles:
+            raise NotFound(f"no agent named {name!r}")
+        profiles[name] = AgentProfile.from_json({**profiles[name].to_json(), "blocked_at": None, "blocked_reason": None})
+        self._save(profiles)
+
     def require_usable(self, name: str, today: date | None = None) -> AgentProfile:
-        """Return the profile or raise TransportError(unknown_agent | agent_disabled | agent_expired)."""
+        """Return the profile or raise TransportError(unknown_agent | agent_disabled | agent_expired | agent_quota_blocked)."""
         profile = self._load().get(name)
         if profile is None:
             raise TransportError(f"no agent named {name!r}", code="unknown_agent")
@@ -167,4 +186,11 @@ class AgentRegistry:
             raise TransportError(f"agent {name!r} is disabled", code="agent_disabled")
         if profile.expires_on is not None and (today or date.today()) >= profile.expires_on:
             raise TransportError(f"agent {name!r} expired on {profile.expires_on.isoformat()}", code="agent_expired")
+        if profile.blocked_at:
+            code = "agent_quota_blocked" if profile.blocked_reason == "quota" else "agent_blocked"
+            raise TransportError(
+                f"agent {name!r} is paused since {profile.blocked_at}: {profile.blocked_reason}. "
+                f"Check the account, then run `agent unblock --name {name}`",
+                code=code,
+            )
         return profile

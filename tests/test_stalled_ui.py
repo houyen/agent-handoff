@@ -44,6 +44,8 @@ function paragraphs(node, out = []) { if (node.tagName === 'p') out.push(node.te
   result.render = { lines: paragraphs(node), button: button.textContent, role: node.role };
   const tiny = renderStalled({ attempt_id: 'AT-7', stalled: { idle_seconds: 5 } });
   result.tiny = paragraphs(tiny)[0];
+  const quota = renderStalled({ attempt_id: 'AT-7', stalled: { idle_seconds: 540, cause: 'quota', excerpt: '<b>quota reached</b>' } });
+  result.quota = paragraphs(quota).join(' | ');
   const evil = renderStalled({ attempt_id: '<b>x</b>', stalled: { idle_seconds: 120, host_state: '<script>' } });
   result.evil = paragraphs(evil).join(' ');
   await button.listeners.click();
@@ -94,6 +96,12 @@ class StalledBehaviourTest(unittest.TestCase):
         self.assertEqual(got["button"], "Stop waiting and cancel this attempt")
         self.assertEqual(got["role"], "alert")
         self.assertIn("idle for 9 min", got["lines"][0])
+
+    def test_a_quota_stop_names_the_cause_quotes_the_line_and_says_how_to_resume(self):
+        text = self.out["quota"]
+        self.assertIn("usage limit", text)
+        self.assertIn("<b>quota reached</b>", text)  # shown as plain text, never parsed
+        self.assertIn("agent unblock", text)
 
     def test_a_short_idle_time_never_shows_zero_minutes(self):
         self.assertIn("idle for 1 min", self.out["tiny"])

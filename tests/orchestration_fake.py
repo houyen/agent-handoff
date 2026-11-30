@@ -54,6 +54,13 @@ class FakeOrchestration:
         self.dispatches[dispatch_id]["activity"] = activity
         self.dispatches[dispatch_id]["liveness"] = liveness
 
+    def set_tail(self, dispatch_id: str, lines: list) -> None:
+        """What `worker-read --source terminal` returns as the last output rows of the worker's terminal."""
+        self.dispatches[dispatch_id]["tail"] = list(lines)
+
+    def read_calls(self) -> list[list[str]]:
+        return [c for c in self.calls if c[1:3] == ["orchestration", "worker-read"]]
+
     def set_state(self, dispatch_id: str, state: str) -> None:
         self.dispatches[dispatch_id]["state"] = state
 
@@ -74,6 +81,7 @@ class FakeOrchestration:
             "orchestration task-list": self._task_list,
             "orchestration dispatch-show": self._dispatch_show,
             "orchestration worker-show": self._worker_show,
+            "orchestration worker-read": self._worker_read,
             "orchestration worker-release": self._worker_release,
             "orchestration worker-stop": self._worker_stop,
             "worktree list": self._worktree_list,
@@ -156,6 +164,14 @@ class FakeOrchestration:
             if dispatch["task_id"] == o["task"]:
                 return self._ok({"dispatch": {k: dispatch[k] for k in ("id", "task_id", "run_id", "assignee_handle")}})
         return self._error("not_found", "no dispatch")
+
+    def _worker_read(self, o: dict) -> RunResult:
+        dispatch = self.dispatches.get(o["dispatch"])
+        if dispatch is None or getattr(self, "fail_read", False):
+            return self._error("not_found", "no such dispatch")
+        rows = dispatch.get("tail", [])[-int(o.get("limit", 50)):]
+        return self._ok({"dispatchId": dispatch["id"], "source": o.get("source", "terminal"),
+                         "terminal": {"status": "running", "tail": rows, "truncated": False}})
 
     def _worker_show(self, o: dict) -> RunResult:
         dispatch = self.dispatches[o["dispatch"]]

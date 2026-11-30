@@ -148,7 +148,7 @@ def build_parser() -> argparse.ArgumentParser:
     add_agent.add_argument("--expires-on", help="YYYY-MM-DD, the first day the agent is not usable")
     add_agent.add_argument("--note", default="")
     add_agent.add_argument("--replace", action="store_true")
-    for name in ("remove", "enable", "disable", "check"):
+    for name in ("remove", "enable", "disable", "unblock", "check"):
         command = agent.add_parser(name)
         command.add_argument("--name", required=True)
         if name == "check":
@@ -177,6 +177,9 @@ def _run_agent(args: argparse.Namespace) -> dict:
         return {"removed": args.name}
     if args.action in ("enable", "disable"):
         registry.set_enabled(args.name, args.action == "enable")
+        return registry.get(args.name).to_json()
+    if args.action == "unblock":
+        registry.clear_blocked(args.name)
         return registry.get(args.name).to_json()
     try:
         today = date.fromisoformat(args.today) if args.today else None

@@ -80,3 +80,53 @@ class StalledApiTest(ServiceCase):
         self.assertEqual(self.error_code("POST", "/api/attempts/AT-999/abandon", {}, status=404), "not_found")
         token = self.seed.issue_capability(task, "comment", label="codex-worker")
         self.assertEqual(self.error_code("POST", f"/api/attempts/{attempt}/abandon", {}, token=token, status=403), "forbidden")
+
+    # ---- why the agent stopped -------------------------------------------------------------
+
+    def stall_with_tail(self, lines):
+        task, attempt = self.sent_attempt()
+        self.orca.set_tail(self.dispatch_id, lines)
+        self.orca.set_activity(self.dispatch_id, "idle")
+        self.service.collect_now()
+        return task, attempt
+
+    def test_a_quota_message_in_the_terminal_becomes_the_stated_cause(self):
+        task, _ = self.stall_with_tail(["thinking", "Third-party quota reached. Please switch to Gemini models"])
+        stalled = self.shown(task)["stalled"]
+        self.assertEqual(stalled["cause"], "quota")
+        self.assertIn("quota reached", stalled["excerpt"])
+        detail = self.result("GET", f"/api/tasks/{task}")
+        self.assertTrue(any("usage limit" in r for r in detail["task"]["reasons"]))
+
+    def test_a_quota_stop_pauses_the_profile_until_it_is_unblocked(self):
+        task, _ = self.stall_with_tail(["quota reached"])
+        profile = AgentRegistry(self.tmp / "agents.json").get("codex-main")
+        self.assertEqual(profile.blocked_reason, "quota")
+        # A new send to the same profile is refused before anything reaches the host.
+        starts = len(self.orca.start_calls())
+        step = self.seed.add_step(task, "again", "implementer")["step_id"]
+        self.seed.submit_intent(task_id=task, step_id=step,
+                                target={"adapter": "orca-orchestration", "session_ref": "codex-main"})
+        self.result("POST", "/api/dispatch/run", {})
+        self.assertEqual(len(self.orca.start_calls()), starts)
+
+    def test_a_stop_without_a_known_cause_is_reported_as_before_and_blocks_nothing(self):
+        task, _ = self.stall_with_tail(["all done", "waiting for input"])
+        stalled = self.shown(task)["stalled"]
+        self.assertIsNone(stalled["cause"])
+        self.assertIsNone(AgentRegistry(self.tmp / "agents.json").get("codex-main").blocked_at)
+
+    def test_the_terminal_is_read_once_per_stall_not_on_every_pass(self):
+        self.stall_with_tail(["quota reached"])
+        before = len(self.orca.read_calls())
+        self.service.collect_now()
+        self.service.collect_now()
+        self.assertEqual(len(self.orca.read_calls()), before)
+
+    def test_a_failed_read_still_flags_the_stall(self):
+        task, _ = self.sent_attempt()
+        self.orca.set_activity(self.dispatch_id, "idle")
+        self.orca.fail_read = True
+        self.service.collect_now()
+        self.assertIsNotNone(self.shown(task)["stalled"])
+        self.assertIsNone(self.shown(task)["stalled"]["cause"])

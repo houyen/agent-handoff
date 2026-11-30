@@ -255,9 +255,23 @@ class Dispatcher:
             mark.update(last_seen=now.isoformat(), host_state=info["state"], stage=info["stage"])
             if not mark["flagged"] and (now - datetime.fromisoformat(mark["first_idle"])).total_seconds() >= self.stall_after_seconds:
                 mark["flagged"] = True
+                cause = self._diagnose(transport, view, ref)
+                if cause:
+                    mark.update(cause=cause["cause"], excerpt=cause["excerpt"])
                 flagged.append(view)
             self.board.set_stall_state(attempt_id, mark)
         return flagged
+
+    @staticmethod
+    def _diagnose(transport, view: dict, ref: dict) -> dict | None:
+        """Ask the transport why the agent stopped. Once per stall; a host hiccup leaves the cause unknown."""
+        diagnose = getattr(transport, "diagnose_stop", None)
+        if diagnose is None:
+            return None
+        try:
+            return diagnose(view["target"]["session_ref"], ref)
+        except TransportError:
+            return None
 
     def abandon_stalled(self, attempt_id: str) -> dict:
         """The user stops waiting for a stalled attempt: cancel it and, best effort, stop its worker."""

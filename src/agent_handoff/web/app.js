@@ -184,6 +184,13 @@ function renderStep(step) {
 function renderStalled(attempt) {
   const minutes = Math.max(1, Math.round(Number(attempt.stalled.idle_seconds || 0) / 60));
   const button = h('button', { type: 'button', text: 'Stop waiting and cancel this attempt', onclick: () => abandonAttempt(attempt.attempt_id, button) });
+  if (attempt.stalled.cause === 'quota') {
+    return h('div', { className: 'alert', role: 'alert' },
+      h('p', { text: `The agent hit a usage limit and has been idle for ${minutes} min.` }),
+      attempt.stalled.excerpt ? h('p', { className: 'note', text: attempt.stalled.excerpt }) : null,
+      h('p', { className: 'note', text: 'This agent profile is paused. After you fix the account or pick another model, run: agent unblock --name <profile>' }),
+      h('div', { className: 'actions' }, button));
+  }
   return h('div', { className: 'alert', role: 'alert' },
     h('p', { text: `The agent looks stopped: the host has seen it idle for ${minutes} min and this step is not finished.` }),
     h('p', { className: 'note', text: 'It may have hit an error or a usage limit. Cancelling lets you send the step again.' }),

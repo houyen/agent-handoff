@@ -94,7 +94,10 @@ def derive_status(conn: sqlite3.Connection, task_id: str, board: Board | None = 
             shown = intents.attempt_view(conn, latest["attempt_id"])
             active_label = active_label or shown["label"]
             if shown["stalled"]:
-                reasons.append(f"step {position}: the agent stopped without finishing")
+                if shown["stalled"].get("cause") == "quota":
+                    reasons.append(f"step {position}: the agent hit a usage limit")
+                else:
+                    reasons.append(f"step {position}: the agent stopped without finishing")
         elif state == "succeeded":
             done_steps += 1
         elif state == "unknown_sent":

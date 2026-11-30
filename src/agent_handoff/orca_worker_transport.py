@@ -23,6 +23,7 @@ from typing import Callable
 from .agents import AgentProfile, AgentRegistry
 from .errors import BoardError, TransportError
 from .orca_cli import OrcaCli
+from .stop_cause import classify_stop
 from .orca_orchestration import (
     FoundWorker,
     OrcaOrchestration,
@@ -247,6 +248,22 @@ class OrcaWorkerTransport:
         status = self._orchestration.worker_status(dispatch_id)
         idle = status.state != "running" and (status.activity == "idle" or status.liveness == "exited")
         return {"idle": idle, "state": status.state, "stage": status.stage}
+
+    def diagnose_stop(self, session_ref: str, ref: dict) -> dict | None:
+        """Read the end of a stopped worker's terminal and say why it stopped, or None when nothing is recognised.
+
+        A spent quota will not fix itself, so it also pauses the profile: the next send to the same agent is refused
+        until the user runs `agent unblock` (or replaces the profile, for example with another model)."""
+        dispatch_id = ref.get("dispatch_id")
+        if not dispatch_id:
+            return None
+        found = classify_stop(self._orchestration.worker_tail(dispatch_id))
+        if found and found["cause"] == "quota":
+            try:
+                self._registry.set_blocked(split_ref(session_ref)[0], "quota")
+            except BoardError:
+                pass  # the profile was removed meanwhile: the stall still carries its cause
+        return found
 
     def idle(self, ref: dict) -> bool:
         return self.observe(ref)["idle"]

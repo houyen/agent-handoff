@@ -424,7 +424,8 @@ def stall_info(conn: sqlite3.Connection, attempt_id: str, attempt_state: str) ->
     # idle_seconds is "as of the last check" (last_seen - first_idle), so reading never depends on today's clock.
     idle = (datetime.fromisoformat(mark["last_seen"]) - datetime.fromisoformat(mark["first_idle"])).total_seconds()
     return {"since": mark["first_idle"], "idle_seconds": int(idle), "host_state": mark.get("host_state"),
-            "stage": mark.get("stage")}
+            "stage": mark.get("stage"),
+            "cause": mark.get("cause"), "excerpt": mark.get("excerpt")}
 
 
 def worktree_info(conn: sqlite3.Connection, attempt_id: str, attempt_state: str) -> dict | None:
