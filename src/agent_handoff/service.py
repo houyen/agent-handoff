@@ -160,6 +160,7 @@ class AgentHandoffService:
             dispatcher.manage_sessions()  # releases finished read-only sessions whose result is stored
             dispatcher.manage_worktrees()  # saves finished attempts' changes, removes worktrees that are safe to remove
             dispatcher.watch_stalls()  # flags agents that stopped without finishing their attempt
+            dispatcher.record_quota()  # what each finished attempt cost its account, for the model report
             return moved
 
     def stop(self) -> None:

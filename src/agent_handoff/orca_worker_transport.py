@@ -257,8 +257,30 @@ class OrcaWorkerTransport:
     @staticmethod
     def _choice_record(profile: AgentProfile, choice, pooled: bool = False) -> dict:
         reason = f"account {profile.name}, {choice.reason}" if pooled else choice.reason
-        return {"profile": profile.name, "model": choice.model, "tier": choice.tier, "group": choice.group,
-                "reason": reason, "downgraded": choice.downgraded}
+        record = {"profile": profile.name, "model": choice.model, "tier": choice.tier, "group": choice.group,
+                  "reason": reason, "downgraded": choice.downgraded}
+        if choice.weekly is not None:
+            record["quota_before"] = {"weekly": choice.weekly, "five_hour": choice.five_hour}
+        return record
+
+    def quota_reading(self, choice: dict) -> dict | None:
+        """What the account has left in the chosen model's group now, asked of the account itself (not memory).
+
+        Read once after an attempt ends, so the report can show what the work cost. Raises TransportError when the
+        account cannot be read."""
+        try:
+            profile = self._registry.get(str(choice.get("profile") or ""))
+        except BoardError:
+            return None
+        command = quota_command_of(profile)
+        if not command:
+            return None
+        snapshot = self._quota.read(command, fresh=True)
+        group = snapshot.group_of(self._quota.catalog(command), str(choice.get("model") or "")) if snapshot else None
+        if group is None:
+            raise TransportError("the account's quota could not be read", code="quota_unreadable")
+        now = datetime.now(timezone.utc)
+        return {"group": group.name, "weekly": window_left(group.weekly, now), "five_hour": window_left(group.five_hour, now)}
 
     def _choose_model(self, profile: AgentProfile, active: dict, hints: dict | None) -> str | None:
         """The profile's own model (with its fallbacks) unless the send asked for a tier and the profile lists models

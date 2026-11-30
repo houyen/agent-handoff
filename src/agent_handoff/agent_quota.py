@@ -155,10 +155,12 @@ class QuotaReader:
     def _now(self) -> float:
         return self._clock().timestamp()
 
-    def read(self, command: str) -> QuotaSnapshot | None:
+    def read(self, command: str, fresh: bool = False) -> QuotaSnapshot | None:
+        """The account's reading, from the command or from memory. `fresh` skips memory: used right after work, when
+        the point is to see what the work cost."""
         if not _PLAIN_WORD.match(command or ""):
             return None
-        cached = self._usage.get(command)
+        cached = None if fresh else self._usage.get(command)
         if cached is not None:
             stamp, snapshot = cached
             if self._now() - stamp < (self._ttl if snapshot is not None else self._failure_ttl):

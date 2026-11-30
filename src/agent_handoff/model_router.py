@@ -38,6 +38,8 @@ class Choice:
     reason: str
     downgraded: bool = False
     headroom: float | None = None  # room left in the model's quota group; None when the reading did not say
+    weekly: float | None = None  # the group's weekly and 5-hour fractions left when the model was chosen
+    five_hour: float | None = None
 
 
 def _pct(value: float) -> str:
@@ -45,7 +47,7 @@ def _pct(value: float) -> str:
 
 
 def _try_tier(config: RouterConfig, tier: str, snapshot: QuotaSnapshot | None, catalog: ModelCatalog,
-              blocked: set, now: datetime) -> tuple[str, str | None, str, float | None] | None:
+              blocked: set, now: datetime) -> tuple | None:
     for rank in config.tiers.get(tier, []):
         scored = []
         for index, model in enumerate(rank):
@@ -54,16 +56,16 @@ def _try_tier(config: RouterConfig, tier: str, snapshot: QuotaSnapshot | None, c
             group = snapshot.group_of(catalog, model) if snapshot is not None else None
             if group is None:
                 note = "quota unknown, first listed" if snapshot is None else "quota group not in the reading"
-                scored.append((1.0, -index, model, None, note, None))
+                scored.append((1.0, -index, model, None, note, None, None, None))
                 continue
             weekly, five = window_left(group.weekly, now), window_left(group.five_hour, now)
             if weekly < config.reserve_weekly or five < config.reserve_five_hour:
                 continue
             note = f"{group.name} has {_pct(group_headroom(group, now))} left (week {_pct(weekly)}, 5h {_pct(five)})"
-            scored.append((group_headroom(group, now), -index, model, group.name, note, group_headroom(group, now)))
+            scored.append((group_headroom(group, now), -index, model, group.name, note, group_headroom(group, now), weekly, five))
         if scored:
             best = max(scored)
-            return best[2], best[3], best[4], best[5]
+            return best[2], best[3], best[4], best[5], best[6], best[7]
     return None
 
 
@@ -83,10 +85,11 @@ def choose_model(config: RouterConfig, role: str | None, tier: str | None, snaps
     for step, name in enumerate(order):
         found = _try_tier(config, name, snapshot, catalog, blocked, now)
         if found:
-            model, group, note, headroom = found
+            model, group, note, headroom, weekly, five = found
             if step:
                 note = f"{wanted} tier unavailable, downgraded to {name}: {note}"
-            return Choice(model, name, group, f"{model}: {note}", downgraded=bool(step), headroom=headroom)
+            return Choice(model, name, group, f"{model}: {note}", downgraded=bool(step), headroom=headroom,
+                          weekly=weekly, five_hour=five)
     raise NoModelAvailable(
         f"no {wanted} model has quota left" + ("" if explicit else " (lower tiers are exhausted too)")
     )

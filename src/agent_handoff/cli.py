@@ -135,6 +135,8 @@ def build_parser() -> argparse.ArgumentParser:
         command.add_argument("--adapter", default="orca-terminal", choices=("orca-terminal", "orca-orchestration"))
         if name == "recover":
             command.add_argument("--lease-seconds", type=float, default=60.0)
+    report = groups.add_parser("report").add_subparsers(dest="action", required=True)
+    report.add_parser("models", help="per model: attempts, outcomes, time and the quota the work used")
     agent = groups.add_parser("agent").add_subparsers(dest="action", required=True)
     agent.add_parser("list")
     add_agent = agent.add_parser("add")
@@ -285,6 +287,7 @@ def _run_dispatch(board: Board, args: argparse.Namespace) -> dict:
         return {"resolved": [{"attempt_id": v["attempt_id"], "state": v["state"]} for v in resolved]}
     if args.action == "collect":
         moved = [{"attempt_id": v["attempt_id"], "state": v["state"]} for v in dispatcher.collect_completions()]
+        dispatcher.record_quota()
         released = [{"attempt_id": v["attempt_id"]} for v in dispatcher.manage_sessions()]
         cleaned = [{"attempt_id": r["attempt_id"]} for r in dispatcher.manage_worktrees()]
         stalled = [{"attempt_id": v["attempt_id"]} for v in dispatcher.watch_stalls()]
@@ -339,6 +342,10 @@ def run(argv: list[str]) -> dict:
         return {"ok": report["ok"], "problems": report["problems"]}
     board = Board(Path(args.home))
     try:
+        if (args.group, args.action) == ("report", "models"):
+            from .model_report import model_report
+
+            return model_report(board)
         if (args.group, args.action) == ("task", "create"):
             return board.create_task(args.repo, args.title, event_id=args.event_id)
         if (args.group, args.action) == ("task", "bind"):

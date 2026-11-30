@@ -813,6 +813,19 @@ class Board:
                 (f"session:{attempt_id}", mark, utc_now()),
             )
 
+    def quota_mark(self, attempt_id: str) -> dict | None:
+        """What the account had left right after this attempt ended ({"unreadable": True} if it could not be read)."""
+        row = self.store.conn.execute("SELECT value FROM settings WHERE key = ?", (f"quota:{attempt_id}",)).fetchone()
+        return json.loads(row["value"]) if row else None
+
+    def set_quota_mark(self, attempt_id: str, reading: dict) -> None:
+        with self.store.transaction() as conn:
+            conn.execute(
+                "INSERT INTO settings (key, value, updated_at) VALUES (?, ?, ?)"
+                " ON CONFLICT (key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
+                (f"quota:{attempt_id}", json.dumps(reading, sort_keys=True), utc_now()),
+            )
+
     def dispatch_enabled(self) -> bool:
         row = self.store.conn.execute("SELECT value FROM settings WHERE key = 'dispatch_enabled'").fetchone()
         return row is None or row["value"] == "1"

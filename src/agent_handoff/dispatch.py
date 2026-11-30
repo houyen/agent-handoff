@@ -281,6 +281,27 @@ class Dispatcher:
         except TransportError:
             return None
 
+    def record_quota(self) -> list[dict]:
+        """Read the account once after each attempt that ran on a model the board chose, and keep the reading.
+
+        Together with the reading taken when the model was chosen it shows what the work cost (see the model report).
+        An account that cannot be read is noted once, so it is not asked again on every pass."""
+        recorded: list[dict] = []
+        for view in self.board.attempts_in_states(("succeeded", "failed")):
+            choice = view.get("model_choice")
+            if not choice or self.board.quota_mark(view["attempt_id"]) is not None:
+                continue
+            read = getattr(self.transports.get(view["target"]["adapter"]), "quota_reading", None)
+            if read is None:
+                continue
+            try:
+                reading = read(choice) or {"unreadable": True}
+            except TransportError:
+                reading = {"unreadable": True}
+            self.board.set_quota_mark(view["attempt_id"], reading)
+            recorded.append(view)
+        return recorded
+
     def abandon_stalled(self, attempt_id: str) -> dict:
         """The user stops waiting for a stalled attempt: cancel it and, best effort, stop its worker."""
         view = self.board.get_attempt(attempt_id)
