@@ -26,15 +26,21 @@ if (fragment.has('token')) {
 }
 let signedOut = false;
 let currentId = null;
-let detailData = null;
 let targets = [];
 let openerId = null;
 let boardSequence = 0;
+let detailSequence = 0;
 const drafts = new Map();
 const selections = new Map(); // step and target chosen per card, so a refresh after a conflict keeps them
 const pending = new Map();
-const columns = [['ready', 'Ready'], ['in_progress', 'In progress'], ['needs_user', 'Needs you'], ['done', 'Done']];
-const live = (message) => { $('live').textContent = message; };
+const columns = [
+  ['ready', 'Ready', 'waiting'],
+  ['in_progress', 'In progress', 'running'],
+  ['needs_user', 'Needs you', 'attention'],
+  ['done', 'Done', 'done'],
+];
+const statusIcons = { waiting: '○', running: '▶', attention: '◆', done: '✓', failed: '×', stalled: 'Ⅱ' };
+const live = (message) => { $(currentId ? 'detail-live' : 'live').textContent = message; };
 function eventId() { return globalThis.crypto?.randomUUID?.() || `${Date.now()}-${Math.random().toString(36).slice(2)}-${Math.random().toString(36).slice(2)}`; }
 function actionId(key, payload) {
   const signature = JSON.stringify(payload);
@@ -67,7 +73,7 @@ async function api(path, options = {}) {
     }
     return data.result;
   } catch (error) {
-    live(`Could not save: ${error.message}`);
+    live(`${options.method === 'POST' ? 'Could not save' : 'Could not load'}: ${error.message}`);
     throw error;
   }
 }
@@ -76,10 +82,22 @@ function savedFilters() {
 }
 const filters = savedFilters();
 $('search').value = filters.q;
-$('needs').setAttribute('aria-pressed', String(filters.needs));
+function syncNeedsFilter() {
+  $('all').setAttribute('aria-pressed', String(!filters.needs));
+  $('needs').setAttribute('aria-pressed', String(filters.needs));
+}
+function setNeedsFilter(needs) {
+  if (needs === filters.needs) return;
+  filters.needs = needs;
+  syncNeedsFilter();
+  saveFilters();
+  refreshBoard();
+}
+syncNeedsFilter();
 function saveFilters() { for (const [key, value] of Object.entries(filters)) write('localStorage', `agent-handoff-${key === 'q' ? 'search' : key}`, String(value)); }
 $('repo').addEventListener('change', (event) => { filters.repo = event.target.value; saveFilters(); refreshBoard(); });
-$('needs').addEventListener('click', () => { filters.needs = !filters.needs; $('needs').setAttribute('aria-pressed', String(filters.needs)); saveFilters(); refreshBoard(); });
+$('all').addEventListener('click', () => setNeedsFilter(false));
+$('needs').addEventListener('click', () => setNeedsFilter(true));
 $('search').addEventListener('input', (event) => { filters.q = event.target.value; saveFilters(); refreshBoard(); });
 async function refreshBoard() {
   if (signedOut || document.visibilityState !== 'visible') return;
@@ -98,71 +116,165 @@ async function refreshBoard() {
     repo.replaceChildren(h('option', { value: '', text: 'All repos' }), ...data.repos.map((item) => h('option', { value: item.repo_id, text: item.display_name })));
     repo.value = filters.repo;
     $('needs-count').textContent = data.counts.needs_user;
-    const nodes = columns.map(([key, title]) => {
+    const nodes = columns.map(([key, title, tone]) => {
       const cards = data.columns[key] || [];
-      return h('section', { className: 'column', 'aria-label': title }, h('h2', {}, title, h('span', { text: String(data.counts[key]) })),
-        cards.length ? cards.map((card) => cardButton(card, key)) : h('p', { className: 'empty', text: 'No cards yet.' }));
+      const heading = h('h2', { className: 'column-heading' },
+        h('span', { className: 'column-dot', 'aria-hidden': 'true' }), title,
+        h('span', { className: 'count', text: String(data.counts[key]) }));
+      return h('section', { className: `column tone-${tone}`, 'aria-label': title }, heading,
+        cards.length ? cards.map((card) => cardButton(card, key)) : h('p', { className: 'empty', text: 'Nothing here' }));
     });
-    $('board').replaceChildren(...nodes);
+    const board = $('board');
+    const scrollLeft = board.scrollLeft;
+    board.replaceChildren(...nodes);
+    board.scrollLeft = scrollLeft;
     if (focusedCard) findCard(focusedCard)?.focus({ preventScroll: true });
     window.scrollTo(scrollX, scrollY);
   } catch { /* The request reports its own error. */ }
 }
 function findCard(id) { return [...$('board').querySelectorAll('button[data-task-id]')].find((button) => button.dataset.taskId === id); }
+function reasonStatus(reason) {
+  if (/usage limit/i.test(reason)) return ['stalled', 'Usage limit'];
+  if (/sign in/i.test(reason)) return ['stalled', 'Sign-in required'];
+  if (/stopped without finishing/i.test(reason)) return ['stalled', 'Agent stopped'];
+  if (/: failed$|: cancelled$/i.test(reason)) return ['failed', /failed$/i.test(reason) ? 'Attempt failed' : 'Attempt cancelled'];
+  if (/: a decision is needed$/i.test(reason)) return ['attention', 'Decision needed'];
+  return ['attention', ''];
+}
+function taskStatus(state, reasons = [], activeLabel) {
+  if (state === 'done') return ['done', 'Done'];
+  if (state === 'in_progress') {
+    const tone = !activeLabel || activeLabel === 'Running' || activeLabel === 'Sending' ? 'running' : 'waiting';
+    return [tone, activeLabel || 'In progress'];
+  }
+  if (state === 'needs_user') {
+    const [tone, summary] = reasonStatus(reasons[0] || '');
+    return [tone, summary ? `Waiting for you · ${summary.toLowerCase()}` : 'Waiting for you'];
+  }
+  return ['waiting', 'Ready'];
+}
+function attemptStatus(attempt) {
+  if (!attempt) return ['waiting', 'Waiting to start'];
+  if (attempt.stalled) return ['stalled', 'Stalled'];
+  const tones = { running: 'running', claimed: 'running', unknown_sent: 'attention', succeeded: 'done', failed: 'failed', cancelled: 'failed' };
+  return [tones[attempt.state] || 'waiting', attempt.label];
+}
+function statusIcon(tone, className = 'status-icon') {
+  return h('span', { className: `${className} tone-${tone}`, 'aria-hidden': 'true', text: statusIcons[tone] });
+}
+function statusLabel([tone, label], className = 'status-line') {
+  return h('span', { className: `${className} tone-${tone}` }, statusIcon(tone), label);
+}
+function reasonList(reasons, compact = false) {
+  return h(compact ? 'span' : 'ul', { className: 'reasons', role: 'list' }, reasons.map((reason) =>
+    h(compact ? 'span' : 'li', { className: 'reason', role: 'listitem' }, statusIcon(reasonStatus(reason)[0]),
+      h('span', { text: reason.replace(/^step /, 'Step ') }))));
+}
+function repoChip(name) {
+  return name ? h('span', { className: 'repo-chip', title: name, text: name }) : null;
+}
 function cardButton(card, column) {
-  const button = h('button', { type: 'button', className: 'card', onclick: () => openDetail(card.task_id) },
-    h('strong', { text: card.title }), h('span', { className: 'meta', text: card.repo_name }),
-    h('span', { className: 'meta', text: `${card.steps_done}/${card.steps_total} steps` }),
-    card.active_label ? h('span', { text: card.active_label }) : null,
-    column === 'needs_user' && card.reasons?.length ? h('ul', {}, card.reasons.map((reason) => h('li', { text: reason }))) : null);
+  const status = taskStatus(column, card.reasons, card.active_label);
+  const button = h('button', { type: 'button', className: `card tone-${status[0]}`, title: card.title,
+    'aria-haspopup': 'dialog', 'aria-controls': 'detail', 'aria-expanded': String(currentId === card.task_id),
+    onclick: () => openDetail(card.task_id, card.title) },
+    h('strong', { className: 'card-title', text: card.title }),
+    h('span', { className: 'card-meta' }, repoChip(card.repo_name),
+      h('span', { className: 'step-count', text: `${card.steps_done}/${card.steps_total} steps` })),
+    statusLabel(status),
+    card.reasons?.length ? reasonList(card.reasons, true) : null);
   button.dataset.taskId = card.task_id;
   return button;
 }
-async function openDetail(id) {
+async function openDetail(id, title) {
   openerId = id;
   currentId = id;
-  $('detail').hidden = false;
+  findCard(id)?.setAttribute('aria-expanded', 'true');
+  $('detail-title').textContent = title;
+  $('detail-title').title = title;
+  $('detail-meta').replaceChildren();
+  $('detail-live').textContent = '';
+  $('decision-jump').hidden = true;
+  $('detail-content').replaceChildren(h('p', { className: 'empty', role: 'status', text: 'Loading task…' }));
+  $('detail-content').scrollTop = 0;
+  $('detail').showModal();
   await loadDetail(id);
 }
 async function loadDetail(id, banner = '') {
+  if (!id) return;
+  const sequence = ++detailSequence;
   try {
     const [data, targetData] = await Promise.all([api(`/api/tasks/${encodeURIComponent(id)}`), api('/api/targets')]);
-    if (currentId !== id) return;
-    detailData = data;
+    if (currentId !== id || sequence !== detailSequence) return;
     targets = targetData.targets || [];
     renderDetail(data, targetData, banner);
-  } catch { /* Keep any current draft and panel visible. */ }
+  } catch {
+    if (currentId === id && sequence === detailSequence && $('decision-jump').hidden) {
+      $('detail-content').replaceChildren(h('div', { className: 'actions' },
+        h('button', { type: 'button', className: 'secondary', text: 'Retry', onclick: () => {
+          $('detail-live').textContent = '';
+          loadDetail(id);
+        } })));
+    }
+  }
 }
 function closeDetail() {
   currentId = null;
-  $('detail').hidden = true;
-  $('detail').replaceChildren();
-  findCard(openerId)?.focus({ preventScroll: true });
+  $('detail').close();
+  const card = findCard(openerId);
+  card?.setAttribute('aria-expanded', 'false');
+  (card || $('board')).focus({ preventScroll: true });
 }
-document.addEventListener('keydown', (event) => { if (event.key === 'Escape' && currentId) closeDetail(); });
+$('detail-close').addEventListener('click', closeDetail);
+$('detail').addEventListener('cancel', (event) => { event.preventDefault(); closeDetail(); });
+$('decision-jump').addEventListener('click', () => {
+  $('decision').scrollIntoView({ block: 'start' });
+  $('decision-text').focus({ preventScroll: true });
+});
 function renderDetail(data, targetData, banner) {
   const { task, steps, artifacts, comments } = data;
-  const panel = $('detail');
-  const title = h('h2', { id: 'detail-title', text: task.title });
-  panel.setAttribute('aria-labelledby', 'detail-title');
-  const header = h('div', { className: 'detail-header' }, h('div', {}, title, h('p', { className: 'meta', text: `${task.repo_name} · ${task.status}` }),
-    task.reasons?.length ? h('ul', { className: 'reasons' }, task.reasons.map((reason) => h('li', { text: reason }))) : null), h('button', { type: 'button', text: 'Close', onclick: closeDetail }));
-  const stepSection = h('section', {}, h('h3', { text: 'Steps' }), steps.map(renderStep));
-  const history = h('section', {}, h('h3', { text: 'Attempt history' }), steps.map((step) => h('div', {}, h('strong', { text: step.title }),
-    (step.intent?.attempts || []).map((attempt) => h('p', { text: `Attempt ${attempt.number}: ${attempt.label}` })) )));
-  const artifactSection = h('section', {}, h('h3', { text: 'Artifacts' }), artifacts.map(renderArtifact));
+  const panel = $('detail-content');
+  const active = document.activeElement;
+  $('detail-title').textContent = task.title;
+  $('detail-title').title = task.title;
+  $('detail-meta').replaceChildren(statusLabel(taskStatus(task.status, task.reasons), 'status-badge'));
+  const repo = repoChip(task.repo_name);
+  if (repo) $('detail-meta').append(repo);
+  const attention = task.reasons?.length ? h('section', { className: 'attention-summary' },
+    h('h3', {}, statusIcon('attention'), 'Needs your attention'), reasonList(task.reasons)) : null;
+  const stepSection = h('section', {}, h('h3', { text: 'Steps' }), steps.length
+    ? h('ol', { className: 'timeline', role: 'list' }, steps.map(renderStep)) : h('p', { className: 'empty', text: 'No steps yet' }));
+  const historyGroups = steps.filter((step) => step.intent?.attempts?.length).map((step) =>
+    h('div', { className: 'history-group' }, h('h4', { text: step.title }),
+      step.intent.attempts.map((attempt) => h('p', { className: 'history-row' },
+        h('span', { className: 'meta', text: `Attempt ${attempt.number}` }), statusLabel(attemptStatus(attempt), 'status-badge')))));
+  const history = h('section', {}, h('h3', { text: 'Attempt history' }),
+    historyGroups.length ? historyGroups : h('p', { className: 'empty', text: 'No attempts yet' }));
+  const artifactSection = h('section', {}, h('h3', { text: 'Artifacts' }),
+    artifacts.length ? artifacts.map(renderArtifact) : h('p', { className: 'empty', text: 'No artifacts yet' }));
   const decision = renderDecision(data, targetData);
   const commentSection = renderComments(task.task_id, comments);
-  panel.replaceChildren(header, banner ? h('p', { className: 'alert', role: 'alert', text: banner }) : nullNode(), stepSection, history, artifactSection, decision, commentSection);
+  const restoreFocus = panel.contains(active);
+  panel.replaceChildren(...[banner ? h('p', { className: 'alert', role: 'alert', text: banner }) : null,
+    attention, stepSection, decision, artifactSection, commentSection, history].filter(Boolean));
+  $('decision-jump').hidden = false;
+  if (restoreFocus || (active === document.body && $('detail').open)) {
+    const replacement = active.id && $(active.id);
+    (replacement && !replacement.disabled ? replacement : $('decision-jump')).focus({ preventScroll: true });
+  }
 }
 function nullNode() { return document.createTextNode(''); }
 function renderStep(step) {
   const attempts = step.intent?.attempts || [];
   const latest = attempts[attempts.length - 1];
-  const children = [h('h4', { text: `${step.position}. ${step.title}` }), h('p', { className: 'meta', text: step.role }),
-    h('ul', {}, (step.acceptance || []).map((item) => h('li', { text: `${item.check ? '✓ ' : ''}${item.text}` })))];
+  const status = attemptStatus(latest);
+  const children = [
+    h('h4', { className: 'step-heading' }, h('span', { className: 'step-number', text: `${step.position}.` }), step.title),
+    h('div', { className: 'step-meta' }, h('span', { className: 'badge', text: step.role }), statusLabel(status, 'status-badge')),
+  ];
+  if (step.acceptance?.length) children.push(h('ul', { className: 'acceptance' },
+    step.acceptance.map((item) => h('li', { text: `${item.check ? '✓ ' : ''}${item.text}` }))));
   if (latest) {
-    children.push(h('p', { text: `${latest.state}: ${latest.label}` }));
     const event = latest.events?.[latest.events.length - 1];
     if (latest.state === 'failed' && event?.evidence) {
       const evidence = event.evidence;
@@ -170,37 +282,40 @@ function renderStep(step) {
     }
     if (latest.primary_action === 'reconcile') {
       const check = h('input', { type: 'checkbox' });
-      const send = h('button', { type: 'button', text: 'Send anyway', disabled: true, onclick: () => resend(step.intent.intent_key, true, send) });
+      const send = h('button', { type: 'button', className: 'secondary', text: 'Send anyway', disabled: true, onclick: () => resend(step.intent.intent_key, true, send) });
       check.addEventListener('change', () => { send.disabled = !check.checked; });
       children.push(h('p', { text: 'Check the target before sending again' }), h('label', { className: 'checkbox' }, check, 'I understand it may be sent twice'), send);
     }
     if (latest.stalled) children.push(renderStalled(latest));
+    const agent = latest.target?.expect?.agent;
     const choice = modelChoiceText(latest);
-    if (choice) children.push(h('p', { className: 'note', text: choice }));
+    if (agent || choice) children.push(h('div', { className: 'step-meta' },
+      agent ? h('span', { className: 'badge', text: agent }) : null,
+      choice ? h('span', { className: 'note', text: choice }) : null));
     if (latest.session) children.push(renderSession(latest));
     if (latest.worktree) children.push(renderWorktree(latest));
     if (latest.can_resend) children.push(h('button', { type: 'button', text: 'Send again', onclick: (event) => resend(step.intent.intent_key, false, event.currentTarget) }));
   }
-  return h('div', { className: 'step' }, children);
+  return h('li', { className: 'step' }, statusIcon(status[0], 'timeline-node'), h('div', { className: 'step-content' }, children));
 }
 function renderStalled(attempt) {
   const minutes = Math.max(1, Math.round(Number(attempt.stalled.idle_seconds || 0) / 60));
-  const button = h('button', { type: 'button', text: 'Stop waiting and cancel this attempt', onclick: () => abandonAttempt(attempt.attempt_id, button) });
+  const button = h('button', { type: 'button', className: 'danger', text: 'Stop waiting and cancel this attempt', onclick: () => abandonAttempt(attempt.attempt_id, button) });
   if (attempt.stalled.cause === 'quota') {
-    return h('div', { className: 'alert', role: 'alert' },
+    return h('div', { className: 'alert stalled-alert', role: 'alert' },
       h('p', { text: `The agent hit a usage limit and has been idle for ${minutes} min.` }),
       attempt.stalled.excerpt ? h('p', { className: 'note', text: attempt.stalled.excerpt }) : null,
       h('p', { className: 'note', text: 'That model is paused. Cancel and send again: if the profile lists a fallback model, the next send uses it. Otherwise lift the pause under Target, or run: agent unblock --name <profile>' }),
       h('div', { className: 'actions' }, button));
   }
   if (attempt.stalled.cause === 'auth') {
-    return h('div', { className: 'alert', role: 'alert' },
+    return h('div', { className: 'alert stalled-alert', role: 'alert' },
       h('p', { text: `The agent needs to sign in again and has been idle for ${minutes} min.` }),
       attempt.stalled.excerpt ? h('p', { className: 'note', text: attempt.stalled.excerpt }) : null,
       h('p', { className: 'note', text: 'This agent profile is paused. After you sign in, lift the pause under Target, or run: agent unblock --name <profile>' }),
       h('div', { className: 'actions' }, button));
   }
-  return h('div', { className: 'alert', role: 'alert' },
+  return h('div', { className: 'alert stalled-alert', role: 'alert' },
     h('p', { text: `The agent looks stopped: the host has seen it idle for ${minutes} min and this step is not finished.` }),
     h('p', { className: 'note', text: 'It may have hit an error or a usage limit. Cancelling lets you send the step again.' }),
     h('div', { className: 'actions' }, button));
@@ -259,7 +374,7 @@ function renderWorktree(attempt) {
   }
   const block = h('div', { className: 'worktree' }, lines.map((line) => h('p', { className: 'note', text: line })));
   if (worktree.can_remove === true) {
-    const button = h('button', { type: 'button', text: 'Remove working copy', onclick: () => removeWorktree(attempt.attempt_id, button) });
+    const button = h('button', { type: 'button', className: 'danger', text: 'Remove working copy', onclick: () => removeWorktree(attempt.attempt_id, button) });
     block.append(h('div', { className: 'actions' }, button));
   }
   return block;
@@ -395,10 +510,15 @@ function renderDecision(data, targetData) {
   update();
   save.addEventListener('click', () => submitDecision(false, data, textarea, step, target, isolation, tier, save, send));
   send.addEventListener('click', () => submitDecision(true, data, textarea, step, target, isolation, tier, save, send));
-  return h('section', {}, h('h3', { text: 'Decision' }), h('p', { className: 'note', text: 'Comments and Save only never start an agent. Only Save and send does.' }),
-    h('label', { htmlFor: 'decision-text', text: 'Decision text' }), textarea, h('label', { htmlFor: 'decision-step', text: 'Step' }), step,
-    h('label', { htmlFor: 'decision-target', text: 'Target' }), target, renderPaused(targets), isolationRow, tierRow, quotaBox, !targetData.available ? h('p', { className: 'note', text: targetData.note }) : null,
-    h('div', { className: 'actions' }, save, send));
+  return h('section', { id: 'decision', className: 'decision' }, h('h3', { text: 'Decision' }),
+    h('div', { className: 'composer' },
+      h('div', { className: 'field' }, h('label', { htmlFor: 'decision-text', text: 'Decision text' }), textarea),
+      h('div', { className: 'decision-fields' },
+        h('div', { className: 'field' }, h('label', { htmlFor: 'decision-step', text: 'Step' }), step),
+        h('div', { className: 'field' }, h('label', { htmlFor: 'decision-target', text: 'Target' }), target)),
+      renderPaused(targets), isolationRow, tierRow, quotaBox, !targetData.available ? h('p', { className: 'note', text: targetData.note }) : null,
+      h('div', { className: 'composer-footer' }, h('p', { className: 'note', text: 'Only Save and send starts an agent.' }),
+        h('div', { className: 'actions' }, save, send))));
 }
 async function submitDecision(dispatch, data, textarea, step, target, isolation, tier, save, send) {
   const payload = { text: textarea.value, expected_revision: data.task.revision, viewed_artifacts: data.artifacts.map((item) => ({ artifact_id: item.artifact_id, version: item.latest_version })) };
@@ -432,9 +552,11 @@ function renderComments(id, comments) {
       pending.delete(key); live('Comment saved'); await loadDetail(id); refreshBoard();
     } catch { button.disabled = false; }
   } });
-  return h('section', {}, h('h3', { text: 'Comments' }), h('p', { className: 'note', text: 'Comments are only saved. They never start an agent.' }),
+  return h('section', {}, h('h3', { text: 'Comments' }),
     comments.map((comment) => h('div', { className: 'comment' }, h('strong', { text: comment.author }), ' ', comment.author_kind === 'agent' ? h('span', { className: 'badge', text: 'agent' }) : null,
-      h('p', { className: 'meta', text: comment.created_at }), h('p', { text: comment.body }))), h('label', { htmlFor: 'comment-text', text: 'Comment' }), textarea, button);
+      h('p', { className: 'meta', text: comment.created_at }), h('p', { className: 'comment-body', text: comment.body }))),
+    h('div', { className: 'field' }, h('label', { htmlFor: 'comment-text', text: 'Comment' }), textarea),
+    h('div', { className: 'actions' }, button));
 }
 document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible') refreshBoard(); });
 refreshBoard();
