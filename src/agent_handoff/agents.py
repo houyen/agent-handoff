@@ -306,16 +306,19 @@ POOL_PREFIX = "pool:"
 def is_pool_ref(name: str) -> bool:
     return name.startswith(POOL_PREFIX)
 
-# Models by tier for an Antigravity account, on the Claude scale. This is an inference, not a measurement: Opus-like
-# for Gemini 4 Neon (newest, offers XHigh) and Carbon (the Orchestrator's planner), Sonnet-like for Argon (the "pro"
-# subagent) and Claude Sonnet, Haiku-like for Gemini 3.8 Flash (the "flash" subagent), Hydrogen (the Orchestrator's
-# executor, used where speed matters) and GPT-OSS. Models in one inner list are equals: the one whose quota group has
-# the most room is used, which spares the scarcer group. Edit the profile to change any of it.
+# Models by tier for an Antigravity account, on the Claude scale, from what Google publishes (model cards and docs, as of
+# November 2026): Gemini 4 Neon and Carbon are Opus-class (their cards compare them with Claude Opus 5.5; Neon is the
+# cheaper and faster of the two, Carbon spends more thinking for the hardest long-horizon work); Hydrogen is
+# Sonnet-class (its card compares it with Claude Sonnet 5.5 and is "built for rapid execution"); Argon is the efficient
+# frontier model Carbon is built on, a little below Opus. Google publishes no Haiku-class Gemini 4, so the fast tier is
+# Hydrogen at low effort, older Gemini 3.8 Flash and GPT-OSS. These are Google's own benchmark tables, not
+# measurements on this board's tasks. Models in one inner list are equals: the one whose quota group has the most room
+# is used, which spares the scarcer group. Edit the profile to change any of it.
 ANTIGRAVITY_PRESET = {
     "model_tiers": {
         "strong": [["gemini-4-neon-high", "claude-opus-5-5-high"], ["gemini-4-carbon-high"]],
-        "balanced": [["gemini-4-argon-medium", "claude-sonnet-5-5-medium"], ["gemini-4-carbon-medium"]],
-        "fast": [["gemini-3.8-flash-medium", "gemini-4-hydrogen-medium"], ["gpt-oss-120b-medium"]],
+        "balanced": [["gemini-4-hydrogen-high", "claude-sonnet-5-5-medium"], ["gemini-4-argon-medium"]],
+        "fast": [["gemini-4-hydrogen-low", "gemini-3.8-flash-medium"], ["gpt-oss-120b-medium"]],
     },
     "role_tiers": {
         "planner": "strong", "verifier": "strong", "implementer": "balanced", "researcher": "balanced",
