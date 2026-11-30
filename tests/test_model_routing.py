@@ -188,7 +188,7 @@ class ModelChoiceOnTheCardTest(ServiceCase):
         self.registry = registry
         self.orca = FakeOrchestration()
         self.agy = FakeAgy()
-        reader = QuotaReader(self.agy)
+        reader = self.reader = QuotaReader(self.agy)
         transport = OrcaWorkerTransport(OrcaCli(binary="/fake/orca", runner=self.orca), registry, namespace="ns",
                                         quota=reader)
         self.service = AgentHandoffService(
@@ -237,6 +237,7 @@ class ModelChoiceOnTheCardTest(ServiceCase):
         self.assertNotIn("tier", attempt["target"])
 
     def test_the_target_list_shows_each_groups_room_and_whether_tiers_are_offered(self):
+        self.reader.read("agy")  # the list shows what is remembered; the first look only starts the reading
         targets = {t["session_ref"]: t for t in self.result("GET", "/api/targets")["targets"]}
         self.assertTrue(targets["agy"]["tiers"])
         self.assertFalse(targets["plain"]["tiers"])
@@ -247,6 +248,7 @@ class ModelChoiceOnTheCardTest(ServiceCase):
 
     def test_an_unreadable_quota_is_an_empty_list_not_an_error(self):
         self.agy.fail = True
+        self.reader.read("agy")
         targets = {t["session_ref"]: t for t in self.result("GET", "/api/targets")["targets"]}
         self.assertEqual(targets["agy"]["quota"], [])
 

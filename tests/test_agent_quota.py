@@ -127,3 +127,68 @@ class QuotaReaderTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+import threading  # noqa: E402
+
+
+class SlowRun:
+    """A reader command that takes as long as the test lets it."""
+
+    def __init__(self):
+        self.release = threading.Event()
+        self.started = threading.Event()
+        self.calls = 0
+
+    def __call__(self, argv, timeout_s):
+        if "/usage" in argv:
+            self.calls += 1
+            self.started.set()
+            assert self.release.wait(10)
+            return 0, USAGE
+        return 0, MODELS
+
+
+class PeekTest(unittest.TestCase):
+    """The target list must never wait for `agy`: it shows what is remembered and refreshes in the background."""
+
+    def make(self):
+        self.run = SlowRun()
+        self.now = NOW
+        return QuotaReader(self.run, ttl_seconds=120.0, clock=lambda: self.now)
+
+    def settle(self, reader, command="agy"):
+        self.run.started.wait(5)
+        self.run.release.set()
+        for _ in range(200):
+            if reader.peek(command) is not None:
+                return
+            threading.Event().wait(0.01)
+
+    def test_a_peek_returns_at_once_with_nothing_and_starts_one_refresh(self):
+        reader = self.make()
+        self.assertIsNone(reader.peek("agy"))
+        self.assertIsNone(reader.peek("agy"))
+        self.run.started.wait(5)
+        self.assertEqual(self.run.calls, 1)  # a second peek does not start a second refresh
+        self.settle(reader)
+
+    def test_once_the_refresh_is_done_the_peek_has_the_reading(self):
+        reader = self.make()
+        reader.peek("agy")
+        self.settle(reader)
+        self.assertEqual([g.name for g in reader.peek("agy").groups], ["Gemini Models", "Claude and GPT models"])
+
+    def test_a_stale_reading_is_still_shown_while_the_new_one_loads(self):
+        reader = self.make()
+        self.run.release.set()
+        first = reader.read("agy")
+        self.run.release.clear()
+        self.run.started.clear()
+        self.now += timedelta(seconds=300)
+        self.assertIs(reader.peek("agy"), first)
+        self.run.release.set()
+
+    def test_unsafe_commands_are_never_run(self):
+        self.assertIsNone(self.make().peek("agy; rm -rf /"))
+        self.assertEqual(self.run.calls, 0)

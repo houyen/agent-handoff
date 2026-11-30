@@ -174,7 +174,7 @@ class PoolOnTheCardTest(ServiceCase):
                 **({"model": "gemini-3.8-flash-high"} if not kw else kw)))
         self.orca = FakeOrchestration()
         self.orca.rewrite_titles_to = "agy2"
-        reader = QuotaReader(ByCommand({"agy": USAGE_AGY, "agy2": USAGE_AGY2}))
+        reader = self.reader = QuotaReader(ByCommand({"agy": USAGE_AGY, "agy2": USAGE_AGY2}))
         transport = OrcaWorkerTransport(OrcaCli(binary="/fake/orca", runner=self.orca), self.registry,
                                         namespace="ns", quota=reader)
         self.service = AgentHandoffService(
@@ -201,6 +201,8 @@ class PoolOnTheCardTest(ServiceCase):
         return self.result("GET", f"/api/tasks/{self.task}")["steps"][0]["intent"]["attempts"][-1]
 
     def test_the_target_list_offers_the_pool_with_every_accounts_quota(self):
+        self.reader.read("agy")  # the list shows what is remembered; the first look only starts the reading
+        self.reader.read("agy2")
         targets = {t["session_ref"]: t for t in self.result("GET", "/api/targets")["targets"]}
         pool = targets[POOL]
         self.assertTrue(pool["usable"] and pool["tiers"])

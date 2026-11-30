@@ -14,6 +14,7 @@ from __future__ import annotations
 import json
 import re
 import subprocess
+import threading
 import time
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
@@ -146,6 +147,8 @@ class QuotaReader:
         self._failure_ttl = failure_ttl_seconds
         self._timeout = timeout_seconds
         self._clock = clock or (lambda: datetime.now(timezone.utc))
+        self._refreshing: set[str] = set()
+        self._guard = threading.Lock()
         self._usage: dict[str, tuple[float, QuotaSnapshot | None]] = {}
         self._catalogs: dict[str, ModelCatalog] = {}
 
@@ -172,6 +175,33 @@ class QuotaReader:
             snapshot = QuotaSnapshot(snapshot.groups, read_at=self._clock())
         self._usage[command] = (self._now(), snapshot)
         return snapshot
+
+    def peek(self, command: str) -> QuotaSnapshot | None:
+        """What is remembered for this account, at once. Never waits for the command.
+
+        A reading that is missing or older than the time to live is refreshed in the background (one refresh per
+        account at a time), and the old reading, if any, is returned meanwhile. Used where a person is waiting on a page."""
+        if not _PLAIN_WORD.match(command or ""):
+            return None
+        cached = self._usage.get(command)
+        fresh = cached is not None and self._now() - cached[0] < (self._ttl if cached[1] is not None else self._failure_ttl)
+        if not fresh:
+            with self._guard:
+                start = command not in self._refreshing
+                self._refreshing.add(command)
+            if start:
+                threading.Thread(target=self._refresh, args=(command,), name="agent-quota-refresh", daemon=True).start()
+        return cached[1] if cached is not None else None
+
+    def _refresh(self, command: str) -> None:
+        try:
+            stamp = self._usage.get(command)
+            if stamp is not None:
+                self._usage[command] = (0.0, stamp[1])  # expired, so read() asks the command again
+            self.read(command)
+        finally:
+            with self._guard:
+                self._refreshing.discard(command)
 
     def catalog(self, command: str) -> ModelCatalog:
         if not _PLAIN_WORD.match(command or ""):

@@ -591,7 +591,7 @@ def _quota_summary(profile, reader) -> list[dict]:
     from .agents import quota_command_of
 
     command = quota_command_of(profile) if reader is not None and profile.model_tiers else None
-    snapshot = reader.read(command) if command else None
+    snapshot = reader.peek(command) if command else None  # never make the page wait for `agy`
     if snapshot is None:
         return []
     now = datetime.now(timezone.utc)
