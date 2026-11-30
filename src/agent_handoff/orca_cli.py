@@ -61,11 +61,35 @@ def _stable_code(value: object) -> str:
     return value if isinstance(value, str) and _CODE_PATTERN.match(value) else "orca_error"
 
 
+# Orchestration commands that act for a calling terminal (`--from`). Without one, Orca may pick whichever terminal
+# looks active, so a worker's messages land in a user's own session. Checked against `orca orchestration <cmd> --help`.
+SENDER_COMMANDS = frozenset({"run-create", "task-list", "worker-start", "dispatch", "dispatch-show"})
+
+
 class OrcaCli:
-    def __init__(self, binary: str | None = None, runner: Runner | None = None, timeout_s: float = 30.0):
+    def __init__(self, binary: str | None = None, runner: Runner | None = None, timeout_s: float = 30.0,
+                 sender: Callable[[], str | None] | None = None, require_sender: bool | None = None):
+        """`sender` returns the handle of the board's own Orca terminal; it wins over the calling terminal.
+        `require_sender` refuses a sender command when no handle is known; it defaults to on for the real host."""
         self._binary = binary
         self._runner = runner or subprocess_runner
         self._timeout_s = timeout_s
+        self._sender = sender
+        self._require_sender = (runner is None) if require_sender is None else require_sender
+
+    def _with_sender(self, args: tuple[str, ...]) -> tuple[str, ...]:
+        if len(args) < 2 or args[0] != "orchestration" or args[1] not in SENDER_COMMANDS or "--from" in args:
+            return args
+        handle = self._sender() if self._sender is not None else None
+        if not handle and self._require_sender:
+            handle = os.environ.get("ORCA_TERMINAL_HANDLE")
+        if handle:
+            return (*args, "--from", handle)
+        if self._require_sender:
+            raise TransportError(
+                "no Orca terminal to send orchestration commands from; nothing was sent", code="no_sender_terminal"
+            )
+        return args
 
     @property
     def binary(self) -> str:
@@ -75,7 +99,7 @@ class OrcaCli:
 
     def call(self, *args: str, timeout_s: float | None = None) -> dict:
         """Run `orca <args> --json` and return the `result` object. A failed envelope raises TransportError."""
-        argv = [self.binary, *args, "--json"]
+        argv = [self.binary, *self._with_sender(args), "--json"]
         completed = self._runner(argv, timeout_s if timeout_s is not None else self._timeout_s)
         try:
             envelope = json.loads(completed.stdout)

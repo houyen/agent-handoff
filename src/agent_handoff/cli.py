@@ -294,7 +294,23 @@ def _parse_acceptance(values: list[str]) -> list[dict]:
 _HELD_LOCKS: list = []  # kept for the life of this command
 
 
-def _make_dispatcher(board: Board, home: str, lock: bool = True, remote_url: str | None = None):
+def _known_checkout(db_path: Path) -> str | None:
+    """A folder of a repository this board knows that still exists: where the board's own Orca terminal opens.
+    Read through a separate read-only connection, so it is safe from any thread of the service."""
+    import sqlite3
+
+    try:
+        conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
+        try:
+            rows = conn.execute("SELECT path FROM checkouts ORDER BY checkout_id").fetchall()
+        finally:
+            conn.close()
+    except sqlite3.Error:
+        return None
+    return next((row[0] for row in rows if row[0] and Path(row[0]).is_dir()), None)
+
+
+def _make_dispatcher(board: Board, home: str, lock: bool = True, remote_url: str | None = None, sender=None):
     # Imported here so the plain task and artifact commands never need an Orca installation.
     from .agents import AgentRegistry
     from .dispatch import Dispatcher
@@ -310,7 +326,7 @@ def _make_dispatcher(board: Board, home: str, lock: bool = True, remote_url: str
         held = DispatcherLock(home)
         held.acquire()
         _HELD_LOCKS.append(held)
-    cli = OrcaCli()
+    cli = OrcaCli(sender=sender)
     transports = {
         "orca-terminal": OrcaTerminalTransport(cli),
         "orca-orchestration": OrcaWorkerTransport(
@@ -364,9 +380,17 @@ def _run_serve(args: argparse.Namespace) -> dict:
         token = board_signin.load_or_create(args.home)
         return {"url": f"http://127.0.0.1:{args.port}/#token={token}", "port": args.port}
 
+    from .orca_cli import OrcaCli
+    from .sender_terminal import SenderTerminal
+
+    # One board terminal for the whole service: orchestration commands name it as `--from`, so they never depend on
+    # which terminal (if any) started the service.
+    sender = SenderTerminal(OrcaCli(require_sender=False), Path(args.home).expanduser() / "sender-terminal.json",
+                            default_worktree=lambda: _known_checkout(service.board.store.db_path))
+
     def make_dispatcher(board: Board):
         # the service itself holds the lock, and agents it dispatches report back to it over HTTP
-        return _make_dispatcher(board, args.home, lock=False, remote_url=service.origin)
+        return _make_dispatcher(board, args.home, lock=False, remote_url=service.origin, sender=sender.handle)
 
     registry = AgentRegistry(Path(args.home).expanduser() / "agents.json")
     quota = QuotaReader()
