@@ -1,66 +1,133 @@
 # agent-handoff
 
-A local Kanban board that hands work between coding-agent sessions (Claude Code, Codex) running in [Orca](https://orca.build).
-
-> **Status:** early and unreleased. Expect breaking changes.
-
-## Features
-
-- Cards that keep the task, steps, decisions and produced files across sessions.
-- Exactly-once hand-off of a step to the agent session you choose.
-- Files stored by SHA-256, so a card can still show them after the worktree is gone.
-- Roles per step (`planner`, `researcher`, `implementer`, `verifier`, `recorder`).
-- Local web UI, SQLite storage, backup and restore. No third-party Python packages.
-
-Viewing the board, saving a comment or waiting for a file never calls a model. Only "Save and send" does.
+A local Kanban board for handing work between coding-agent sessions (such as Claude Code, Codex, or Antigravity) running in [Orca](https://orca.build). It tracks tasks, ordered steps with roles, decisions, SHA-256-indexed artifacts, and acceptance checks across sessions—with zero third-party Python or JavaScript dependencies.
 
 ## Requirements
 
-- Python 3.14
-- Git
-- Orca 1.4.x with the `orca` CLI, only to send work to agents. The rest works without it.
-- Developed on macOS. Other platforms are untested.
+- **Python 3.13+**
+- **Git**
+- **Orca** with the `orca` CLI (only needed when dispatching work to agent terminals; the board, CLI, and web UI work without it)
 
 ## Installation
 
-There is no package on PyPI yet. Run from source:
+Install it as a command-line tool:
+
+```bash
+pipx install .
+# or
+pip install .
+```
+
+This provides the `agent-handoff` command.
+
+Or run directly from source without installing:
 
 ```bash
 git clone <repository-url> agent-handoff
 cd agent-handoff
 export PYTHONPATH=src
-export AGENT_HANDOFF_HOME=~/.agent-handoff   # database and files; default ~/.agent-handoff
+python3 -m agent_handoff --help
 ```
 
-## Usage
+By default, state is stored in `~/.agent-handoff`. Override it with `--home <dir>` or `AGENT_HANDOFF_HOME=<dir>`.
+
+## 3-Minute Quick Start (No Orca Required)
+
+Create a task, add a step, and start the local web UI:
 
 ```bash
-python3 -m agent_handoff task create --repo /path/to/repo --title "Extract table 3.2"
-python3 -m agent_handoff step add --task T-1 --title "Normalize the table" --role implementer \
+agent-handoff task create --repo /path/to/your/repo --title "Normalize table 3.2"
+agent-handoff step add --task T-1 --title "Clean empty cells" --role implementer \
     --accept "no empty cell is invented:human"
-python3 -m agent_handoff artifact add --task T-1 --file table.csv --kind data_file
-python3 -m agent_handoff decision add --task T-1 --text "Keep empty cells empty"
-
-python3 -m agent_handoff serve --no-dispatch
+agent-handoff serve --no-dispatch
 ```
 
-`serve` prints a URL such as `http://127.0.0.1:PORT/#token=...`. Open it in a browser. Without `--no-dispatch`, "Save and send" sends the prompt to the Orca terminal you pick.
+`serve` prints a local URL such as `http://127.0.0.1:PORT/#token=...`. Open it in your browser to view the board, inspect steps, and record decisions or artifacts. (`--no-dispatch` records intents without sending them to Orca.)
 
-Every command prints one JSON object. Run `python3 -m agent_handoff --help` for the full list: `task`, `step`, `artifact`, `decision`, `intent`, `attempt`, `note`, `dispatch`, `backup`, `restore`, `serve`.
+## Core Features
+
+### Cards, Steps, and Roles
+Tasks (`task create`) are broken into ordered steps (`step add`), each assigned a role (`planner`, `researcher`, `implementer`, `verifier`, `recorder`, or `user`). Decisions (`decision add`) and files (`artifact add`, stored by SHA-256) stay attached to the card even after temporary worktrees are removed.
+
+### Attempts and Recovery
+Each time a step is sent to an agent, the board creates an attempt with its own isolated context and per-attempt token. If an agent stalls or hits a quota limit, you can retry or route the next attempt to another profile or fallback model without losing prior artifacts or decisions.
+
+### Agent Profiles and Pools
+A profile says which agent to start, with which model. Every profile that opens a new session needs a model, because the host refuses to start one without:
+
+```bash
+agent-handoff agent add --name codex-main --orca-agent codex --model gpt-6.2-sol --effort medium
+agent-handoff agent list
+```
+
+A profile can also list models by tier (strong, balanced, fast) so the board picks the model from the step's role and from the quota each account has left. The Antigravity preset does this, and `--pool` groups accounts that are interchangeable; sending work to `pool:<name>` lets the board pick the account. `agent route` shows what would run now without sending anything:
+
+```bash
+agent-handoff agent add --name agy --orca-agent antigravity --model gemini-4-hydrogen-high \
+    --preset antigravity --pool antigravity
+agent-handoff agent route --name pool:antigravity --role implementer
+```
+
+Pass `--fallback-model` to `agent add` to name models to use when one hits its quota, and `agent unblock --name <profile>` to lift a pause.
+
+### Sessions
+Inspect Orca agent terminals and attach a board card to a terminal that does not have one yet:
+
+```bash
+agent-handoff session list
+agent-handoff session card --handle <terminal-handle> --title "Investigate flaky test"
+```
+
+### Machine Acceptance Criteria
+Attach a command to a step with `--accept-run` and the board runs it itself after an attempt succeeds (without a shell, with a time limit) instead of trusting the agent's word:
+
+```bash
+agent-handoff step add --task T-1 --title "Run unit tests" --role verifier \
+    --accept-run "unit tests pass|python3 -m unittest discover -s tests -p 'test_*.py'"
+```
+
+### Reporting Back Over HTTP (`remote`)
+Dispatched agents report artifacts and attempt outcomes back to the running board service over HTTP using their per-attempt token (`AGENT_HANDOFF_URL` and `AGENT_HANDOFF_TOKEN`):
+
+```bash
+agent-handoff remote artifact add --attempt AT-1 --file output.csv --kind data_file
+agent-handoff remote attempt complete --attempt AT-1 --outcome succeeded --note "Normalized 42 rows"
+```
+
+### Model Usage Report
+View per-model attempts, outcomes, elapsed time, and quota usage:
+
+```bash
+agent-handoff report models
+```
+
+### Backup and Restore
+Create, verify, and restore portable backups (optionally including git bundles):
+
+```bash
+agent-handoff backup create --dest /path/to/backup-dir --git-bundles
+agent-handoff backup verify --src /path/to/backup-dir
+agent-handoff restore --src /path/to/backup-dir --map REPO_ID=/new/repo/path
+```
 
 ## Security
 
-The tool is single-user and trusts the local OS user. The web service binds to `127.0.0.1`, checks `Host` and `Origin`, and authenticates with a token from the URL fragment. Agents on the same OS user can still read the data folder directly.
+`agent-handoff` is a **single-user** local tool:
+- **OS-user trust boundary:** Dispatched agents run as your own OS user and can access files your user can read.
+- **Per-attempt tokens:** The web service binds to `127.0.0.1`, validates `Host` and `Origin`, and issues scoped per-attempt tokens (`AGENT_HANDOFF_TOKEN`) that limit what an agent can write through the HTTP API.
+- **Private data folder:** Keep `~/.agent-handoff` (and any custom `--home` directory) private to your user account.
 
 ## Tests
 
+Run the full unit test suite (requires Python 3.13+):
+
 ```bash
-python3 -m unittest discover -s tests -p 'test_*.py'
+PYTHONPATH=src python3 -m unittest discover -s tests -p 'test_*.py'
 ```
 
 ## Contributing
 
-Issues and pull requests are welcome. Keep code, comments and strings in English, add tests for behavior changes, and run the suite first.
+Issues and pull requests are welcome. Keep code, comments, and strings in English, add tests for behavior changes, and run the full test suite before submitting.
 
 ## License
 
