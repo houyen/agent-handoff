@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import sqlite3
 from contextlib import contextmanager
 from datetime import datetime, timezone
@@ -40,6 +41,22 @@ class Store:
         self._conn.execute("PRAGMA foreign_keys=ON")
         self._conn.execute("PRAGMA busy_timeout=5000")
         self._migrate()
+        self._tighten_posix_permissions()
+
+    def _tighten_posix_permissions(self) -> None:
+        if os.name != "posix":
+            return
+        for directory in (self.home, self.blob_dir, self.tmp_dir):
+            if directory.exists():
+                os.chmod(directory, 0o700)
+        for file_path in (
+            self.db_path,
+            Path(f"{self.db_path}-wal"),
+            Path(f"{self.db_path}-shm"),
+            self.home / "service.json",
+        ):
+            if file_path.exists():
+                os.chmod(file_path, 0o600)
 
     def close(self) -> None:
         self._conn.close()
