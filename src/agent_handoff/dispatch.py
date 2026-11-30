@@ -321,6 +321,19 @@ class Dispatcher:
             self.record_check(job["attempt_id"], job["index"], run_check(job["argv"], job["cwd"], job["timeout_s"]))
         return jobs
 
+    def manage_lanes(self) -> list[str]:
+        """Close the per-model terminals of terminal profiles that nobody has used for a while."""
+        idle = float(os.environ.get("AGENT_HANDOFF_LANE_IDLE_SECONDS", "7200"))
+        closed: list[str] = []
+        for transport in self.transports.values():
+            close = getattr(transport, "close_idle_lanes", None)
+            if close is not None:
+                try:
+                    closed += close(max_idle_seconds=idle)
+                except TransportError:
+                    continue  # a host hiccup says nothing about the lanes
+        return closed
+
     def record_quota(self) -> list[dict]:
         """Read the account once after each attempt that ran on a model the board chose, and keep the reading.
 

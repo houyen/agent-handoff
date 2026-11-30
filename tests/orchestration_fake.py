@@ -26,6 +26,7 @@ class FakeOrchestration:
         self.terminals: list[dict] = []
         self.deliveries: dict[str, int] = {}
         self.releases: list[str] = []
+        self.closed: list[str] = []
         self.stops: list[str] = []
         self.fail_stop_code: str | None = None
         self.calls: list[list[str]] = []
@@ -77,6 +78,7 @@ class FakeOrchestration:
             "terminal list": self._terminal_list,
             "terminal create": self._terminal_create,
             "terminal read": self._terminal_read,
+            "terminal close": self._terminal_close,
             "orchestration run-create": self._run_create,
             "orchestration run-list": self._run_list,
             "orchestration worker-start": self._worker_start,
@@ -123,6 +125,14 @@ class FakeOrchestration:
         self.add_terminal(handle, o["title"], o.get("identity", "antigravity"), worktree_path=path,
                           noisy_reads=self.created_terminal_noise)
         return self._ok({"terminal": {"handle": handle}})
+
+    def _terminal_close(self, o: dict) -> RunResult:
+        before = len(self.terminals)
+        self.terminals[:] = [t for t in self.terminals if t["handle"] != o["terminal"]]
+        if len(self.terminals) == before:
+            return self._error("terminal_not_found", "no such terminal")
+        self.closed.append(o["terminal"])
+        return self._ok({"close": {"handle": o["terminal"]}})
 
     def _terminal_read(self, o: dict) -> RunResult:
         terminal = next((t for t in self.terminals if t["handle"] == o["terminal"]), None)

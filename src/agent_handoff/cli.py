@@ -334,6 +334,7 @@ def _run_dispatch(board: Board, args: argparse.Namespace) -> dict:
     if args.action == "collect":
         moved = [{"attempt_id": v["attempt_id"], "state": v["state"]} for v in dispatcher.collect_completions()]
         dispatcher.record_quota()
+        dispatcher.manage_lanes()
         dispatcher.run_checks()
         released = [{"attempt_id": v["attempt_id"]} for v in dispatcher.manage_sessions()]
         cleaned = [{"attempt_id": r["attempt_id"]} for r in dispatcher.manage_worktrees()]

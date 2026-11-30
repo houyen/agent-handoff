@@ -168,6 +168,7 @@ class AgentHandoffService:
             dispatcher.manage_worktrees()  # saves finished attempts' changes, removes worktrees that are safe to remove
             dispatcher.watch_stalls()  # flags agents that stopped without finishing their attempt
             dispatcher.record_quota()  # what each finished attempt cost its account, for the model report
+            dispatcher.manage_lanes()  # closes per-model terminals nobody has used for hours
             jobs = dispatcher.pending_checks()
         # Acceptance commands can take minutes: they run without the lock, so the board stays usable meanwhile.
         results = [(job, run_check(job["argv"], job["cwd"], job["timeout_s"])) for job in jobs]

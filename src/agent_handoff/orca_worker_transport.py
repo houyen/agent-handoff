@@ -351,6 +351,33 @@ class OrcaWorkerTransport:
                                "five_hour": round(window_left(g.five_hour, now) * 100)})
         return {"choice": hints["choice"], "quota": groups}
 
+    def close_idle_lanes(self, max_idle_seconds: float = 7200.0, now_ms: float | None = None) -> list[str]:
+        """Close the lane terminals (one per model of a terminal profile) that have printed nothing for a long time.
+
+        The terminal's own "last output" time is the signal, so a lane an agent is still working in is never closed,
+        and one whose terminal is already gone is simply forgotten. Returns the handles it closed."""
+        lanes = self._lanes.items()
+        if not lanes:
+            return []
+        rows = {r.get("handle"): r for r in self._cli.call("terminal", "list").get("terminals") or []}
+        now = now_ms if now_ms is not None else time.time() * 1000
+        closed: list[str] = []
+        for key, handle in lanes.items():
+            row = rows.get(handle)
+            if row is None:
+                self._lanes.forget(key)
+                continue
+            last = row.get("lastOutputAt")
+            if not isinstance(last, (int, float)) or now - last <= max_idle_seconds * 1000:
+                continue  # busy, or it does not say: leave it
+            try:
+                self._cli.call("terminal", "close", "--terminal", handle)
+            except TransportError:
+                continue  # try again on a later pass
+            self._lanes.forget(key)
+            closed.append(handle)
+        return closed
+
     @staticmethod
     def _lane(profile: AgentProfile, model: str | None, worktree: str) -> tuple[AgentProfile, str | None]:
         """A terminal profile that chooses models runs each model in its own terminal, started with that model.

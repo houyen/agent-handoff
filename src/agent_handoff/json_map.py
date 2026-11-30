@@ -40,6 +40,9 @@ class JsonMap:
                 os.unlink(temp)
             raise
 
+    def items(self) -> dict:
+        return self._load()
+
     def get(self, key: str) -> str | None:
         return self._load().get(key)
 

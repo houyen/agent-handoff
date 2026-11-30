@@ -272,3 +272,46 @@ class PreviewAndPresetTest(RoutingBase):
         profile.validate()
         self.assertEqual(set(profile.role_tiers), {"planner", "researcher", "implementer", "verifier", "recorder"})
         self.assertEqual(set(profile.model_tiers), {"strong", "balanced", "fast"})
+
+
+class IdleLaneTest(RoutingBase):
+    """One terminal per model piles up; those nobody has used for a while are closed."""
+
+    HOUR_MS = 3600 * 1000
+
+    def lane(self, request="a", role="verifier"):
+        self.orca.rewrite_titles_to = "agy2"
+        self.send("agy2", request=request, role=role, tier="auto")
+        return self.orca.terminals[-1]
+
+    def test_a_lane_nobody_has_written_to_for_hours_is_closed_and_forgotten(self):
+        terminal = self.lane()
+        terminal["lastOutputAt"] = 1_000_000_000_000
+        closed = self.transport.close_idle_lanes(max_idle_seconds=7200, now_ms=1_000_000_000_000 + 3 * self.HOUR_MS)
+        self.assertEqual(closed, [terminal["handle"]])
+        self.assertEqual(self.orca.closed, [terminal["handle"]])
+        self.assertEqual(self.transport.close_idle_lanes(now_ms=1_000_000_000_000 + 9 * self.HOUR_MS), [])  # forgotten
+
+    def test_a_lane_with_recent_output_is_left_alone(self):
+        terminal = self.lane()
+        terminal["lastOutputAt"] = 1_000_000_000_000
+        self.assertEqual(self.transport.close_idle_lanes(max_idle_seconds=7200, now_ms=1_000_000_000_000 + self.HOUR_MS), [])
+        self.assertEqual(self.orca.closed, [])
+
+    def test_a_lane_whose_terminal_is_gone_is_forgotten_without_closing_anything(self):
+        self.lane()
+        self.orca.terminals.clear()
+        self.assertEqual(self.transport.close_idle_lanes(now_ms=2_000_000_000_000), [])
+        self.assertEqual(self.orca.closed, [])
+        self.orca.rewrite_titles_to = "agy2"
+        self.send("agy2", request="b", role="verifier", tier="auto")  # a new terminal is made, not a stale handle reused
+        self.assertEqual(len(self.orca.created_terminals()), 2)
+
+    def test_a_terminal_that_does_not_say_when_it_last_printed_is_not_touched(self):
+        self.lane()
+        self.assertEqual(self.transport.close_idle_lanes(now_ms=9_000_000_000_000), [])
+
+    def test_with_no_lanes_the_host_is_not_asked_anything(self):
+        calls = len(self.orca.calls)
+        self.assertEqual(self.transport.close_idle_lanes(), [])
+        self.assertEqual(len(self.orca.calls), calls)
