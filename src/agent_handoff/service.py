@@ -30,6 +30,7 @@ from urllib.parse import parse_qs, urlparse
 from . import views
 from .blobs import verify_blob
 from .board import Board
+from .acceptance_checks import run_check
 from .agents import is_pool_ref
 from .process_lock import DispatcherLock
 from .errors import (
@@ -164,7 +165,14 @@ class AgentHandoffService:
             dispatcher.manage_worktrees()  # saves finished attempts' changes, removes worktrees that are safe to remove
             dispatcher.watch_stalls()  # flags agents that stopped without finishing their attempt
             dispatcher.record_quota()  # what each finished attempt cost its account, for the model report
-            return moved
+            jobs = dispatcher.pending_checks()
+        # Acceptance commands can take minutes: they run without the lock, so the board stays usable meanwhile.
+        results = [(job, run_check(job["argv"], job["cwd"], job["timeout_s"])) for job in jobs]
+        if results:
+            with self.lock:
+                for job, result in results:
+                    dispatcher.record_check(job["attempt_id"], job["index"], result)
+        return moved
 
     def stop(self) -> None:
         self._stopping.set()

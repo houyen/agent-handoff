@@ -13,11 +13,14 @@ from __future__ import annotations
 import os
 import uuid
 from datetime import datetime, timezone
+from pathlib import Path
 from typing import Callable, Mapping
 
+from . import attempt_worktrees
+from .acceptance_checks import run_check
 from .attempts import InvalidTransition
 from .intents import NotStalled
-from .board import Board
+from .board import CHECK_DEFAULT_SECONDS, Board
 from .errors import BoardError, TransportError
 from .worktree_manager import WorktreeManager, parse_isolated
 from .lifecycle import Action, Opener, SessionFacts, decide
@@ -281,6 +284,43 @@ class Dispatcher:
         except TransportError:
             return None
 
+    # ---- machine acceptance criteria -------------------------------------------------------
+
+    def checks_pending(self, view: dict) -> bool:
+        """True while an attempt that succeeded still has a machine criterion the board has not run."""
+        return view["state"] == "succeeded" and any(c["status"] == "pending" for c in view.get("checks") or [])
+
+    def _check_cwd(self, view: dict) -> str | None:
+        """Where a criterion runs: the attempt's own working copy if it still has one, else the repository checkout."""
+        row = attempt_worktrees.get(self.board.store.conn, view["attempt_id"])
+        if row is not None and row["state"] != "removed" and Path(row["path"]).is_dir():
+            return row["path"]
+        return self.board.repo_checkout_path(view["task_id"])
+
+    def pending_checks(self) -> list[dict]:
+        """The commands to run now, as plain jobs, so a caller can run them without holding any lock of its own."""
+        jobs = []
+        for view in self.board.attempts_in_states(("succeeded",)):
+            pending = [i for i, c in enumerate(view.get("checks") or []) if c["status"] == "pending"]
+            if not pending:
+                continue
+            items = self.board.attempt_context(view["attempt_id"])["step"]["acceptance"]
+            cwd = self._check_cwd(view)
+            for index in pending:
+                jobs.append({"attempt_id": view["attempt_id"], "index": index, "argv": items[index]["run"], "cwd": cwd,
+                             "timeout_s": items[index].get("timeout_s", CHECK_DEFAULT_SECONDS), "text": items[index]["text"]})
+        return jobs
+
+    def record_check(self, attempt_id: str, index: int, result: dict) -> None:
+        self.board.set_check_mark(attempt_id, index, result)
+
+    def run_checks(self) -> list[dict]:
+        """Run every pending machine criterion and keep the results. Returns the jobs that ran."""
+        jobs = self.pending_checks()
+        for job in jobs:
+            self.record_check(job["attempt_id"], job["index"], run_check(job["argv"], job["cwd"], job["timeout_s"]))
+        return jobs
+
     def record_quota(self) -> list[dict]:
         """Read the account once after each attempt that ran on a model the board chose, and keep the reading.
 
@@ -320,7 +360,9 @@ class Dispatcher:
 
     def manage_worktrees(self) -> list[dict]:
         """Save finished attempts' changes and remove worktrees that are safe to remove."""
-        return self.worktrees.sweep(ready=self._host_quiet) if self.worktrees is not None else []
+        # A working copy stays until the criteria that run in it have run.
+        return (self.worktrees.sweep(ready=lambda v: self._host_quiet(v) and not self.checks_pending(v))
+                if self.worktrees is not None else [])
 
     def _host_quiet(self, view: dict) -> bool:
         """True when closing the attempt's terminal cannot cut a worker off: the host shows it settled or idle, or

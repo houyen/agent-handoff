@@ -356,6 +356,7 @@ def attempt_view(conn: sqlite3.Connection, attempt_id: str) -> dict:
     session = session_info(conn, attempt_id, events, row["state"])
     worktree = worktree_info(conn, attempt_id, row["state"])
     stalled = stall_info(conn, attempt_id, row["state"])
+    checks = check_info(conn, attempt_id, row["step_id"], row["state"])
     return {
         "attempt_id": row["attempt_id"],
         "intent_key": row["intent_key"],
@@ -379,7 +380,36 @@ def attempt_view(conn: sqlite3.Connection, attempt_id: str) -> dict:
         "worktree": worktree,
         "stalled": stalled,
         "model_choice": _model_choice(events),
+        "checks": checks,
     }
+
+
+def check_info(conn: sqlite3.Connection, attempt_id: str, step_id: str, attempt_state: str) -> list[dict]:
+    """One entry per acceptance criterion of the step, saying whether the program has checked it.
+
+    status: human (a person judges it), unchecked (marked machine but with no command, so nothing checks it),
+    waiting (the attempt has not succeeded yet), pending (succeeded, the board has not run it yet), passed or failed."""
+    row = conn.execute("SELECT acceptance_json FROM steps WHERE step_id = ?", (step_id,)).fetchone()
+    items = json.loads(row["acceptance_json"]) if row else []
+    out = []
+    for index, item in enumerate(items):
+        entry = {"text": item["text"], "check": item["check"]}
+        if item["check"] == "human":
+            entry["status"] = "human"
+        elif not item.get("run"):
+            entry["status"] = "unchecked"
+        else:
+            entry["run"] = item["run"]
+            mark = conn.execute("SELECT value FROM settings WHERE key = ?", (f"check:{attempt_id}:{index}",)).fetchone()
+            if mark is not None:
+                result = json.loads(mark["value"])
+                entry.update(exit=result["exit"], seconds=result.get("seconds"), timed_out=result.get("timed_out", False),
+                             tail=result.get("tail", ""))
+                entry["status"] = "passed" if result["exit"] == 0 and not result.get("timed_out") else "failed"
+            else:
+                entry["status"] = "pending" if attempt_state == "succeeded" else "waiting"
+        out.append(entry)
+    return out
 
 
 def _model_choice(events: list[dict]) -> dict | None:

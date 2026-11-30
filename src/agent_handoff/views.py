@@ -117,8 +117,18 @@ def derive_status(conn: sqlite3.Connection, task_id: str, board: Board | None = 
                 else:
                     reasons.append(f"step {position}: the agent stopped without finishing")
         elif state == "succeeded":
-            done_steps += 1
-            step_states.append("done")
+            checks = intents.attempt_view(conn, latest["attempt_id"])["checks"]
+            failed = [c for c in checks if c["status"] == "failed"]
+            if failed:
+                # The agent said it was done and the program disagrees: the user decides what happens next.
+                reasons.append(f"step {position}: check failed: {failed[0]['text']}")
+                step_states.append("attention")
+            elif any(c["status"] == "pending" for c in checks):
+                active_label = active_label or "Checking"
+                step_states.append("running")
+            else:
+                done_steps += 1
+                step_states.append("done")
         elif state == "unknown_sent":
             reasons.append(f"step {position}: not sure it was sent")
             step_states.append("attention")

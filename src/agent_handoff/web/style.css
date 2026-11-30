@@ -783,3 +783,15 @@ th, td { padding: var(--space-1); border: 1px solid var(--border); text-align: l
   button:active:not(:disabled), .card:hover:not(:active) { transform: none; }
   .skeleton-line { animation: none; background: var(--skeleton); }
 }
+
+/* Acceptance criteria: the text, and what the program found when it could check it. */
+.acceptance-item { display: flex; flex-wrap: wrap; gap: 4px 12px; align-items: baseline; }
+.acceptance-state { font-size: 12px; color: var(--muted, #9aa7b8); }
+.acceptance-passed .acceptance-state { color: #4cc38a; }
+.acceptance-failed .acceptance-state { color: #ff6b6b; font-weight: 600; }
+.acceptance-pending .acceptance-state, .acceptance-waiting .acceptance-state { color: #5aa2ff; }
+@media (prefers-color-scheme: light) {
+  .acceptance-passed .acceptance-state { color: #1b7f4f; }
+  .acceptance-failed .acceptance-state { color: #b3261e; }
+  .acceptance-pending .acceptance-state, .acceptance-waiting .acceptance-state { color: #1d5fbf; }
+}

@@ -20,6 +20,8 @@ from .store import Store, utc_now
 ROLES = ("planner", "researcher", "implementer", "verifier", "recorder", "user")
 ARTIFACT_KINDS = ("plan", "research_note", "data_file", "diff", "verdict", "doc_update")
 ACCEPTANCE_CHECKS = ("machine", "human")
+CHECK_DEFAULT_SECONDS = 300
+CHECK_MAX_SECONDS = 1800
 
 
 def _validate_acceptance(acceptance: list[dict] | None) -> list[dict]:
@@ -29,6 +31,16 @@ def _validate_acceptance(acceptance: list[dict] | None) -> list[dict]:
             raise InvalidInput("each acceptance item needs a non-empty 'text'")
         if item.get("check") not in ACCEPTANCE_CHECKS:
             raise InvalidInput(f"acceptance 'check' must be one of {ACCEPTANCE_CHECKS}")
+        run = item.get("run")
+        if run is not None:
+            # A criterion the board can check: the argument list it runs, with no shell.
+            if item["check"] != "machine":
+                raise InvalidInput("only a machine criterion can have a command to run")
+            if not isinstance(run, list) or not 1 <= len(run) <= 20 or not all(isinstance(a, str) and a for a in run):
+                raise InvalidInput("'run' must be a list of 1 to 20 non-empty text arguments, not a shell string")
+        timeout = item.get("timeout_s")
+        if timeout is not None and (run is None or not isinstance(timeout, int) or not 1 <= timeout <= CHECK_MAX_SECONDS):
+            raise InvalidInput(f"'timeout_s' must be a whole number from 1 to {CHECK_MAX_SECONDS}, and needs a 'run'")
     return items
 
 
@@ -837,6 +849,19 @@ class Board:
                 "INSERT INTO settings (key, value, updated_at) VALUES (?, ?, ?)"
                 " ON CONFLICT (key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
                 (f"session:{attempt_id}", mark, utc_now()),
+            )
+
+    def check_mark(self, attempt_id: str, index: int) -> dict | None:
+        """The result of running one machine criterion of the attempt's step (see acceptance_checks)."""
+        row = self.store.conn.execute("SELECT value FROM settings WHERE key = ?", (f"check:{attempt_id}:{index}",)).fetchone()
+        return json.loads(row["value"]) if row else None
+
+    def set_check_mark(self, attempt_id: str, index: int, result: dict) -> None:
+        with self.store.transaction() as conn:
+            conn.execute(
+                "INSERT INTO settings (key, value, updated_at) VALUES (?, ?, ?)"
+                " ON CONFLICT (key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
+                (f"check:{attempt_id}:{index}", json.dumps(result, sort_keys=True), utc_now()),
             )
 
     def quota_mark(self, attempt_id: str) -> dict | None:

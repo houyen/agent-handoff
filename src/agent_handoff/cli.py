@@ -37,6 +37,8 @@ def build_parser() -> argparse.ArgumentParser:
     add_step.add_argument("--title", required=True)
     add_step.add_argument("--role", required=True, choices=ROLES)
     add_step.add_argument("--accept", action="append", default=[], help="TEXT:machine or TEXT:human")
+    add_step.add_argument("--accept-run", action="append", default=[],
+                          help="'TEXT|COMMAND ARGS': a machine criterion the board runs itself after the attempt succeeds")
     add_step.add_argument("--max-loops", type=int, default=2)
 
     artifact = groups.add_parser("artifact").add_subparsers(dest="action", required=True)
@@ -251,6 +253,23 @@ def _parse_inputs(values: list[str]) -> list[dict]:
     return refs
 
 
+def _parse_acceptance_run(values: list[str]) -> list[dict]:
+    """--accept-run "TEXT|COMMAND ARG...": a machine criterion the board runs itself (no shell)."""
+    import shlex
+
+    items = []
+    for value in values:
+        text, sep, command = value.partition("|")
+        if not sep or not text.strip() or not command.strip():
+            raise BoardError(f"--accept-run expects 'TEXT|COMMAND ARGS', got {value!r}")
+        try:
+            run = shlex.split(command)
+        except ValueError as error:
+            raise BoardError(f"--accept-run command is not valid: {error}") from error
+        items.append({"text": text.strip(), "check": "machine", "run": run})
+    return items
+
+
 def _parse_acceptance(values: list[str]) -> list[dict]:
     items = []
     for value in values:
@@ -310,6 +329,7 @@ def _run_dispatch(board: Board, args: argparse.Namespace) -> dict:
     if args.action == "collect":
         moved = [{"attempt_id": v["attempt_id"], "state": v["state"]} for v in dispatcher.collect_completions()]
         dispatcher.record_quota()
+        dispatcher.run_checks()
         released = [{"attempt_id": v["attempt_id"]} for v in dispatcher.manage_sessions()]
         cleaned = [{"attempt_id": r["attempt_id"]} for r in dispatcher.manage_worktrees()]
         stalled = [{"attempt_id": v["attempt_id"]} for v in dispatcher.watch_stalls()]
@@ -385,7 +405,8 @@ def run(argv: list[str]) -> dict:
             return board.get_task(args.task)
         if (args.group, args.action) == ("step", "add"):
             return board.add_step(
-                args.task, args.title, args.role, _parse_acceptance(args.accept), max_loops=args.max_loops
+                args.task, args.title, args.role, _parse_acceptance(args.accept) + _parse_acceptance_run(args.accept_run),
+                max_loops=args.max_loops
             )
         if (args.group, args.action) == ("artifact", "add"):
             return board.add_artifact(

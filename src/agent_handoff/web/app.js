@@ -351,7 +351,12 @@ function renderStep(step) {
     h('div', { className: 'step-meta' }, h('span', { className: 'badge', text: step.role }), statusLabel(status, 'status-badge')),
   ];
   if (step.acceptance?.length) children.push(h('ul', { className: 'acceptance' },
-    step.acceptance.map((item) => h('li', { text: `${item.check ? '✓ ' : ''}${item.text}` }))));
+    step.acceptance.map((item, index) => {
+      const line = acceptanceLine(item, latest?.checks?.[index]);
+      return h('li', { className: `acceptance-item acceptance-${line.status}` },
+        h('span', { className: 'acceptance-text', text: item.text }),
+        h('span', { className: 'acceptance-state', text: line.detail }));
+    })));
   if (latest) {
     const event = latest.events?.[latest.events.length - 1];
     if (latest.state === 'failed' && event?.evidence) {
@@ -529,6 +534,17 @@ function quotaLines(item) {
   const groups = Array.isArray(item.quota) ? item.quota : [];
   if (!groups.length) return ['Quota not readable: the first listed model of each tier is used'];
   return groups.map((group) => `${group.name}: week ${group.weekly}% · 5h ${group.five_hour}%`);
+}
+// One line per acceptance criterion: what it says, and whether the program has checked it.
+function acceptanceLine(item, check) {
+  const status = check?.status || (item.check === 'human' ? 'human' : item.run ? 'waiting' : 'unchecked');
+  const labels = {
+    passed: '✓ Passed', failed: '× Failed', pending: '… Checking', waiting: '… Runs after the attempt succeeds',
+    human: 'A person judges this', unchecked: 'Not checked by the program',
+  };
+  let detail = labels[status] || '';
+  if (status === 'failed' && check) detail += check.timed_out ? ' (timed out)' : ` (exit ${check.exit})`;
+  return { status, detail };
 }
 function modelChoiceText(attempt) { return attempt.model_choice ? `Model: ${attempt.model_choice.reason}` : null; }
 function defaultIsolation(role) { return role === 'implementer' ? 'head' : 'none'; }

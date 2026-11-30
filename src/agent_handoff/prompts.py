@@ -61,7 +61,11 @@ class ContextPrompt:
             lines.append(f"Decision from the user (revision {context['decision']['revision']}): {context['decision']['text']}")
         if step["acceptance"]:
             lines.append("Acceptance criteria:")
-            lines += [f"- {item['text']} [{item['check']}]" for item in step["acceptance"]]
+            lines += [
+                f"- {item['text']} [machine: the board runs `{shlex.join(item['run'])}` after you finish]" if item.get("run")
+                else f"- {item['text']} [{item['check']}]"
+                for item in step["acceptance"]
+            ]
         if context["inputs"]:
             lines.append("Inputs: first create a private folder with INPUT_DIR=$(mktemp -d), then export each input into it")
             lines.append("and read only those named copies (never browse the agent-handoff data folder):")
