@@ -77,6 +77,7 @@ class OrcaWorkerTransport:
         sleep: Callable[[float], None] = time.sleep,
         monotonic: Callable[[], float] = time.monotonic,
         quota: QuotaReader | None = None,
+        clock: Callable[[], datetime] | None = None,
     ):
         """`namespace` identifies this board to the host. Request ids repeat across boards (each starts at
         req-AT-1) while the host's records are shared, so every key sent to the host carries it."""
@@ -89,6 +90,7 @@ class OrcaWorkerTransport:
         self._orchestration = OrcaOrchestration(cli, run_index=JsonMap(registry.path.parent / "runs.json", limit=RUN_INDEX_LIMIT))
         self._registry = registry
         self._quota = quota or QuotaReader()
+        self._clock = clock or (lambda: datetime.now(timezone.utc))  # "now" for quota windows; tests fix it
         self._lanes = LaneStore(registry.path.parent / "lanes.json")
 
     def _key(self, request_id: str) -> str:
@@ -250,7 +252,7 @@ class OrcaWorkerTransport:
         try:
             return choose_model(config, role=role, tier=None if tier == "auto" else tier, snapshot=snapshot,
                                 catalog=catalog, blocked={key for key in active if key != "*"},
-                                now=datetime.now(timezone.utc))
+                                now=self._clock())
         except NoModelAvailable as error:
             raise TransportError(str(error), code="no_model_available") from error
 
@@ -279,7 +281,7 @@ class OrcaWorkerTransport:
         group = snapshot.group_of(self._quota.catalog(command), str(choice.get("model") or "")) if snapshot else None
         if group is None:
             raise TransportError("the account's quota could not be read", code="quota_unreadable")
-        now = datetime.now(timezone.utc)
+        now = self._clock()
         return {"group": group.name, "weekly": window_left(group.weekly, now), "five_hour": window_left(group.five_hour, now)}
 
     def _choose_model(self, profile: AgentProfile, active: dict, hints: dict | None) -> str | None:
@@ -340,7 +342,7 @@ class OrcaWorkerTransport:
                 raise TransportError(f"agent {name!r} lists no models by tier", code="invalid_request")
             self._choose_model(profile, active, hints)
             members = [profile]
-        now = datetime.now(timezone.utc)
+        now = self._clock()
         groups = []
         for member in members:
             command = quota_command_of(member)

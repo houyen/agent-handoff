@@ -57,7 +57,8 @@ class PoolBase(TempDirTestCase):
         self.transport = OrcaWorkerTransport(
             OrcaCli(binary="/fake/orca", runner=self.orca), self.registry, namespace="ns",
             sleep=clock.sleep, monotonic=clock.monotonic,
-            quota=QuotaReader(self.agy, clock=lambda: datetime(2026, 11, 30, 9, 0, tzinfo=timezone.utc)))
+            quota=QuotaReader(self.agy, clock=lambda: datetime(2026, 11, 30, 9, 0, tzinfo=timezone.utc)),
+            clock=lambda: datetime(2026, 11, 30, 9, 0, tzinfo=timezone.utc))
 
     def send(self, request="r1", ref=POOL, **hints):
         hints = dict(hints)
@@ -176,7 +177,8 @@ class PoolOnTheCardTest(ServiceCase):
         self.orca.rewrite_titles_to = "agy2"
         reader = self.reader = QuotaReader(ByCommand({"agy": USAGE_AGY, "agy2": USAGE_AGY2}))
         transport = OrcaWorkerTransport(OrcaCli(binary="/fake/orca", runner=self.orca), self.registry,
-                                        namespace="ns", quota=reader)
+                                        namespace="ns", quota=reader,
+                                        clock=lambda: datetime(2026, 11, 30, 9, 0, tzinfo=timezone.utc))
         self.service = AgentHandoffService(
             self.home,
             dispatcher_factory=lambda board: Dispatcher(board, {"orca-orchestration": transport}, worker_id="svc"),

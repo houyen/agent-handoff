@@ -55,6 +55,7 @@ class RoutingBase(TempDirTestCase):
             OrcaCli(binary="/fake/orca", runner=self.orca), self.registry, namespace="ns",
             sleep=clock.sleep, monotonic=clock.monotonic,
             quota=QuotaReader(self.agy, clock=lambda: datetime(2026, 11, 30, 9, 0, tzinfo=timezone.utc)),
+            clock=lambda: datetime(2026, 11, 30, 9, 0, tzinfo=timezone.utc),
         )
 
     def started_model(self):
@@ -190,7 +191,7 @@ class ModelChoiceOnTheCardTest(ServiceCase):
         self.agy = FakeAgy()
         reader = self.reader = QuotaReader(self.agy)
         transport = OrcaWorkerTransport(OrcaCli(binary="/fake/orca", runner=self.orca), registry, namespace="ns",
-                                        quota=reader)
+                                        quota=reader, clock=lambda: datetime(2026, 11, 30, 9, 0, tzinfo=timezone.utc))
         self.service = AgentHandoffService(
             self.home,
             dispatcher_factory=lambda board: Dispatcher(board, {"orca-orchestration": transport}, worker_id="svc"),
