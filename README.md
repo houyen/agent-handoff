@@ -31,6 +31,15 @@ python3 -m agent_handoff --help
 
 By default, state is stored in `~/.agent-handoff`. Override it with `--home <dir>` or `AGENT_HANDOFF_HOME=<dir>`.
 
+## Try It First, Check Your Setup
+
+```bash
+agent-handoff demo     # a throwaway board full of sample cards; nothing is sent, nothing is kept
+agent-handoff doctor   # read-only checks: Python, Git, data folder, database, Orca CLI, agent profiles
+```
+
+`demo` needs no Orca and never touches your data folder; Ctrl+C deletes it. `doctor` only reads: a missing Orca is a warning because it is needed only to send work to agents.
+
 ## 3-Minute Quick Start (No Orca Required)
 
 Create a task, add a step, and start the local web UI:
@@ -42,7 +51,7 @@ agent-handoff step add --task T-1 --title "Clean empty cells" --role implementer
 agent-handoff serve --no-dispatch
 ```
 
-`serve` prints a local URL such as `http://127.0.0.1:PORT/#token=...`. Open it in your browser to view the board, inspect steps, and record decisions or artifacts. (`--no-dispatch` records intents without sending them to Orca.)
+`serve` prints a local URL such as `http://127.0.0.1:PORT/#token=...`. Open it in your browser to view the board. You can create cards (**New card**) and add steps from the page, read text artifacts inline, and record decisions; adding a card or a step never starts an agent. (`--no-dispatch` records intents without sending them to Orca.)
 
 ## Core Features
 
