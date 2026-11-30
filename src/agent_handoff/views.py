@@ -68,10 +68,22 @@ def _unhealthy_artifacts(board: Board, conn: sqlite3.Connection, task_id: str) -
     return reasons
 
 
+def agent_label(shown: dict) -> str | None:
+    """Who is working on an attempt, in a few words: the account and model the board chose, else the agent profile or
+    terminal the user picked. None when a pool has not chosen an account yet (nothing was sent)."""
+    choice = shown.get("model_choice")
+    if choice and choice.get("profile"):
+        return f"{choice['profile']} · {choice['model']}" if choice.get("model") else choice["profile"]
+    ref = str((shown.get("target") or {}).get("session_ref") or "").partition("@")[0]
+    return None if not ref or ref.startswith("pool:") else ref
+
+
 def derive_status(conn: sqlite3.Connection, task_id: str, board: Board | None = None) -> dict:
     steps = conn.execute("SELECT step_id, position, role FROM steps WHERE task_id = ? ORDER BY position", (task_id,)).fetchall()
     reasons: list[str] = []
     active_label: str | None = None
+    active_agent: str | None = None
+    step_states: list[str] = []  # one per step, in order: waiting, running, stalled, attention, done, failed
     done_steps = 0
     has_decision = conn.execute("SELECT 1 FROM decisions WHERE task_id = ?", (task_id,)).fetchone() is not None
 
@@ -86,13 +98,17 @@ def derive_status(conn: sqlite3.Connection, task_id: str, board: Board | None = 
             waiting = conn.execute(
                 "SELECT status FROM dispatch_intents WHERE step_id = ? ORDER BY rowid DESC LIMIT 1", (step["step_id"],)
             ).fetchone()
-            if waiting is None and step["role"] == "user" and not has_decision:
+            needs_decision = waiting is None and step["role"] == "user" and not has_decision
+            if needs_decision:
                 reasons.append(f"step {position}: a decision is needed")
+            step_states.append("attention" if needs_decision else "waiting")
             continue
         state = latest["state"]
         if state in ACTIVE:
             shown = intents.attempt_view(conn, latest["attempt_id"])
             active_label = active_label or shown["label"]
+            active_agent = active_agent or agent_label(shown)
+            step_states.append("stalled" if shown["stalled"] else "running")
             if shown["stalled"]:
                 if shown["stalled"].get("cause") == "quota":
                     reasons.append(f"step {position}: the agent hit a usage limit")
@@ -102,10 +118,13 @@ def derive_status(conn: sqlite3.Connection, task_id: str, board: Board | None = 
                     reasons.append(f"step {position}: the agent stopped without finishing")
         elif state == "succeeded":
             done_steps += 1
+            step_states.append("done")
         elif state == "unknown_sent":
             reasons.append(f"step {position}: not sure it was sent")
+            step_states.append("attention")
         elif state in ("failed", "cancelled"):
             reasons.append(f"step {position}: {state}")
+            step_states.append("failed")
         if latest["intent_status"] in ("stale", "blocked") and state not in ACTIVE and state != "succeeded":
             reasons.append(f"step {position}: input is {latest['intent_status']}")
 
@@ -127,6 +146,8 @@ def derive_status(conn: sqlite3.Connection, task_id: str, board: Board | None = 
         "steps_total": len(steps),
         "steps_done": done_steps,
         "active_label": active_label,
+        "active_agent": active_agent,
+        "step_states": step_states,
     }
 
 
@@ -164,6 +185,8 @@ def board_overview(
                 "steps_total": derived["steps_total"],
                 "steps_done": derived["steps_done"],
                 "active_label": derived["active_label"],
+                "agent": derived["active_agent"],
+                "step_states": derived["step_states"],
             }
         )
     return {
