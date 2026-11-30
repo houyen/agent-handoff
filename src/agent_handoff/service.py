@@ -153,9 +153,21 @@ class AgentHandoffService:
     def _collect_loop(self) -> None:
         while not self._stopping.wait(self._collect_interval):
             try:
-                self.collect_now()
+                self.collect_cycle()
             except Exception as error:  # the loop must outlive one bad host answer
                 self._log(f"collect failed: {type(error).__name__}")
+
+    def collect_cycle(self) -> None:
+        """One pass of the background loop: record finished work, then, if this service dispatches, send what is ready.
+
+        Without the second part a step that waits for an input (a plan waiting for its research note) would only start
+        when someone happened to press a button."""
+        self.collect_now()
+        if self.auto_dispatch and self._dispatcher_factory is not None:
+            with self.lock:
+                pending = self.board.dispatch_pending()
+            if pending:
+                self._run_dispatcher()
 
     def collect_now(self) -> list[dict]:
         """Record finished delegated work as attempt outcomes. Safe to run at any time, any number of times."""

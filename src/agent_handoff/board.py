@@ -892,6 +892,13 @@ class Board:
                 (f"quota:{attempt_id}", json.dumps(reading, sort_keys=True), utc_now()),
             )
 
+    def dispatch_pending(self) -> bool:
+        """True when there is something a dispatch pass could act on: a queued attempt, or an intent that waits for an
+        input or condition and may now be ready. Cheap: it is asked on every collection cycle."""
+        conn = self.store.conn
+        return (conn.execute("SELECT 1 FROM attempts WHERE state = 'queued' LIMIT 1").fetchone() is not None
+                or conn.execute("SELECT 1 FROM dispatch_intents WHERE status = 'waiting' LIMIT 1").fetchone() is not None)
+
     def dispatch_enabled(self) -> bool:
         row = self.store.conn.execute("SELECT value FROM settings WHERE key = 'dispatch_enabled'").fetchone()
         return row is None or row["value"] == "1"
