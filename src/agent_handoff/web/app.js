@@ -115,7 +115,7 @@ $('needs').addEventListener('click', () => setNeedsFilter(true));
 $('search').addEventListener('input', (event) => { filters.q = event.target.value; saveFilters(); refreshBoard(); });
 document.addEventListener('keydown', (event) => {
   if (event.key !== '/' || event.defaultPrevented || event.ctrlKey || event.metaKey ||
-      event.altKey || event.isComposing || $('detail').open || $('sessions').open) return;
+      event.altKey || event.isComposing || $('detail').open || $('sessions').open || $('new-card').open) return;
   if (event.target.isContentEditable || event.target.closest?.('input, textarea, select, [role="textbox"]')) return;
   event.preventDefault();
   $('search').focus();
@@ -156,10 +156,14 @@ async function refreshBoard() {
     const scrollLeft = board.scrollLeft;
     board.classList.toggle('board-empty', emptyBoard);
     board.replaceChildren(...(emptyBoard
-      ? [h('p', { className: 'empty board-empty-message', text: 'No cards yet. Create a card with the CLI. Or open Sessions to make a card from a terminal.' })]
+      ? [h('div', { className: 'board-empty-message' },
+        h('input', { id: 'new-card-empty', type: 'button', className: 'primary new-card-trigger', value: 'New card',
+          'aria-haspopup': 'dialog', 'aria-controls': 'new-card', onclick: (event) => openNewCard(event) }),
+        h('p', { className: 'empty', text: 'No cards yet. Create a card with the CLI. Or open Sessions to make a card from a terminal.' }))]
       : nodes));
     board.scrollLeft = scrollLeft;
     if (focusedCard) findCard(focusedCard)?.focus({ preventScroll: true });
+    if (active?.id === 'new-card-empty') $(emptyBoard ? 'new-card-empty' : 'new-card-open').focus({ preventScroll: true });
     window.scrollTo(scrollX, scrollY);
   } catch { /* The request reports its own error. */ }
 }
@@ -322,7 +326,8 @@ function renderDetail(data, targetData, banner) {
   const attention = task.reasons?.length ? h('section', { className: 'attention-summary' },
     h('h3', {}, statusIcon('attention'), 'Needs your attention'), reasonList(task.reasons)) : null;
   const stepSection = h('section', {}, h('h3', { text: 'Steps' }), steps.length
-    ? h('ol', { className: 'timeline', role: 'list' }, steps.map(renderStep)) : h('p', { className: 'empty', text: 'No steps yet' }));
+    ? h('ol', { className: 'timeline', role: 'list' }, steps.map(renderStep)) : h('p', { className: 'empty', text: 'No steps yet' }),
+    renderAddStep(task.task_id));
   const historyGroups = steps.filter((step) => step.intent?.attempts?.length).map((step) =>
     h('div', { className: 'history-group' }, h('h4', { text: step.title }),
       step.intent.attempts.map((attempt) => h('p', { className: 'history-row' },
@@ -857,6 +862,161 @@ $('sessions').addEventListener('click', (event) => {
   sessionsBackdropPress = false;
 });
 // End Sessions drawer
+
+// Card form helpers
+function acceptanceCriteria(value) {
+  return value.split(/\r\n|\n|\r/).map((line) => line.trim()).filter(Boolean)
+    .map((text) => ({ text, check: 'human' }));
+}
+function setFieldError([control, message], text) {
+  message.textContent = text;
+  control.setAttribute('aria-invalid', String(Boolean(text)));
+  if (text) control.focus();
+}
+function formErrorField(error, rules, fallback) {
+  const hint = error.data?.field || error.message;
+  return rules.find(([pattern]) => pattern.test(hint))?.[1] || fallback;
+}
+// End card form helpers
+
+// New card drawer
+let newCardOpener;
+let newCardSequence = 0;
+function openNewCard(event) {
+  const repo = $('new-card-repo');
+  const selected = repo.value || $('repo').value;
+  repo.replaceChildren(h('option', { value: '', text: 'Select a repository' }),
+    ...Array.from($('repo').children).slice(1).map((option) =>
+      h('option', { value: option.value, text: option.textContent })));
+  repo.value = selected || '';
+  newCardOpener = event.currentTarget.id;
+  $('new-card').showModal();
+  $('new-card-title').focus();
+}
+function closeNewCard() {
+  ++newCardSequence;
+  $('new-card').close();
+  ($(newCardOpener) || $('new-card-open')).focus({ preventScroll: true });
+}
+async function submitNewCard(event) {
+  event.preventDefault();
+  const button = $('new-card-submit');
+  if (button.disabled) return;
+  const title = $('new-card-title'), repo = $('new-card-repo'), folder = $('new-card-folder');
+  const titleField = [title, $('new-card-title-error')];
+  const repoField = [repo, $('new-card-repo-error')];
+  const folderField = [folder, $('new-card-folder-error')];
+  const formError = $('new-card-error');
+  for (const field of [titleField, repoField, folderField]) setFieldError(field, '');
+  formError.textContent = '';
+  const name = title.value.trim(), path = folder.value.trim();
+  if (!name || Array.from(name).length > 200) {
+    setFieldError(titleField, 'Enter a title between 1 and 200 characters.');
+    return;
+  }
+  if (!path && !repo.value) {
+    setFieldError(repoField, 'Choose a repository or enter a folder.');
+    return;
+  }
+  const repositoryField = path ? folderField : repoField;
+  const payload = path ? { title: name, repo_path: path } : { title: name, repo_id: repo.value };
+  const key = 'new-card';
+  const sequence = newCardSequence;
+  button.disabled = true;
+  try {
+    const card = await api('/api/tasks', { method: 'POST', quiet: true,
+      body: JSON.stringify({ ...payload, event_id: actionId(key, payload) }) });
+    pending.delete(key);
+    title.value = folder.value = '';
+    const stillOpen = sequence === newCardSequence;
+    if (stillOpen) closeNewCard();
+    const closedSequence = newCardSequence;
+    await refreshBoard();
+    if (stillOpen && closedSequence === newCardSequence && !$('new-card').open && !$('sessions').open && !$('detail').open) {
+      await openDetail(card.task_id, card.title, findCard(card.task_id) ? null : $('new-card-open'));
+    }
+  } catch (error) {
+    if (error.code === 'invalid_input') {
+      const field = formErrorField(error, [[/title/i, titleField]], repositoryField);
+      if (sequence === newCardSequence) setFieldError(field, error.message);
+      else field[1].textContent = error.message;
+    } else {
+      formError.textContent = error.message;
+    }
+  } finally {
+    button.disabled = false;
+  }
+}
+$('new-card-open').addEventListener('click', openNewCard);
+$('new-card-close').addEventListener('click', closeNewCard);
+$('new-card-form').addEventListener('submit', submitNewCard);
+$('new-card').addEventListener('cancel', (event) => { event.preventDefault(); closeNewCard(); });
+let newCardBackdropPress = false;
+$('new-card').addEventListener('pointerdown', (event) => { newCardBackdropPress = onBackdrop(event); });
+$('new-card').addEventListener('click', (event) => {
+  if (newCardBackdropPress && onBackdrop(event)) closeNewCard();
+  newCardBackdropPress = false;
+});
+// End New card drawer
+
+// Add step form
+function renderAddStep(id) {
+  const title = h('input', { id: 'add-step-title', required: true, 'aria-describedby': 'add-step-title-error' });
+  const role = h('select', { id: 'add-step-role', 'aria-describedby': 'add-step-role-error' },
+    ['planner', 'researcher', 'implementer', 'verifier', 'recorder', 'user'].map((value) =>
+      h('option', { value, text: value })));
+  const criteria = h('textarea', { id: 'add-step-acceptance', 'aria-describedby': 'add-step-acceptance-error' });
+  const errorMessage = (id) => h('p', { id, className: 'field-error', role: 'alert' });
+  const titleError = errorMessage('add-step-title-error');
+  const roleError = errorMessage('add-step-role-error');
+  const criteriaError = errorMessage('add-step-acceptance-error');
+  const formError = errorMessage('add-step-error');
+  const titleField = [title, titleError], roleField = [role, roleError], criteriaField = [criteria, criteriaError];
+  const button = h('button', { id: 'add-step-submit', className: 'primary', type: 'submit', text: 'Add step' });
+  return h('form', { className: 'card-form add-step-form', 'aria-labelledby': 'add-step-heading', onsubmit: async (event) => {
+    event.preventDefault();
+    if (button.disabled) return;
+    for (const field of [titleField, roleField, criteriaField]) setFieldError(field, '');
+    formError.textContent = '';
+    const name = title.value.trim();
+    if (!name) {
+      setFieldError(titleField, 'Enter a step title.');
+      return;
+    }
+    const acceptance = acceptanceCriteria(criteria.value);
+    if (acceptance.length > 10) {
+      setFieldError(criteriaField, 'Enter at most 10 acceptance criteria.');
+      return;
+    }
+    const payload = { title: name, role: role.value, acceptance };
+    const key = `add-step:${id}`;
+    button.disabled = true;
+    try {
+      await api(`/api/tasks/${encodeURIComponent(id)}/steps`, { method: 'POST', quiet: true,
+        body: JSON.stringify({ ...payload, event_id: actionId(key, payload) }) });
+      pending.delete(key);
+      title.value = criteria.value = '';
+      if (currentId === id) await loadDetail(id);
+      await refreshBoard();
+    } catch (error) {
+      if (error.code === 'invalid_input') {
+        const field = formErrorField(error, [[/acceptance|criteria/i, criteriaField], [/role/i, roleField]], titleField);
+        setFieldError(field, error.message);
+      } else {
+        formError.textContent = error.message;
+      }
+    } finally {
+      button.disabled = false;
+    }
+  } }, h('h4', { id: 'add-step-heading', text: 'Add step' }),
+  h('div', { className: 'field' }, h('label', { htmlFor: 'add-step-title', text: 'Title' }), title, titleError),
+  h('div', { className: 'field' }, h('label', { htmlFor: 'add-step-role', text: 'Role' }), role, roleError),
+  h('div', { className: 'field' }, h('label', { htmlFor: 'add-step-acceptance', text: 'Acceptance criteria, one per line' }),
+    criteria, criteriaError),
+  formError, h('p', { className: 'note', text: 'Adding a step does not start an agent.' }),
+  h('div', { className: 'actions' }, button));
+}
+// End Add step form
 
 document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible') refreshBoard(); });
 refreshBoard();
