@@ -31,11 +31,20 @@ class ProfileTargetsTest(TempDirTestCase):
         self.assertIn("gpt-6-luna", got["label"])
 
     def test_a_paused_profile_is_listed_but_not_usable_and_says_why(self):
-        self.registry.set_blocked("agy", "quota", when=datetime(2026, 12, 1, tzinfo=timezone.utc))
+        self.registry.block("agy", "quota", model="gemini-3.8-flash-high", when=datetime(2026, 12, 1, tzinfo=timezone.utc))
         got = self.by_name()["agy"]
         self.assertFalse(got["usable"])
         self.assertIn("usage limit", got["note"])
         self.assertIn("agent unblock", got["note"])
+
+    def test_a_paused_model_with_a_fallback_leaves_the_profile_usable_and_says_which_model_will_run(self):
+        self.registry.add(AgentProfile(name="fb", orca_agent="antigravity", model="m1", fallback_models=["m2"]))
+        self.registry.block("fb", "quota", model="m1")
+        got = self.by_name()["fb"]
+        self.assertTrue(got["usable"])
+        self.assertEqual(got["model"], "m2")
+        self.assertIn("m2", got["note"])
+        self.assertTrue(got["paused"])
 
     def test_disabled_and_expired_profiles_are_listed_with_their_reason(self):
         self.registry.set_enabled("agy", False)
@@ -58,10 +67,12 @@ class ProfileDispatchTest(ServiceCase):
         registry.add(AgentProfile(name="codex-main", orca_agent="codex", model="gpt-6-luna"))
         self.orca = FakeOrchestration()
         transport = OrcaWorkerTransport(OrcaCli(binary="/fake/orca", runner=self.orca), registry, namespace="ns")
+        self.registry = registry
         self.service = AgentHandoffService(
             self.home,
             dispatcher_factory=lambda board: Dispatcher(board, {"orca-orchestration": transport}, worker_id="svc"),
             targets_provider=lambda: {"available": True, "note": "", "targets": profile_targets(registry)},
+            agent_registry=registry,
         )
         self.service.start()
         self.addCleanup(self.service.stop)
@@ -111,3 +122,14 @@ class ProfileDispatchTest(ServiceCase):
         body = {"text": "go", "step_id": self.step, "event_id": "smuggle",
                 "target": {"adapter": "orca-orchestration", "session_ref": "codex-main@path:/etc", "isolation": "head"}}
         self.assertEqual(self.error_code("POST", f"/api/tasks/{self.task}/dispatch", body, status=400), "invalid_input")
+
+    def test_unblock_lifts_the_pauses_of_one_profile_for_the_user_only(self):
+        self.registry.block("codex-main", "quota", model="gpt-6-luna")
+        self.assertFalse(self.result("GET", "/api/targets")["targets"][0]["usable"])
+        token = self.seed.issue_capability(self.task, "comment", label="codex-worker")
+        self.assertEqual(self.error_code("POST", "/api/agents/codex-main/unblock", {}, token=token, status=403), "forbidden")
+        self.result("POST", "/api/agents/codex-main/unblock", {})
+        self.assertTrue(self.result("GET", "/api/targets")["targets"][0]["usable"])
+
+    def test_unblocking_an_unknown_profile_is_not_found(self):
+        self.assertEqual(self.error_code("POST", "/api/agents/nope/unblock", {}, status=404), "not_found")

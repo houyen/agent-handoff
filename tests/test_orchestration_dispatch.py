@@ -47,7 +47,7 @@ class OrchestrationDispatchTest(OrchestrationBase):
         attempt = self.submit_and_send()
         self.assertEqual(attempt["state"], "accepted")
         ref = attempt["events"][-1]["evidence"]["ref"]
-        self.assertEqual(set(ref), {"run_id", "task_id", "dispatch_id"})
+        self.assertEqual(set(ref), {"run_id", "task_id", "dispatch_id", "model"})
 
     def test_a_finished_worker_completes_the_attempt_once(self):
         attempt = self.submit_and_send()

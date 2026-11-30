@@ -17,6 +17,7 @@ class StalledApiTest(ServiceCase):
         TempDirTestCase.setUp(self)
         registry = AgentRegistry(self.tmp / "agents.json")
         registry.add(AgentProfile(name="codex-main", orca_agent="codex", model="gpt-6-luna"))
+        registry.add(AgentProfile(name="codex-fb", orca_agent="codex", model="gpt-6-luna", fallback_models=["gpt-6.2-sol"]))
         self.orca = FakeOrchestration()
         transport = OrcaWorkerTransport(OrcaCli(binary="/fake/orca", runner=self.orca), registry, namespace="ns")
         self.logs = []
@@ -101,7 +102,7 @@ class StalledApiTest(ServiceCase):
     def test_a_quota_stop_pauses_the_profile_until_it_is_unblocked(self):
         task, _ = self.stall_with_tail(["quota reached"])
         profile = AgentRegistry(self.tmp / "agents.json").get("codex-main")
-        self.assertEqual(profile.blocked_reason, "quota")
+        self.assertEqual(profile.blocks["gpt-6-luna"]["cause"], "quota")
         # A new send to the same profile is refused before anything reaches the host.
         starts = len(self.orca.start_calls())
         step = self.seed.add_step(task, "again", "implementer")["step_id"]
@@ -114,7 +115,7 @@ class StalledApiTest(ServiceCase):
         task, _ = self.stall_with_tail(["all done", "waiting for input"])
         stalled = self.shown(task)["stalled"]
         self.assertIsNone(stalled["cause"])
-        self.assertIsNone(AgentRegistry(self.tmp / "agents.json").get("codex-main").blocked_at)
+        self.assertEqual(AgentRegistry(self.tmp / "agents.json").get("codex-main").blocks, {})
 
     def test_the_terminal_is_read_once_per_stall_not_on_every_pass(self):
         self.stall_with_tail(["quota reached"])
@@ -130,3 +131,39 @@ class StalledApiTest(ServiceCase):
         self.service.collect_now()
         self.assertIsNotNone(self.shown(task)["stalled"])
         self.assertIsNone(self.shown(task)["stalled"]["cause"])
+
+    def sent_attempt_to(self, profile):
+        task = self.seed.create_task(self.repo_a, "BOOK-4")["task_id"]
+        step = self.seed.add_step(task, "write it", "implementer")["step_id"]
+        intent = self.seed.submit_intent(task_id=task, step_id=step,
+                                         target={"adapter": "orca-orchestration", "session_ref": profile})
+        self.result("POST", "/api/dispatch/run", {})
+        attempt = self.result("GET", f"/api/tasks/{task}")["steps"][0]["intent"]["attempts"][-1]["attempt_id"]
+        self.dispatch_id = next(reversed(self.orca.dispatches))
+        return task, attempt, intent["intent_key"]
+
+    def test_the_stopped_model_is_paused_for_the_time_the_agent_announced_and_the_next_send_uses_the_fallback(self):
+        task, attempt, key = self.sent_attempt_to("codex-fb")
+        self.orca.set_state(self.dispatch_id, "ready")
+        self.orca.set_tail(self.dispatch_id, ["Third-party quota reached. Resets in 10m43s."])
+        self.orca.set_activity(self.dispatch_id, "idle")
+        self.service.collect_now()
+        block = AgentRegistry(self.tmp / "agents.json").get("codex-fb").blocks["gpt-6-luna"]
+        self.assertEqual(block["cause"], "quota")
+        self.assertIsNotNone(block["until"])
+        self.result("POST", f"/api/attempts/{attempt}/abandon", {})
+        self.seed.resend(key, created_by="user")
+        self.result("POST", "/api/dispatch/run", {})
+        argv = self.orca.start_calls()[-1]
+        self.assertEqual(argv[argv.index("--model") + 1], "gpt-6.2-sol")
+
+    def test_a_signed_out_agent_pauses_the_whole_profile_even_with_fallbacks(self):
+        task, _, _ = self.sent_attempt_to("codex-fb")
+        self.orca.set_state(self.dispatch_id, "ready")
+        self.orca.set_tail(self.dispatch_id, ["Error: not logged in"])
+        self.orca.set_activity(self.dispatch_id, "idle")
+        self.service.collect_now()
+        self.assertEqual(self.shown(task)["stalled"]["cause"], "auth")
+        self.assertIn("*", AgentRegistry(self.tmp / "agents.json").get("codex-fb").blocks)
+        detail = self.result("GET", f"/api/tasks/{task}")
+        self.assertTrue(any("sign in" in r for r in detail["task"]["reasons"]))

@@ -146,6 +146,7 @@ def build_parser() -> argparse.ArgumentParser:
     add_agent.add_argument("--launch-command", help="start the agent with this command when no terminal exists")
     add_agent.add_argument("--account", help="label of the login behind this profile; never a secret")
     add_agent.add_argument("--expires-on", help="YYYY-MM-DD, the first day the agent is not usable")
+    add_agent.add_argument("--fallback-model", action="append", default=[], help="model to use when the previous one hits its quota (repeatable, in order)")
     add_agent.add_argument("--note", default="")
     add_agent.add_argument("--replace", action="store_true")
     for name in ("remove", "enable", "disable", "unblock", "check"):
@@ -153,6 +154,8 @@ def build_parser() -> argparse.ArgumentParser:
         command.add_argument("--name", required=True)
         if name == "check":
             command.add_argument("--today", help="YYYY-MM-DD, for testing expiry")
+        if name == "unblock":
+            command.add_argument("--model", help="lift the pause on this model only (default: every pause on the profile)")
     return parser
 
 
@@ -167,7 +170,7 @@ def _run_agent(args: argparse.Namespace) -> dict:
     if args.action == "add":
         profile = AgentProfile.from_json({
             "name": args.name, "orca_agent": args.orca_agent, "launch": args.launch, "model": args.model,
-            "effort": args.effort, "terminal_title": args.terminal_title, "launch_command": args.launch_command, "account": args.account,
+            "effort": args.effort, "terminal_title": args.terminal_title, "launch_command": args.launch_command, "account": args.account, "fallback_models": args.fallback_model,
             "expires_on": args.expires_on, "note": args.note,
         })
         registry.add(profile, replace=args.replace)
@@ -179,7 +182,7 @@ def _run_agent(args: argparse.Namespace) -> dict:
         registry.set_enabled(args.name, args.action == "enable")
         return registry.get(args.name).to_json()
     if args.action == "unblock":
-        registry.clear_blocked(args.name)
+        registry.clear_blocked(args.name, model=args.model)
         return registry.get(args.name).to_json()
     try:
         today = date.fromisoformat(args.today) if args.today else None
@@ -277,8 +280,9 @@ def _run_serve(args: argparse.Namespace) -> dict:
     def make_dispatcher(board: Board):
         return _make_dispatcher(board, args.home)
 
+    registry = AgentRegistry(Path(args.home).expanduser() / "agents.json")
     service = AgentHandoffService(
-        Path(args.home).expanduser(), port=args.port, targets_provider=orca_targets_provider(AgentRegistry(Path(args.home).expanduser() / "agents.json")),
+        Path(args.home).expanduser(), port=args.port, targets_provider=orca_targets_provider(registry), agent_registry=registry,
         dispatcher_factory=make_dispatcher, auto_dispatch=not args.no_dispatch,
         collect_interval=0.0 if args.no_dispatch else 15.0,
     )

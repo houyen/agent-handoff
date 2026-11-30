@@ -20,7 +20,7 @@ from __future__ import annotations
 import time
 from typing import Callable
 
-from .agents import AgentProfile, AgentRegistry
+from .agents import AgentProfile, AgentRegistry, reset_time
 from .errors import BoardError, TransportError
 from .orca_cli import OrcaCli
 from .stop_cause import classify_stop
@@ -145,7 +145,7 @@ class OrcaWorkerTransport:
 
     def send(self, session_ref: str, text: str, request_id: str) -> Receipt:
         name, worktree = split_ref(session_ref)
-        profile = self._registry.require_usable(name)  # raises unknown_agent, agent_disabled or agent_expired
+        profile, model = self._registry.usable_model(name)  # raises unknown_agent, agent_disabled, agent_expired or a pause
         if profile.orca_agent not in KIND_BY_ORCA_AGENT:
             raise TransportError("target is not a recognized agent", code="unsupported_target")
         terminal = None
@@ -161,8 +161,8 @@ class OrcaWorkerTransport:
         started = self._orchestration.start_worker(
             WorkerRequest(
                 run_id=run_id, spec=text, agent=profile.orca_agent,
-                request_key=self._key(request_id), model=profile.model, effort=profile.effort, terminal=terminal, worktree=worktree,
-                task_title=f"board task via {profile.name}",
+                request_key=self._key(request_id), model=model, effort=profile.effort if model == profile.model else None, terminal=terminal, worktree=worktree,
+                task_title=f"board task via {profile.name}" + (f" · model={model}" if model else ""),
                 # The host would close a finished worker after about two minutes. The board decides when
                 # (lifecycle policy: only after the result is stored), so it always asks to keep it open.
                 keep_open=True,
@@ -173,7 +173,7 @@ class OrcaWorkerTransport:
             raise AmbiguousSend(
                 f"worker-start ended in state {started.state!r}; reconcile before retrying", request_id=request_id
             )
-        found = FoundWorker(started.run_id, started.task_id, started.dispatch_id, started.terminal)
+        found = FoundWorker(started.run_id, started.task_id, started.dispatch_id, started.terminal, model=model)
         return self._receipt(request_id, found, state=started.state, reused_terminal=profile.launch == "terminal")
 
     def _ready_terminal(self, profile: AgentProfile, worktree: str) -> str:
@@ -197,6 +197,8 @@ class OrcaWorkerTransport:
     @staticmethod
     def _receipt(request_id: str, worker: FoundWorker, state: str | None, reused_terminal: bool = False) -> Receipt:
         ref = {"run_id": worker.run_id, "task_id": worker.task_id, "dispatch_id": worker.dispatch_id}
+        if worker.model:
+            ref["model"] = worker.model  # lets a later stop pause the model that actually ran, not the profile's first
         if reused_terminal:
             ref["reused_terminal"] = True  # a shared terminal outlives the attempt: the board never closes it
         # worker-start proves the host accepted the task. Only a worker that already moved on proves a turn began.
@@ -252,17 +254,24 @@ class OrcaWorkerTransport:
     def diagnose_stop(self, session_ref: str, ref: dict) -> dict | None:
         """Read the end of a stopped worker's terminal and say why it stopped, or None when nothing is recognised.
 
-        A spent quota will not fix itself, so it also pauses the profile: the next send to the same agent is refused
-        until the user runs `agent unblock` (or replaces the profile, for example with another model)."""
+        A spent quota pauses the model that ran (until the time the agent announced, if it did); the next send then uses
+        the next model the profile lists. A lost sign-in pauses the whole profile. Both stay until their time passes or
+        the user runs `agent unblock` (or replaces the profile)."""
         dispatch_id = ref.get("dispatch_id")
         if not dispatch_id:
             return None
         found = classify_stop(self._orchestration.worker_tail(dispatch_id))
-        if found and found["cause"] == "quota":
-            try:
-                self._registry.set_blocked(split_ref(session_ref)[0], "quota")
-            except BoardError:
-                pass  # the profile was removed meanwhile: the stall still carries its cause
+        if found is None:
+            return None
+        name = split_ref(session_ref)[0]
+        try:
+            if found["cause"] == "quota":
+                model = ref.get("model") or self._registry.get(name).model
+                self._registry.block(name, "quota", model=model, until=reset_time(found.get("reset_seconds")))
+            else:
+                self._registry.block(name, found["cause"])
+        except BoardError:
+            pass  # the profile was removed meanwhile: the stall still carries its cause
         return found
 
     def idle(self, ref: dict) -> bool:

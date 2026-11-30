@@ -188,7 +188,14 @@ function renderStalled(attempt) {
     return h('div', { className: 'alert', role: 'alert' },
       h('p', { text: `The agent hit a usage limit and has been idle for ${minutes} min.` }),
       attempt.stalled.excerpt ? h('p', { className: 'note', text: attempt.stalled.excerpt }) : null,
-      h('p', { className: 'note', text: 'This agent profile is paused. After you fix the account or pick another model, run: agent unblock --name <profile>' }),
+      h('p', { className: 'note', text: 'That model is paused. Cancel and send again: if the profile lists a fallback model, the next send uses it. Otherwise lift the pause under Target, or run: agent unblock --name <profile>' }),
+      h('div', { className: 'actions' }, button));
+  }
+  if (attempt.stalled.cause === 'auth') {
+    return h('div', { className: 'alert', role: 'alert' },
+      h('p', { text: `The agent needs to sign in again and has been idle for ${minutes} min.` }),
+      attempt.stalled.excerpt ? h('p', { className: 'note', text: attempt.stalled.excerpt }) : null,
+      h('p', { className: 'note', text: 'This agent profile is paused. After you sign in, lift the pause under Target, or run: agent unblock --name <profile>' }),
       h('div', { className: 'actions' }, button));
   }
   return h('div', { className: 'alert', role: 'alert' },
@@ -304,8 +311,11 @@ function renderArtifact(artifact) {
 function targetUnavailable(item) { return item.kind === 'profile' && item.usable === false; }
 function targetOptionText(item) {
   if (item.kind !== 'profile') return `${item.label} · ${item.agent} · ${item.worktree_label}`;
-  return item.usable === false ? `${item.label} (unavailable: ${item.note})` : item.label;
+  if (item.usable === false) return `${item.label} (unavailable: ${item.note})`;
+  return item.note ? `${item.label} (${item.note})` : item.label;
 }
+// Profiles with a pause in force, so the card can offer to lift it once the user has dealt with the cause.
+function pausedTargets(items) { return items.filter((item) => item.kind === 'profile' && item.paused); }
 // The browser names a worktree mode, never a path: the server picks the checkout and builds the target string.
 const ISOLATION_MODES = [
   ['head', 'Own worktree from HEAD (committed code only)'],
@@ -316,6 +326,21 @@ function defaultIsolation(role) { return role === 'implementer' ? 'head' : 'none
 function dispatchTarget(selected, isolation) {
   if (selected.kind === 'profile') return { adapter: selected.adapter, session_ref: selected.session_ref, isolation };
   return { adapter: selected.adapter, session_ref: selected.session_ref, expect: selected.expect };
+}
+async function unblockProfile(name, button) {
+  button.disabled = true;
+  try {
+    await api(`/api/agents/${encodeURIComponent(name)}/unblock`, { method: 'POST', body: JSON.stringify({}) });
+    live('Agent unblocked'); await loadDetail(currentId);
+  } catch (error) { button.disabled = false; }
+}
+function renderPaused(items) {
+  const paused = pausedTargets(items);
+  if (!paused.length) return null;
+  return h('div', { className: 'worktree' }, paused.map((item) => {
+    const button = h('button', { type: 'button', text: `Lift pause on ${item.name}`, onclick: () => unblockProfile(item.name, button) });
+    return h('div', { className: 'actions' }, h('span', { className: 'note', text: `${item.name}: ${item.note || 'paused'}` }), button);
+  }));
 }
 function renderDecision(data, targetData) {
   const id = data.task.task_id;
@@ -344,7 +369,7 @@ function renderDecision(data, targetData) {
   send.addEventListener('click', () => submitDecision(true, data, textarea, step, target, isolation, save, send));
   return h('section', {}, h('h3', { text: 'Decision' }), h('p', { className: 'note', text: 'Comments and Save only never start an agent. Only Save and send does.' }),
     h('label', { htmlFor: 'decision-text', text: 'Decision text' }), textarea, h('label', { htmlFor: 'decision-step', text: 'Step' }), step,
-    h('label', { htmlFor: 'decision-target', text: 'Target' }), target, isolationRow, !targetData.available ? h('p', { className: 'note', text: targetData.note }) : null,
+    h('label', { htmlFor: 'decision-target', text: 'Target' }), target, renderPaused(targets), isolationRow, !targetData.available ? h('p', { className: 'note', text: targetData.note }) : null,
     h('div', { className: 'actions' }, save, send));
 }
 async function submitDecision(dispatch, data, textarea, step, target, isolation, save, send) {

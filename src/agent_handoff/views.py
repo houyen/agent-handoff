@@ -96,6 +96,8 @@ def derive_status(conn: sqlite3.Connection, task_id: str, board: Board | None = 
             if shown["stalled"]:
                 if shown["stalled"].get("cause") == "quota":
                     reasons.append(f"step {position}: the agent hit a usage limit")
+                elif shown["stalled"].get("cause") == "auth":
+                    reasons.append(f"step {position}: the agent needs to sign in again")
                 else:
                     reasons.append(f"step {position}: the agent stopped without finishing")
         elif state == "succeeded":

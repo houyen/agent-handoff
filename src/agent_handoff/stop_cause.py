@@ -15,6 +15,13 @@ _QUOTA = re.compile(
     r"|resource[_ ]exhausted|out of (?:credits|usage)|insufficient (?:quota|credits)|too many requests",
     re.IGNORECASE,
 )
+# Sign-in problems. Observed wording is not recorded for these yet, so the patterns are deliberately narrow.
+_AUTH = re.compile(
+    r"not logged in|please (?:log|sign) ?in|session expired|authentication (?:failed|required)"
+    r"|invalid api key|\b401\b.{0,20}unauthorized|unauthorized",
+    re.IGNORECASE,
+)
+_RESET = re.compile(r"resets? in\s*(?:(\d+)\s*h)?\s*(?:(\d+)\s*m)?\s*(?:(\d+)\s*s)?", re.IGNORECASE)
 
 
 def _line_of(row: object) -> str | None:
@@ -28,13 +35,28 @@ def _line_of(row: object) -> str | None:
     return None
 
 
+def _reset_seconds(line: str) -> int | None:
+    found = _RESET.search(line)
+    if not found or not any(found.groups()):
+        return None
+    hours, minutes, seconds = (int(part or 0) for part in found.groups())
+    return hours * 3600 + minutes * 60 + seconds
+
+
 def classify_stop(rows: list) -> dict | None:
-    """Return {"cause": "quota", "excerpt": <one clean line>} for the latest matching line, else None."""
+    """Return {"cause", "excerpt"} for the latest line that explains the stop, else None.
+
+    cause is "quota" (with "reset_seconds": the wait the agent announced, or None) or "auth". A quota line anywhere in
+    the tail wins over a sign-in line, because it is the more specific and more common reason."""
+    lines = []
     for row in reversed(rows or []):
         line = _line_of(row)
-        if line is None:
-            continue
-        clean = _ANSI.sub("", line).strip()
-        if _QUOTA.search(clean):
-            return {"cause": "quota", "excerpt": clean[:EXCERPT_CHARS]}
+        if line is not None:
+            lines.append(_ANSI.sub("", line).strip())
+    for line in lines:
+        if _QUOTA.search(line):
+            return {"cause": "quota", "excerpt": line[:EXCERPT_CHARS], "reset_seconds": _reset_seconds(line)}
+    for line in lines:
+        if _AUTH.search(line):
+            return {"cause": "auth", "excerpt": line[:EXCERPT_CHARS]}
     return None

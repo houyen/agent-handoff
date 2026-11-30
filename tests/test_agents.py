@@ -129,3 +129,18 @@ class AgentCliTest(TempDirTestCase):
         self.ok("agent", "remove", "--name", "codex-main")
         self.assertEqual(self.ok("agent", "list")["agents"], [])
         self.assertFalse((self.home / "board.sqlite3").exists())  # no board database is created
+
+    def test_fallback_models_are_listed_in_order_and_unblock_can_target_one_model(self):
+        from agent_handoff.agents import AgentRegistry
+        self.ok("agent", "add", "--name", "agy", "--orca-agent", "antigravity", "--model", "m1",
+                "--fallback-model", "m2", "--fallback-model", "m3")
+        self.assertEqual(self.ok("agent", "list")["agents"][0]["fallback_models"], ["m2", "m3"])
+        registry = AgentRegistry(self.home / "agents.json")
+        registry.block("agy", "quota", model="m1")
+        registry.block("agy", "quota", model="m2")
+        self.ok("agent", "unblock", "--name", "agy", "--model", "m1")
+        self.assertEqual(list(registry.get("agy").blocks), ["m2"])
+        self.ok("agent", "unblock", "--name", "agy")
+        self.assertEqual(registry.get("agy").blocks, {})
+        self.assertEqual(self.run_cli("agent", "add", "--name", "bad", "--orca-agent", "codex", "--model", "m1",
+                                      "--fallback-model", "m1").returncode, 2)

@@ -8,6 +8,7 @@ terminal. The board stays the source of truth: Orca ids are stored as references
 from __future__ import annotations
 
 import hashlib
+import re
 from dataclasses import dataclass
 
 from .errors import TransportError
@@ -56,6 +57,7 @@ class FoundWorker:
     task_id: str
     dispatch_id: str
     terminal: str | None
+    model: str | None = None  # read back from the Task title, where the board wrote it when it started the worker
 
 
 @dataclass(frozen=True)
@@ -105,6 +107,15 @@ def task_title(request_key: str, spec: str, title: str) -> str:
 
 def run_objective(request_key: str) -> str:
     return f"[board:{request_key}]"
+
+
+_TITLE_MODEL = re.compile(r" · model=(\S+)$")
+
+
+def title_model(title: str) -> str | None:
+    """The model the board named in a Task title (" · model=<id>" at the end), or None."""
+    found = _TITLE_MODEL.search(title)
+    return found.group(1) if found else None
 
 
 def parse_task_title(title: str) -> tuple[str, str] | None:
@@ -192,7 +203,7 @@ class OrcaOrchestration:
             task_id = _require(task, "id")
             dispatch = self._cli.call("orchestration", "dispatch-show", "--task", task_id).get("dispatch") or {}
             return FoundWorker(run_id=run_id, task_id=task_id, dispatch_id=_require(dispatch, "id"),
-                               terminal=dispatch.get("assignee_handle"))
+                               terminal=dispatch.get("assignee_handle"), model=title_model(str(task.get("title", ""))))
         return None
 
     def _find_run(self, objective: str) -> str | None:

@@ -91,8 +91,10 @@ class AgentHandoffService:
         auto_dispatch: bool = False,
         log: Callable[[str], None] | None = None,
         collect_interval: float = 0.0,
+        agent_registry=None,
     ):
         self.board = Board(home, shared_across_threads=True)
+        self._agent_registry = agent_registry
         self.lock = threading.RLock()  # one writer at a time; SQLite stays behind this lock
         self.user_token = secrets.token_urlsafe(32)
         self._targets_provider = targets_provider or (lambda: {"available": False, "note": "no host connected", "targets": []})
@@ -175,6 +177,7 @@ class AgentHandoffService:
             ("POST", r"^/api/tasks/([^/]+)/decisions$", self._post_decision),
             ("POST", r"^/api/tasks/([^/]+)/dispatch$", self._post_dispatch),
             ("POST", r"^/api/intents/([^/]+)/resend$", self._post_resend),
+            ("POST", r"^/api/agents/([^/]+)/unblock$", self._post_unblock),
             ("POST", r"^/api/attempts/([^/]+)/keep-open$", self._post_keep_open),
             ("POST", r"^/api/attempts/([^/]+)/worktree/remove$", self._post_worktree_remove),
             ("POST", r"^/api/attempts/([^/]+)/abandon$", self._post_abandon),
@@ -291,6 +294,14 @@ class AgentHandoffService:
             "session_ref": f"{profile}@{ISOLATION_SELECTORS[mode]}{checkout}",
             "expect": {"agent": profile},
         }
+
+    def _post_unblock(self, who, _query, _body, name):
+        who.require_user()
+        if self._agent_registry is None:
+            raise ApiError(409, "no_registry", "no agent registry is configured")
+        with self.lock:
+            self._agent_registry.clear_blocked(name)
+        return {"agent": name, "unblocked": True}
 
     def _post_resend(self, who, _query, body, intent_key):
         who.require_user()
@@ -494,26 +505,24 @@ def profile_targets(registry) -> list[dict]:
     reason, so the user sees why an agent is missing instead of wondering."""
     from .errors import TransportError
 
-    notes = {
-        "agent_disabled": "disabled",
-        "agent_expired": "expired",
-        "agent_quota_blocked": "paused after hitting a usage limit; run `agent unblock --name {name}` after checking the account",
-        "agent_blocked": "paused; run `agent unblock --name {name}`",
-    }
     targets = []
     for profile in registry.list():
+        paused = registry.active_blocks(profile.name)
+        model = profile.model
         try:
-            registry.require_usable(profile.name)
+            _, model = registry.usable_model(profile.name)
             usable, note = True, ""
+            if paused and model:
+                note = f"paused: {', '.join(m for m in paused if m != '*')}; this send will use {model}"
         except TransportError as error:
-            usable, note = False, notes.get(error.code, error.code).format(name=profile.name)
-            if error.code == "agent_expired":
-                note = f"expired on {profile.expires_on}"
-        detail = " · ".join(part for part in (profile.orca_agent, profile.model, profile.account) if part)
+            usable = False
+            note = f"expired on {profile.expires_on}" if error.code == "agent_expired" else (
+                "disabled" if error.code == "agent_disabled" else str(error))
+        detail = " · ".join(part for part in (profile.orca_agent, model, profile.account) if part)
         targets.append({
-            "adapter": "orca-orchestration", "session_ref": profile.name, "kind": "profile",
+            "adapter": "orca-orchestration", "session_ref": profile.name, "kind": "profile", "name": profile.name,
             "label": f"{profile.name} · {detail}", "agent": profile.orca_agent, "worktree_label": "new session",
-            "usable": usable, "note": note, "expect": {"agent": profile.name},
+            "model": model, "usable": usable, "paused": bool(paused), "note": note, "expect": {"agent": profile.name},
         })
     return targets
 

@@ -46,6 +46,8 @@ function paragraphs(node, out = []) { if (node.tagName === 'p') out.push(node.te
   result.tiny = paragraphs(tiny)[0];
   const quota = renderStalled({ attempt_id: 'AT-7', stalled: { idle_seconds: 540, cause: 'quota', excerpt: '<b>quota reached</b>' } });
   result.quota = paragraphs(quota).join(' | ');
+  const auth = renderStalled({ attempt_id: 'AT-7', stalled: { idle_seconds: 120, cause: 'auth', excerpt: 'not logged in' } });
+  result.auth = paragraphs(auth).join(' | ');
   const evil = renderStalled({ attempt_id: '<b>x</b>', stalled: { idle_seconds: 120, host_state: '<script>' } });
   result.evil = paragraphs(evil).join(' ');
   await button.listeners.click();
@@ -101,6 +103,13 @@ class StalledBehaviourTest(unittest.TestCase):
         text = self.out["quota"]
         self.assertIn("usage limit", text)
         self.assertIn("<b>quota reached</b>", text)  # shown as plain text, never parsed
+        self.assertIn("fallback", text)  # says that a listed fallback model is used by the next send
+        self.assertIn("agent unblock", text)
+
+    def test_a_sign_in_stop_says_so_and_how_to_resume(self):
+        text = self.out["auth"]
+        self.assertIn("sign in", text)
+        self.assertIn("not logged in", text)
         self.assertIn("agent unblock", text)
 
     def test_a_short_idle_time_never_shows_zero_minutes(self):

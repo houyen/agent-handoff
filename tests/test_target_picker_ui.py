@@ -13,12 +13,15 @@ HARNESS = r"""
 __FUNCS__
 const profile = { adapter: 'orca-orchestration', session_ref: 'agy', kind: 'profile', label: 'agy · antigravity', usable: true, note: '' };
 const paused = { ...profile, usable: false, note: 'paused after hitting a usage limit' };
+const fallback = { ...profile, name: 'agy', paused: true, note: 'paused: m1; this send will use m2' };
 const terminal = { adapter: 'orca-terminal', session_ref: 'term_1', label: 'codex · repo · x', agent: 'codex', worktree_label: 'repo', expect: { agent: 'codex' } };
 process.stdout.write(JSON.stringify({
   profileText: targetOptionText(profile),
   pausedText: targetOptionText(paused),
   pausedDisabled: targetUnavailable(paused),
   usableDisabled: targetUnavailable(profile),
+  fallbackText: targetOptionText(fallback),
+  pausedNames: pausedTargets([profile, fallback, paused, terminal]).map((t) => t.name),
   terminalText: targetOptionText(terminal),
   terminalDisabled: targetUnavailable(terminal),
   profileTarget: dispatchTarget(profile, 'head'),
@@ -41,6 +44,7 @@ class TargetPickerSourceTest(unittest.TestCase):
         for mode in ("'head'", "'working_tree'", "'none'"):
             self.assertIn(mode, source)
         self.assertIn("decision-isolation", source)
+        self.assertIn("/unblock", source)
         self.assertNotRegex(source, r"isolated:")  # the browser never builds the target string itself
         for pattern in (r"innerHTML", r"outerHTML", r"insertAdjacentHTML", r"document\.write", r"\beval\s*\("):
             self.assertIsNone(re.search(pattern, source), pattern)
@@ -67,6 +71,10 @@ class TargetPickerBehaviourTest(unittest.TestCase):
     def test_a_paused_profile_is_shown_but_cannot_be_chosen_and_says_why(self):
         self.assertTrue(self.out["pausedDisabled"])
         self.assertIn("usage limit", self.out["pausedText"])
+
+    def test_a_profile_running_on_its_fallback_model_says_so_in_the_list(self):
+        self.assertIn("this send will use m2", self.out["fallbackText"])
+        self.assertEqual(self.out["pausedNames"], ["agy"])
 
     def test_terminal_targets_look_and_behave_as_before(self):
         self.assertEqual(self.out["terminalText"], "codex · repo · x · codex · repo")

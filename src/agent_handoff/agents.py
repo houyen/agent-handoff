@@ -14,8 +14,8 @@ import json
 import os
 import re
 import tempfile
-from dataclasses import asdict, dataclass, fields
-from datetime import date, datetime, timezone
+from dataclasses import asdict, dataclass, field, fields
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 
 from .errors import InvalidInput, NotFound, TransportError
@@ -41,10 +41,12 @@ class AgentProfile:
     enabled: bool = True
     expires_on: date | None = None
     note: str = ""
-    # Set by the board when the agent stopped for a reason that will not fix itself (a spent quota). Dispatch
-    # refuses the profile until `agent unblock`, or until the profile is replaced, for example with another model.
-    blocked_at: str | None = None
-    blocked_reason: str | None = None
+    # Models to fall back on, in order, when `model` has hit its quota. Declared by the user, never chosen by the board.
+    fallback_models: list = field(default_factory=list)
+    # Why a model (or, under "*", the whole profile) is paused: {model: {"cause", "at", "until"}}. Written by the
+    # board when an agent stops on a spent quota or a lost sign-in. `until` is when the agent said it resets, or None
+    # when only the user can lift it (`agent unblock`, or replacing the profile).
+    blocks: dict = field(default_factory=dict)
 
     def validate(self) -> None:
         if not _NAME.match(self.name or ""):
@@ -55,6 +57,14 @@ class AgentProfile:
             raise InvalidInput(f"launch must be one of {LAUNCH_MODES}")
         if self.launch == "new" and not self.model:
             raise InvalidInput("a profile that opens a new session needs a model: the host refuses to start one without")
+        models = [self.model, *self.fallback_models]
+        if self.fallback_models:
+            if self.launch != "new" or not self.model:
+                raise InvalidInput("fallback_models need a profile that opens a new session with a model")
+            if any(not isinstance(m, str) or not m.strip() for m in self.fallback_models) or len(set(models)) != len(models):
+                raise InvalidInput("fallback_models must be distinct, non-blank model ids that differ from model")
+        if not isinstance(self.blocks, dict):
+            raise InvalidInput("blocks must be an object")
         if self.effort and not self.model:
             raise InvalidInput("effort requires a model")
         if self.launch_command is not None:
@@ -164,23 +174,32 @@ class AgentRegistry:
         profiles[name] = AgentProfile.from_json({**profiles[name].to_json(), "enabled": enabled})
         self._save(profiles)
 
-    def set_blocked(self, name: str, reason: str, when: datetime | None = None) -> None:
+    def block(self, name: str, cause: str, model: str | None = None, until: datetime | None = None,
+              when: datetime | None = None) -> None:
+        """Pause one model (quota with a known model) or, otherwise, the whole profile."""
         profiles = self._load()
         if name not in profiles:
             raise NotFound(f"no agent named {name!r}")
-        stamp = (when or datetime.now(timezone.utc)).isoformat()
-        profiles[name] = AgentProfile.from_json({**profiles[name].to_json(), "blocked_at": stamp, "blocked_reason": reason})
+        key = model if cause == "quota" and model else BLOCK_ALL
+        blocks = dict(profiles[name].blocks)
+        blocks[key] = {"cause": cause, "at": (when or _now()).isoformat(), "until": until.isoformat() if until else None}
+        profiles[name] = AgentProfile.from_json({**profiles[name].to_json(), "blocks": blocks})
         self._save(profiles)
 
-    def clear_blocked(self, name: str) -> None:
+    def clear_blocked(self, name: str, model: str | None = None) -> None:
         profiles = self._load()
         if name not in profiles:
             raise NotFound(f"no agent named {name!r}")
-        profiles[name] = AgentProfile.from_json({**profiles[name].to_json(), "blocked_at": None, "blocked_reason": None})
+        blocks = {} if model is None else {k: v for k, v in profiles[name].blocks.items() if k != model}
+        profiles[name] = AgentProfile.from_json({**profiles[name].to_json(), "blocks": blocks})
         self._save(profiles)
 
-    def require_usable(self, name: str, today: date | None = None) -> AgentProfile:
-        """Return the profile or raise TransportError(unknown_agent | agent_disabled | agent_expired | agent_quota_blocked)."""
+    def usable_model(self, name: str, today: date | None = None, now: datetime | None = None) -> tuple[AgentProfile, str | None]:
+        """The profile and the model to start it with, or TransportError.
+
+        Raises unknown_agent, agent_disabled, agent_expired, agent_quota_blocked or agent_auth_blocked. The model is the
+        first of `model` and `fallback_models` that is not paused; None for a profile that sets no model (it reuses
+        a terminal). A pause that carries a reset time ends by itself when that time comes."""
         profile = self._load().get(name)
         if profile is None:
             raise TransportError(f"no agent named {name!r}", code="unknown_agent")
@@ -188,11 +207,53 @@ class AgentRegistry:
             raise TransportError(f"agent {name!r} is disabled", code="agent_disabled")
         if profile.expires_on is not None and (today or date.today()) >= profile.expires_on:
             raise TransportError(f"agent {name!r} expired on {profile.expires_on.isoformat()}", code="agent_expired")
-        if profile.blocked_at:
-            code = "agent_quota_blocked" if profile.blocked_reason == "quota" else "agent_blocked"
-            raise TransportError(
-                f"agent {name!r} is paused since {profile.blocked_at}: {profile.blocked_reason}. "
-                f"Check the account, then run `agent unblock --name {name}`",
-                code=code,
-            )
-        return profile
+        moment = now or _now()
+        active = {key: block for key, block in profile.blocks.items() if _in_force(block, moment)}
+        whole = active.get(BLOCK_ALL)
+        if whole is not None:
+            raise _paused(name, [whole])
+        candidates = [profile.model, *profile.fallback_models] if profile.model else []
+        if not candidates:
+            return profile, None
+        free = [m for m in candidates if m not in active]
+        if not free:
+            raise _paused(name, [active[m] for m in candidates])
+        return profile, free[0]
+
+    def active_blocks(self, name: str, now: datetime | None = None) -> dict:
+        """The pauses in force on a profile, {model or "*": block}. Pauses whose reset time has passed are not listed."""
+        profile = self.get(name)
+        moment = now or _now()
+        return {key: block for key, block in profile.blocks.items() if _in_force(block, moment)}
+
+    def require_usable(self, name: str, today: date | None = None, now: datetime | None = None) -> AgentProfile:
+        """Return the profile or raise TransportError (see usable_model)."""
+        return self.usable_model(name, today=today, now=now)[0]
+
+
+BLOCK_ALL = "*"
+_RESET_MARGIN = timedelta(seconds=15)
+
+
+def _now() -> datetime:
+    return datetime.now(timezone.utc)
+
+
+def reset_time(seconds: int | None, now: datetime | None = None) -> datetime | None:
+    """When a quota that said "resets in N seconds" is over, with a small margin so the first try is not too early."""
+    return (now or _now()) + timedelta(seconds=seconds) + _RESET_MARGIN if seconds else None
+
+
+def _in_force(block: dict, now: datetime) -> bool:
+    until = block.get("until")
+    return until is None or now < datetime.fromisoformat(until)
+
+
+def _paused(name: str, blocks: list[dict]) -> TransportError:
+    cause = blocks[0].get("cause")
+    code = {"quota": "agent_quota_blocked", "auth": "agent_auth_blocked"}.get(cause, "agent_blocked")
+    ends = [b["until"] for b in blocks if b.get("until")]
+    unblock = f"`agent unblock --name {name}`"
+    when = f"until {min(ends)} (or run {unblock} to try sooner)" if len(ends) == len(blocks) else f"until you run {unblock}"
+    reason = "its usage limit was reached" if cause == "quota" else "it needs to sign in again" if cause == "auth" else str(cause)
+    return TransportError(f"agent {name!r} is paused: {reason}; it stays paused {when}", code=code)
