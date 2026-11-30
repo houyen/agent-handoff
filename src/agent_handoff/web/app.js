@@ -63,7 +63,7 @@ function actionId(key, payload) {
   pending.set(key, { signature, id });
   return id;
 }
-async function api(path, options = {}) {
+async function api(path, { quiet = false, ...options } = {}) {
   try {
     const headers = { 'X-Agent-Handoff-Token': token };
     if (options.body) headers['Content-Type'] = 'application/json';
@@ -86,7 +86,7 @@ async function api(path, options = {}) {
     }
     return data.result;
   } catch (error) {
-    live(`${options.method === 'POST' ? 'Could not save' : 'Could not load'}: ${error.message}`, { persistent: true });
+    if (!quiet) live(`${options.method === 'POST' ? 'Could not save' : 'Could not load'}: ${error.message}`, { persistent: true });
     throw error;
   }
 }
@@ -553,7 +553,8 @@ async function resend(intent, confirmUnknown, button) {
   } catch { button.disabled = false; }
 }
 function renderArtifact(artifact) {
-  const base = `/api/artifacts/${encodeURIComponent(artifact.artifact_id)}/versions/${encodeURIComponent(artifact.latest_version)}`;
+  const artifactId = encodeURIComponent(artifact.artifact_id);
+  const base = `/api/artifacts/${artifactId}/versions/${encodeURIComponent(artifact.latest_version)}`;
   const result = h('div', { className: 'artifact' }, h('h4', { text: artifact.name }), h('p', { className: 'meta', text: `${artifact.kind} · v${artifact.latest_version}` }));
   const actions = h('div', { className: 'actions' });
   const preview = h('div');
@@ -565,6 +566,7 @@ function renderArtifact(artifact) {
       preview.replaceChildren(h('div', { className: 'table-wrap' }, table), data.truncated ? h('p', { className: 'note', text: 'Preview truncated.' }) : nullNode());
     } catch { /* The request reports its own error. */ }
   } }));
+  else if (artifact.actions.includes('open_text')) actions.append(textPreviewButton(artifactId, base, preview));
   if (artifact.actions.includes('download')) actions.append(h('button', { type: 'button', text: 'Download', onclick: async () => {
     try {
       const blob = await api(`${base}/content`, { download: true });
@@ -576,6 +578,47 @@ function renderArtifact(artifact) {
   if (artifact.actions.includes('view_cells')) actions.append(h('button', { type: 'button', text: 'View cells', onclick: () => live('Cell viewing is not available in this interface.') }));
   result.append(actions, preview);
   return result;
+}
+// Text preview size
+function textPreviewSize(shownBytes, sizeBytes) {
+  return `Showing the first ${Math.round(shownBytes / 1024)} KB of ${Math.round(sizeBytes / 1024)} KB. Download to read the rest.`;
+}
+// End text preview size
+
+const openTextPreviews = new Set();
+function textPreviewButton(artifactId, base, panel) {
+  const panelId = `artifact-preview-${artifactId}`;
+  panel.setAttribute('id', panelId);
+  const status = h('p', { className: 'note', role: 'status' });
+  const content = h('div');
+  panel.append(status, content);
+  let request = 0;
+  const button = h('button', {
+    id: `${panelId}-button`, type: 'button', className: 'secondary', text: 'Preview',
+    'aria-expanded': 'false', 'aria-controls': panelId,
+    onclick: () => setExpanded(!openTextPreviews.has(artifactId)),
+  });
+  async function setExpanded(expanded) {
+    const currentRequest = ++request;
+    if (expanded) openTextPreviews.add(artifactId);
+    else openTextPreviews.delete(artifactId);
+    button.textContent = expanded ? 'Hide preview' : 'Preview';
+    button.setAttribute('aria-expanded', String(expanded));
+    status.textContent = expanded ? 'Loading preview…' : '';
+    content.textContent = '';
+    if (!expanded) return;
+    try {
+      const data = await api(`${base}/preview`, { quiet: true });
+      if (currentRequest !== request) return;
+      content.append(h('pre', { className: 'artifact-text-preview', tabindex: 0, role: 'region',
+        'aria-label': 'Artifact text', text: data.text }));
+      status.textContent = data.truncated ? textPreviewSize(data.shown_bytes, data.size_bytes) : '';
+    } catch (error) {
+      if (currentRequest === request) status.textContent = error?.message || 'Could not load preview.';
+    }
+  }
+  if (openTextPreviews.has(artifactId)) setExpanded(true);
+  return button;
 }
 // A target is a live terminal or an agent profile. A profile that cannot be used stays listed, with the reason.
 function targetUnavailable(item) { return item.kind === 'profile' && item.usable === false; }

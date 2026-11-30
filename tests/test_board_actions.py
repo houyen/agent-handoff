@@ -146,10 +146,10 @@ class BoardViewTest(ServiceCase):
                          (["a", "b"], 5, 300, True))
         capped = self.result("GET", f"/api/artifacts/{added['artifact_id']}/versions/1/preview?rows=100000")
         self.assertEqual(len(capped["rows"]), 200)
-        note = self.tmp / "note.txt"
-        note.write_text("hello", encoding="utf-8")
-        text = self.seed.add_artifact(task, note, "research_note", name="note.txt")
-        self.assertEqual(self.error_code("GET", f"/api/artifacts/{text['artifact_id']}/versions/1/preview", status=415), "not_previewable")
+        blob = self.tmp / "blob.bin"
+        blob.write_bytes(b"\x89PNG\r\n\x1a\n")
+        other = self.seed.add_artifact(task, blob, "data_file", name="blob.bin")
+        self.assertEqual(self.error_code("GET", f"/api/artifacts/{other['artifact_id']}/versions/1/preview", status=415), "not_previewable")
 
     def test_downloads_are_attachments_that_browsers_cannot_sniff_or_run(self):
         task, _ = self.make_card()

@@ -49,6 +49,11 @@ WEB_DIR = Path(__file__).with_name("web")
 MAX_BODY_BYTES = 1024 * 1024
 PREVIEW_MAX_ROWS = 200
 PREVIEW_MAX_BYTES = 2 * 1024 * 1024
+TEXT_BINARY_SNIFF_BYTES = 8192
+PREVIEW_NOT_ALLOWED_MSG = (
+    "only CSV and text artifacts (plan, research_note, verdict, doc_update, diff, "
+    "or .md/.markdown/.txt/.diff/.patch/.json/.log/.yaml/.yml) have an inline preview"
+)
 STATIC_TYPES = {"index.html": "text/html; charset=utf-8", "app.js": "text/javascript; charset=utf-8", "style.css": "text/css; charset=utf-8"}
 HTML_CSP = (
     "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src 'self' data:; "
@@ -291,20 +296,36 @@ class AgentHandoffService:
     def _get_preview(self, who, query, _body, artifact_id, version):
         opened, path = self._artifact_blob(who, artifact_id, int(version))
         with self.lock:
-            name = self.board.store.conn.execute(
-                "SELECT name FROM artifacts WHERE artifact_id = ?", (artifact_id,)
-            ).fetchone()["name"]
-        if not name.lower().endswith(".csv"):
-            raise ApiError(415, "not_previewable", "only CSV artifacts have an inline preview")
-        limit = min(int(_first(query, "rows") or 50), PREVIEW_MAX_ROWS)
-        raw = path.read_bytes()[:PREVIEW_MAX_BYTES]
-        rows = list(csv.reader(io.StringIO(raw.decode("utf-8", errors="replace"))))
-        header, data = (rows[0], rows[1:]) if rows else ([], [])
+            row = self.board.store.conn.execute(
+                "SELECT name, kind FROM artifacts WHERE artifact_id = ?", (artifact_id,)
+            ).fetchone()
+        name, kind = row["name"], row["kind"]
+        if name.lower().endswith(".csv"):
+            limit = min(int(_first(query, "rows") or 50), PREVIEW_MAX_ROWS)
+            with path.open("rb") as fh:
+                raw = fh.read(PREVIEW_MAX_BYTES)
+            rows = list(csv.reader(io.StringIO(raw.decode("utf-8", errors="replace"))))
+            header, data = (rows[0], rows[1:]) if rows else ([], [])
+            return {
+                "columns": header,
+                "rows": data[:limit],
+                "total_rows": len(data),
+                "truncated": len(data) > limit or opened["size_bytes"] > PREVIEW_MAX_BYTES,
+            }
+        if not views.is_text_previewable(name, kind):
+            raise ApiError(415, "not_previewable", PREVIEW_NOT_ALLOWED_MSG)
+        with path.open("rb") as fh:
+            raw = fh.read(PREVIEW_MAX_BYTES)
+        if b"\x00" in raw[:TEXT_BINARY_SNIFF_BYTES]:
+            raise ApiError(415, "not_previewable", "binary artifacts cannot be previewed inline")
+        size_bytes = opened["size_bytes"]
+        shown_bytes = len(raw)
         return {
-            "columns": header,
-            "rows": data[:limit],
-            "total_rows": len(data),
-            "truncated": len(data) > limit or opened["size_bytes"] > PREVIEW_MAX_BYTES,
+            "format": "text",
+            "text": raw.decode("utf-8", errors="replace"),
+            "truncated": size_bytes > shown_bytes,
+            "size_bytes": size_bytes,
+            "shown_bytes": shown_bytes,
         }
 
     def _get_content(self, who, _query, _body, artifact_id, version):

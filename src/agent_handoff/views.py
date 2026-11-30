@@ -206,10 +206,24 @@ def board_overview(
     }
 
 
+TEXT_PREVIEW_EXTENSIONS = (".md", ".markdown", ".txt", ".diff", ".patch", ".json", ".log", ".yaml", ".yml")
+TEXT_PREVIEW_KINDS = frozenset({"plan", "research_note", "verdict", "doc_update", "diff"})
+
+
+def is_text_previewable(name: str, kind: str) -> bool:
+    """Return True when a non-CSV artifact should offer and serve an inline text preview."""
+    lowered = name.lower()
+    if lowered.endswith(".csv"):
+        return False
+    return lowered.endswith(TEXT_PREVIEW_EXTENSIONS) or kind.lower() in TEXT_PREVIEW_KINDS
+
+
 def _artifact_actions(name: str, kind: str, anchors: list[dict]) -> list[str]:
     actions = ["download"]
     if name.lower().endswith(".csv"):
         actions.insert(0, "open_csv")
+    elif is_text_previewable(name, kind):
+        actions.insert(0, "open_text")
     if anchors:
         actions.append("view_cells")  # only offered when the source coordinates are known
     return actions
