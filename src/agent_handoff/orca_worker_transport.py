@@ -17,6 +17,8 @@ Finished work is learned from durable dispatch state through `completion`, not f
 
 from __future__ import annotations
 
+import json
+import shlex
 import time
 from typing import Callable
 
@@ -386,8 +388,13 @@ class OrcaWorkerTransport:
         Returns the profile to start it with and the key under which the board remembers that terminal."""
         if profile.launch != "terminal" or not model or not profile.model_tiers:
             return profile, None
-        return (replace(profile, launch_command=f"{profile.launch_command} --model {model}"),
-                f"{profile.name}|{model}|{worktree}")
+        command = f"{profile.launch_command} --model {model}"
+        if worktree.startswith("path:"):
+            # The agent asks whether to trust a folder it has not seen, and every attempt has a new working copy.
+            # Trust just this one folder, for this session only (--settings is never saved), so nobody has to answer.
+            settings = json.dumps({"trustedWorkspaces": [worktree[len("path:"):]]}, separators=(",", ":"))
+            command += f" --settings {shlex.quote(settings)}"
+        return replace(profile, launch_command=command), f"{profile.name}|{model}|{worktree}"
 
     def _ready_terminal(self, profile: AgentProfile, worktree: str, lane_key: str | None = None) -> str:
         """The terminal to type into: an existing idle one, or a new one that has settled. Never a busy one."""

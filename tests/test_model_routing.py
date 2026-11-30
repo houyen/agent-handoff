@@ -316,3 +316,33 @@ class IdleLaneTest(RoutingBase):
         calls = len(self.orca.calls)
         self.assertEqual(self.transport.close_idle_lanes(), [])
         self.assertEqual(len(self.orca.calls), calls)
+
+
+class TrustTheWorkingCopyTest(RoutingBase):
+    """A terminal agent asks whether to trust a folder it has not seen. Every attempt gets a new working copy, so the
+    board trusts that one folder for that session instead of leaving a dialog for the user."""
+
+    def command(self, ref):
+        self.orca.rewrite_titles_to = "agy2"
+        self.send(ref, role="verifier", tier="auto")
+        return self.orca.created_terminals()[-1][self.orca.created_terminals()[-1].index("--command") + 1]
+
+    def test_the_lane_is_started_with_the_working_copy_listed_as_trusted_for_that_session_only(self):
+        import json
+        import shlex
+        parts = shlex.split(self.command("agy2@path:/work/checkouts/attempt-7"))
+        self.assertIn("--settings", parts)
+        settings = json.loads(parts[parts.index("--settings") + 1])
+        self.assertEqual(settings, {"trustedWorkspaces": ["/work/checkouts/attempt-7"]})
+        self.assertEqual(parts[:3], ["agy2", "--model", "gemini-4-neon-high"])
+
+    def test_a_folder_name_with_spaces_or_quotes_cannot_break_out_of_the_command(self):
+        import json
+        import shlex
+        nasty = "/work/it's a dir; echo gotcha"
+        parts = shlex.split(self.command(f"agy2@path:{nasty}"))
+        self.assertEqual(json.loads(parts[parts.index("--settings") + 1])["trustedWorkspaces"], [nasty])
+        self.assertNotIn("gotcha", parts[:parts.index("--settings")])
+
+    def test_a_selector_that_is_not_a_folder_adds_no_trust(self):
+        self.assertNotIn("--settings", self.command("agy2"))  # "current": the user's own, already known folder
