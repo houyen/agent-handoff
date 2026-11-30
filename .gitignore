@@ -23,7 +23,10 @@ harness/
 .kiro/
 .orca/
 .rtk/
-.github/
+.github/*
+!.github/workflows/
+.github/workflows/*
+!.github/workflows/ci.yml
 .pre-commit-config.yaml
 .vscode/
 .idea/
