@@ -90,6 +90,7 @@ class AgentHandoffService:
         dispatcher_factory: Callable[[Board], object] | None = None,
         auto_dispatch: bool = False,
         log: Callable[[str], None] | None = None,
+        collect_interval: float = 0.0,
     ):
         self.board = Board(home, shared_across_threads=True)
         self.lock = threading.RLock()  # one writer at a time; SQLite stays behind this lock
@@ -100,6 +101,10 @@ class AgentHandoffService:
         self._log = log or (lambda line: print(line, file=sys.stderr, flush=True))
         self._server = ThreadingHTTPServer(("127.0.0.1", port), self._make_handler())
         self._thread: threading.Thread | None = None
+        # Seconds between checks for finished delegated work. 0 turns the check off.
+        self._collect_interval = collect_interval
+        self._stopping = threading.Event()
+        self._collector: threading.Thread | None = None
 
     # ---- lifecycle ------------------------------------------------------------------------
 
@@ -121,8 +126,35 @@ class AgentHandoffService:
             target=lambda: self._server.serve_forever(poll_interval=0.05), name="agent-handoff-service", daemon=True
         )
         self._thread.start()
+        if self._collect_interval > 0 and self._dispatcher_factory is not None:
+            self._collector = threading.Thread(
+                target=self._collect_loop, name="agent-handoff-collect", daemon=True
+            )
+            self._collector.start()
+
+    def _collect_loop(self) -> None:
+        while not self._stopping.wait(self._collect_interval):
+            try:
+                self.collect_now()
+            except Exception as error:  # the loop must outlive one bad host answer
+                self._log(f"collect failed: {type(error).__name__}")
+
+    def collect_now(self) -> list[dict]:
+        """Record finished delegated work as attempt outcomes. Safe to run at any time, any number of times."""
+        if self._dispatcher_factory is None:
+            return []
+        with self.lock:
+            dispatcher = self._dispatcher_factory(self.board)
+            moved = [{"attempt_id": v["attempt_id"], "state": v["state"]} for v in dispatcher.collect_completions()]
+            dispatcher.manage_sessions()  # releases finished read-only sessions whose result is stored
+            dispatcher.manage_worktrees()  # saves finished attempts' changes, removes worktrees that are safe to remove
+            dispatcher.watch_stalls()  # flags agents that stopped without finishing their attempt
+            return moved
 
     def stop(self) -> None:
+        self._stopping.set()
+        if self._collector:
+            self._collector.join(timeout=5)
         self._server.shutdown()
         self._server.server_close()
         if self._thread:
@@ -143,6 +175,9 @@ class AgentHandoffService:
             ("POST", r"^/api/tasks/([^/]+)/decisions$", self._post_decision),
             ("POST", r"^/api/tasks/([^/]+)/dispatch$", self._post_dispatch),
             ("POST", r"^/api/intents/([^/]+)/resend$", self._post_resend),
+            ("POST", r"^/api/attempts/([^/]+)/keep-open$", self._post_keep_open),
+            ("POST", r"^/api/attempts/([^/]+)/worktree/remove$", self._post_worktree_remove),
+            ("POST", r"^/api/attempts/([^/]+)/abandon$", self._post_abandon),
             ("POST", r"^/api/dispatch/run$", self._post_dispatch_run),
         ]
 
@@ -245,6 +280,30 @@ class AgentHandoffService:
         if self.auto_dispatch:
             self._dispatch_in_background()
         return result
+
+    def _post_keep_open(self, who, _query, _body, attempt_id):
+        who.require_user()
+        with self.lock:  # serialized with the session lifecycle pass, so a release cannot slip past the request
+            return self.board.request_keep_open(attempt_id)
+
+    def _post_abandon(self, who, _query, _body, attempt_id):
+        who.require_user()
+        if self._dispatcher_factory is None:
+            raise ApiError(409, "no_dispatcher", "no transport is configured")
+        with self.lock:
+            done = self._dispatcher_factory(self.board).abandon_stalled(attempt_id)
+            return {"attempt_id": done["attempt_id"], "state": done["state"]}
+
+    def _post_worktree_remove(self, who, _query, _body, attempt_id):
+        who.require_user()
+        if self._dispatcher_factory is None:
+            raise ApiError(409, "no_dispatcher", "no worktree manager is configured")
+        with self.lock:
+            manager = self._dispatcher_factory(self.board).worktrees
+            if manager is None:
+                raise ApiError(409, "no_worktrees", "this service does not manage worktrees")
+            row = manager.remove(attempt_id)
+            return {"state": row["state"], "name": row["name"]}
 
     def _post_dispatch_run(self, who, _query, _body):
         who.require_user()

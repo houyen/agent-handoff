@@ -1,0 +1,285 @@
+"""SessionTransport that hands a prompt to a NEW supervised Orca worker (or a prepared terminal).
+
+`session_ref` names an agent profile from the registry, optionally followed by an Orca worktree selector:
+    codex-main                      worktree "current"
+    codex-main@path:/work/repo      worktree selector after the first '@'
+The profile decides the Orca agent, model, launch mode and whether the agent may be used today
+(enabled, not expired). Adding or removing an agent never touches this code.
+
+Delivery follows the SessionTransport contract:
+  * `send` first asks the host whether this request key already produced a worker, and replays that
+    result instead of starting a second one. It never retries a failed start by itself.
+  * A start whose turn was not observed (or whose reply was lost) raises AmbiguousSend.
+  * `reconcile` only reads host records. The host cannot prove a request never arrived, so it answers
+    DELIVERED or UNKNOWN, never ABSENT.
+Finished work is learned from durable dispatch state through `completion`, not from consumable mail.
+"""
+
+from __future__ import annotations
+
+import time
+from typing import Callable
+
+from .agents import AgentProfile, AgentRegistry
+from .errors import BoardError, TransportError
+from .orca_cli import OrcaCli
+from .orca_orchestration import (
+    FoundWorker,
+    OrcaOrchestration,
+    WorkerRequest,
+    run_objective,
+)
+from .transport import (
+    AmbiguousSend,
+    Presence,
+    ReconcileResult,
+    Receipt,
+    TargetInfo,
+    TargetKind,
+    Tri,
+)
+
+KIND_BY_ORCA_AGENT = {
+    "claude": TargetKind.CLAUDE_AGENT,
+    "codex": TargetKind.CODEX_AGENT,
+    "antigravity": TargetKind.ANTIGRAVITY_AGENT,
+}
+# Host dispatch states in which the prompt is known to have reached a started worker.
+STARTED_STATES = frozenset({"ready", "running", "succeeded"})
+# A terminal counts as settled (ready to type into, not busy) after this many reads in a row show no new
+# output. Observed: a start-up spinner prints constantly, an idle agent only redraws now and then.
+SETTLE_READS = 3
+SETTLE_INTERVAL_S = 1.0
+NEW_TERMINAL_TIMEOUT_S = 60.0
+EXISTING_TERMINAL_TIMEOUT_S = 15.0
+
+
+def split_ref(session_ref: str) -> tuple[str, str]:
+    name, _, worktree = session_ref.partition("@")
+    return name, worktree or "current"
+
+
+class OrcaWorkerTransport:
+    def __init__(
+        self,
+        cli: OrcaCli,
+        registry: AgentRegistry,
+        namespace: str = "",
+        sleep: Callable[[float], None] = time.sleep,
+        monotonic: Callable[[], float] = time.monotonic,
+    ):
+        """`namespace` identifies this board to the host. Request ids repeat across boards (each starts at
+        req-AT-1) while the host's records are shared, so every key sent to the host carries it."""
+        if any(c in namespace for c in "#]"):
+            raise ValueError("namespace must not contain '#' or ']'")
+        self._namespace = namespace
+        self._sleep = sleep
+        self._monotonic = monotonic
+        self._cli = cli
+        self._orchestration = OrcaOrchestration(cli)
+        self._registry = registry
+
+    def _key(self, request_id: str) -> str:
+        return f"{self._namespace}.{request_id}" if self._namespace else request_id
+
+    # ---- describe ------------------------------------------------------------------------
+
+    def describe(self, session_ref: str) -> TargetInfo:
+        name, worktree = split_ref(session_ref)
+        try:
+            profile = self._registry.require_usable(name)
+        except TransportError as error:
+            return TargetInfo(session_ref, TargetKind.UNKNOWN, live=False, attributes={"unavailable_code": error.code})
+        kind = KIND_BY_ORCA_AGENT.get(profile.orca_agent, TargetKind.UNKNOWN)
+        attributes = {"agent": profile.name, "orca_agent": profile.orca_agent, "worktree": worktree,
+                      "launch": profile.launch}
+        if profile.launch == "terminal":
+            handle = self._find_terminal(profile, worktree)
+            if handle is not None:
+                attributes["terminal"] = handle
+            elif not profile.launch_command:
+                return TargetInfo(session_ref, kind, live=False, attributes=attributes)
+            # With a launch_command a missing terminal is created on send, so the target counts as available.
+        return TargetInfo(session_ref, kind, live=True, attributes=attributes)
+
+    def _find_terminal(self, profile: AgentProfile, worktree: str) -> str | None:
+        """The one live terminal with the profile's title, running its agent, in the wanted worktree, else None."""
+        rows = self._cli.call("terminal", "list").get("terminals") or []
+        matches = [
+            row for row in rows
+            if row.get("title") == profile.terminal_title
+            and row.get("agentIdentity") == profile.orca_agent
+            and row.get("connected") and row.get("writable")
+            # Only a `path:` selector can be compared here; other selectors trust the title.
+            and (not worktree.startswith("path:") or row.get("worktreePath") == worktree[len("path:"):])
+        ]
+        # Two terminals with the same title is ambiguous: refuse instead of picking one.
+        return str(matches[0]["handle"]) if len(matches) == 1 else None
+
+    def _settled(self, handle: str, timeout_s: float) -> bool:
+        """True once SETTLE_READS consecutive reads show no new output, within the timeout."""
+        deadline = self._monotonic() + timeout_s
+        last, still = None, 0
+        while True:
+            cursor = self._cli.call("terminal", "read", "--terminal", handle).get("terminal", {}).get("latestCursor")
+            still = still + 1 if cursor is not None and cursor == last else 0
+            if still >= SETTLE_READS - 1:
+                return True
+            last = cursor
+            if self._monotonic() >= deadline:
+                return False
+            self._sleep(SETTLE_INTERVAL_S)
+
+    def _create_terminal(self, profile: AgentProfile, worktree: str) -> str:
+        result = self._cli.call(
+            "terminal", "create", "--worktree", worktree, "--title", profile.terminal_title or profile.name,
+            "--command", profile.launch_command or "",
+        )
+        handle = (result.get("terminal") or {}).get("handle")
+        if not handle:
+            raise TransportError("orca did not return a terminal handle", code="bad_output")
+        return str(handle)
+
+    # ---- send ----------------------------------------------------------------------------
+
+    def send(self, session_ref: str, text: str, request_id: str) -> Receipt:
+        name, worktree = split_ref(session_ref)
+        profile = self._registry.require_usable(name)  # raises unknown_agent, agent_disabled or agent_expired
+        if profile.orca_agent not in KIND_BY_ORCA_AGENT:
+            raise TransportError("target is not a recognized agent", code="unsupported_target")
+        terminal = None
+        if profile.launch == "terminal":
+            terminal = self._ready_terminal(profile, worktree)
+
+        existing = self._orchestration.find_worker(self._key(request_id), text)  # request_mismatch propagates
+        if existing is not None:
+            return self._receipt(request_id, existing, state=self._state(existing.dispatch_id),
+                                 reused_terminal=profile.launch == "terminal")
+
+        run_id = self._orchestration.create_run(run_objective(self._key(request_id)))
+        started = self._orchestration.start_worker(
+            WorkerRequest(
+                run_id=run_id, spec=text, agent=profile.orca_agent,
+                request_key=self._key(request_id), model=profile.model, effort=profile.effort, terminal=terminal, worktree=worktree,
+                task_title=f"board task via {profile.name}",
+                # The host would close a finished worker after about two minutes. The board decides when
+                # (lifecycle policy: only after the result is stored), so it always asks to keep it open.
+                keep_open=True,
+            )
+        )
+        if started.state not in STARTED_STATES:
+            # The input may or may not have reached the agent (for example the turn start was not observed).
+            raise AmbiguousSend(
+                f"worker-start ended in state {started.state!r}; reconcile before retrying", request_id=request_id
+            )
+        found = FoundWorker(started.run_id, started.task_id, started.dispatch_id, started.terminal)
+        return self._receipt(request_id, found, state=started.state, reused_terminal=profile.launch == "terminal")
+
+    def _ready_terminal(self, profile: AgentProfile, worktree: str) -> str:
+        """The terminal to type into: an existing idle one, or a new one that has settled. Never a busy one."""
+        handle = self._find_terminal(profile, worktree)
+        if handle is not None:
+            if not self._settled(handle, EXISTING_TERMINAL_TIMEOUT_S):
+                raise TransportError("the agent terminal is still printing; try again when it is idle", code="target_busy")
+            return handle
+        if not profile.launch_command:
+            raise TransportError("the prepared terminal is not available", code="not_writable")
+        handle = self._create_terminal(profile, worktree)
+        if not self._settled(handle, NEW_TERMINAL_TIMEOUT_S):
+            # Nothing was typed. The terminal stays; the next attempt finds it and waits again.
+            raise TransportError("the new agent terminal did not settle in time", code="target_not_ready")
+        return handle
+
+    def _state(self, dispatch_id: str) -> str:
+        return self._orchestration.worker_status(dispatch_id).state
+
+    @staticmethod
+    def _receipt(request_id: str, worker: FoundWorker, state: str | None, reused_terminal: bool = False) -> Receipt:
+        ref = {"run_id": worker.run_id, "task_id": worker.task_id, "dispatch_id": worker.dispatch_id}
+        if reused_terminal:
+            ref["reused_terminal"] = True  # a shared terminal outlives the attempt: the board never closes it
+        # worker-start proves the host accepted the task. Only a worker that already moved on proves a turn began.
+        started = Tri.YES if state in ("running", "succeeded") else Tri.UNKNOWN
+        return Receipt(
+            request_id=request_id, accepted=Tri.YES, submitted=Tri.UNKNOWN, started=started,
+            detail="worker accepted by the host",
+            ref=ref,
+        )
+
+    # ---- reconcile -----------------------------------------------------------------------
+
+    def reconcile(self, session_ref: str, request_id: str) -> ReconcileResult:
+        """Read-only. DELIVERED only when the host shows a worker that really started; otherwise UNKNOWN."""
+        found = self._find_any(request_id)
+        if found is None:
+            return ReconcileResult(Presence.UNKNOWN)
+        state = self._state(found.dispatch_id)
+        if state not in STARTED_STATES:
+            return ReconcileResult(Presence.UNKNOWN)
+        return ReconcileResult(Presence.DELIVERED, receipt=self._receipt(
+            request_id, found, state, reused_terminal=self._reuses_terminal(session_ref)))
+
+    def _reuses_terminal(self, session_ref: str) -> bool:
+        try:
+            return self._registry.get(split_ref(session_ref)[0]).launch == "terminal"
+        except BoardError:
+            return False
+
+    def _find_any(self, request_id: str) -> FoundWorker | None:
+        # reconcile has no spec text, so look the task up by key alone (the digest check is send's job).
+        return self._orchestration.find_worker(self._key(request_id), None)
+
+    # ---- session lifetime ----------------------------------------------------------------
+
+    def settled(self, ref: dict) -> bool:
+        """True when the host shows the worker finished (succeeded or failed). False when unknown."""
+        dispatch_id = ref.get("dispatch_id")
+        return bool(dispatch_id) and self._orchestration.worker_status(dispatch_id).state in ("succeeded", "failed")
+
+    def observe(self, ref: dict) -> dict:
+        """What the host shows for an unsettled worker: state, stage, and whether nothing is running.
+
+        `idle` is True when the agent is idle or its process is gone. A worker the host calls `running` is never
+        idle, however quiet its output."""
+        dispatch_id = ref.get("dispatch_id")
+        if not dispatch_id:
+            return {"idle": False, "state": None, "stage": None}
+        status = self._orchestration.worker_status(dispatch_id)
+        idle = status.state != "running" and (status.activity == "idle" or status.liveness == "exited")
+        return {"idle": idle, "state": status.state, "stage": status.stage}
+
+    def idle(self, ref: dict) -> bool:
+        return self.observe(ref)["idle"]
+
+    def stop(self, ref: dict) -> None:
+        """Stop an unsettled worker and close its terminal. Only for a worker whose result the board already holds."""
+        dispatch_id = ref.get("dispatch_id")
+        if not dispatch_id:
+            raise TransportError("no dispatch reference to stop", code="invalid_request")
+        self._orchestration.stop(dispatch_id)
+
+    def release(self, ref: dict) -> None:
+        """Release the finished worker's terminal now. The host treats a repeat as a no-op."""
+        dispatch_id = ref.get("dispatch_id")
+        if not dispatch_id:
+            raise TransportError("no dispatch reference to release", code="invalid_request")
+        self._orchestration.release(dispatch_id)
+
+    # ---- completion ----------------------------------------------------------------------
+
+    def completion(self, session_ref: str, request_id: str, ref: dict) -> tuple[str, dict] | None:
+        """Report running, succeeded or failed from durable dispatch state, or None while nothing is settled."""
+        dispatch_id = ref.get("dispatch_id")
+        if not dispatch_id:
+            found = self._find_any(request_id)
+            if found is None:
+                return None
+            ref = {"run_id": found.run_id, "task_id": found.task_id, "dispatch_id": found.dispatch_id}
+            dispatch_id = found.dispatch_id
+        status = self._orchestration.worker_status(dispatch_id)
+        evidence = {"via": "orca_worker_status", "ref": ref, "host_state": status.state, "stage": status.stage}
+        if status.state in ("succeeded", "failed"):
+            return status.state, evidence
+        if status.state == "running":
+            return "running", evidence
+        return None

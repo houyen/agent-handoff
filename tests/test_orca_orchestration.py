@@ -62,7 +62,7 @@ class OrcaOrchestrationTest(unittest.TestCase):
         argv = runner.calls[0]
         self.assertEqual(argv[argv.index("--model") + 1], "gpt-6-luna")
         self.assertEqual(argv[argv.index("--effort") + 1], "low")
-        self.assertIn("[board:attempt-7]", argv[argv.index("--task-title") + 1])
+        self.assertIn("[board:attempt-7#", argv[argv.index("--task-title") + 1])
         self.assertNotIn("--keep-open", argv)
         self.assertEqual(started.dispatch_id, "ctx_fake0001")
         self.assertEqual(started.task_id, "task_fake0001")
@@ -78,12 +78,23 @@ class OrcaOrchestrationTest(unittest.TestCase):
         adapter.start_worker(request(keep_open=True))
         self.assertIn("--keep-open", runner.calls[0])
 
-    def test_a_missing_model_or_effort_is_refused_before_anything_is_sent(self):
+    def test_a_missing_model_is_refused_before_anything_is_sent(self):
         adapter, runner = make({})
-        for bad in (dict(model=""), dict(effort="")):
-            with self.assertRaises(TransportError) as raised:
-                adapter.start_worker(request(**bad))
-            self.assertEqual(raised.exception.code, "model_required")
+        with self.assertRaises(TransportError) as raised:
+            adapter.start_worker(request(model=""))
+        self.assertEqual(raised.exception.code, "model_required")
+        self.assertEqual(runner.calls, [])
+
+    def test_effort_is_optional_because_some_agents_carry_it_in_the_model_id(self):
+        adapter, runner = make({"orchestration worker-start": fixture_text("worker_start.json")})
+        adapter.start_worker(request(effort=None))
+        self.assertNotIn("--effort", runner.calls[0])
+
+    def test_a_reused_terminal_cannot_take_model_or_effort(self):
+        adapter, runner = make({})
+        with self.assertRaises(TransportError) as raised:
+            adapter.start_worker(request(terminal="term_1"))
+        self.assertEqual(raised.exception.code, "invalid_request")
         self.assertEqual(runner.calls, [])
 
     def test_a_timed_out_start_is_ambiguous_and_carries_the_board_key(self):

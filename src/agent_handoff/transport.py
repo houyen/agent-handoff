@@ -32,11 +32,12 @@ class Tri(str, Enum):
 class TargetKind(str, Enum):
     CLAUDE_AGENT = "claude_agent"
     CODEX_AGENT = "codex_agent"
+    ANTIGRAVITY_AGENT = "antigravity_agent"
     SHELL = "shell"
     UNKNOWN = "unknown"
 
 
-AGENT_KINDS = (TargetKind.CLAUDE_AGENT, TargetKind.CODEX_AGENT)
+AGENT_KINDS = (TargetKind.CLAUDE_AGENT, TargetKind.CODEX_AGENT, TargetKind.ANTIGRAVITY_AGENT)
 
 
 @dataclass(frozen=True)
@@ -56,6 +57,9 @@ class Receipt:
     submitted: Tri  # the host observed the prompt being submitted
     started: Tri  # the host observed a turn starting
     detail: str = ""
+    # Host references needed to follow the work later (for example run, task and dispatch ids).
+    # Stored in the attempt's evidence; never the source of truth for the result.
+    ref: dict = field(default_factory=dict)
 
 
 class AmbiguousSend(TransportError):

@@ -22,6 +22,8 @@ from .errors import InvalidInput, NotFound, TransportError
 
 LAUNCH_MODES = ("new", "terminal")
 _NAME = re.compile(r"^[a-z0-9][a-z0-9_-]{0,39}$")
+# Typed into a shell, so only plain words, paths, flags and key=value are allowed: no quoting, no operators.
+_COMMAND = re.compile(r"^[A-Za-z0-9_./=:@,+-]+( [A-Za-z0-9_./=:@,+-]+){0,7}$")
 
 
 @dataclass(frozen=True)
@@ -32,6 +34,9 @@ class AgentProfile:
     model: str | None = None
     effort: str | None = None
     terminal_title: str | None = None  # launch=terminal: title of the prepared terminal to reuse
+    # launch=terminal: command that starts the agent in a new terminal when none exists yet. Optional: without
+    # it the board only reuses a terminal that is already there.
+    launch_command: str | None = None
     account: str | None = None  # free-text label of the login behind this profile (never a secret)
     enabled: bool = True
     expires_on: date | None = None
@@ -46,6 +51,11 @@ class AgentProfile:
             raise InvalidInput(f"launch must be one of {LAUNCH_MODES}")
         if self.effort and not self.model:
             raise InvalidInput("effort requires a model")
+        if self.launch_command is not None:
+            if self.launch != "terminal":
+                raise InvalidInput("launch_command only applies to a terminal-launch profile")
+            if not _COMMAND.match(self.launch_command):
+                raise InvalidInput("launch_command may only contain plain words, paths, flags and KEY=VALUE")
         if self.launch == "terminal":
             # Orca refuses --model/--effort together with --terminal; the profile of that terminal decides.
             if self.model or self.effort:

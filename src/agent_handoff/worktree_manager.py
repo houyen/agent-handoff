@@ -1,0 +1,303 @@
+"""Per-attempt git worktrees: create one for a writing attempt, save its changes, remove it when it is safe.
+
+Policy (see the per-attempt worktree section of docs/agent-coordination-orca-orchestration.md):
+  * A worktree is created only for a target written `<profile>@isolated:<repo path>`, named after the attempt,
+    from the repo's current commit. Changes that are not committed in the repo are NOT in it.
+  * When the attempt finishes, the board saves the worktree's full state as a git tree and stores the patch against
+    the base commit as a `diff` artifact. The board makes this record itself; it does not trust the agent's own.
+  * A worktree is removed only when the attempt is finished, its changes are saved, and the tree on disk still
+    equals the saved tree. If it changed, the changes are saved again and nothing is removed.
+  * A failed attempt keeps its worktree as evidence until the user removes it, unless nothing changed in it.
+    (The `kept` state exists in the table but this policy does not use it.)
+  * Nothing is ever removed because of age.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import re
+from pathlib import Path
+
+from . import attempt_worktrees as store
+from . import intents
+from .board import Board
+from .errors import BoardError, NotFound, TransportError
+from .orca_cli import OrcaCli
+from typing import Callable, NamedTuple
+
+from .worktree_git import (
+    GitError, PatchTooLarge, commit_tree, delete_branch, diff_between, head_commit, snapshot_tree,
+)
+
+ISOLATED_PREFIX = "isolated:"
+WORKING_TREE_PREFIX = "isolated-wt:"
+DEFAULT_MAX_SNAPSHOT_BYTES = 20_000_000
+TERMINAL_ATTEMPT_STATES = ("succeeded", "failed", "cancelled")
+DEFAULT_MAX_PATCH_BYTES = 5_000_000
+
+
+class WorktreeChanged(BoardError):
+    code = "worktree_changed"
+
+
+class WorktreeNotRemovable(BoardError):
+    code = "worktree_not_removable"
+
+
+class Isolation(NamedTuple):
+    profile: str
+    repo_path: str
+    base: str  # "head" (committed HEAD) or "working_tree" (a snapshot of the uncommitted working state)
+
+
+def parse_isolated(session_ref: str) -> Isolation | None:
+    """`codex-main@isolated:/repo` starts from HEAD; `codex-main@isolated-wt:/repo` from the working state."""
+    profile, sep, rest = session_ref.partition("@")
+    if not sep:
+        return None
+    for prefix, base in ((ISOLATED_PREFIX, "head"), (WORKING_TREE_PREFIX, "working_tree")):
+        if rest.startswith(prefix) and rest[len(prefix):]:
+            return Isolation(profile, rest[len(prefix):], base)
+    return None
+
+
+def worktree_name(namespace: str, attempt_id: str) -> str:
+    safe = re.sub(r"[^a-z0-9-]+", "-", f"{namespace}-{attempt_id}".lower()).strip("-")
+    return f"ah-{safe}"[:60]
+
+
+class OrcaWorktrees:
+    """The three host operations the manager needs, over the orca CLI."""
+
+    def __init__(self, cli: OrcaCli):
+        self._cli = cli
+
+    def find(self, name: str) -> dict | None:
+        """The worktree whose display name is exactly `name`. `worktree create` is NOT idempotent: creating the
+        same name twice makes a second worktree called `<name>-2`, so callers must look first."""
+        matches = [
+            w for w in self._cli.call("worktree", "list", "--limit", "500").get("worktrees") or []
+            if w.get("displayName") == name
+        ]
+        if len(matches) > 1:
+            raise TransportError(f"more than one worktree is named {name!r}", code="worktree_ambiguous")
+        return matches[0] if matches else None
+
+    def create(self, name: str, repo_path: str, base_commit: str) -> dict:
+        try:
+            result = self._cli.call(
+                "worktree", "create", "--name", name, "--repo", f"path:{repo_path}", "--base-branch", base_commit,
+                "--setup", "skip", timeout_s=120.0,
+            )
+        except TransportError as error:
+            if error.code in ("timeout", "bad_output"):  # it may have been created anyway
+                found = self.find(name)
+                if found is not None:
+                    return found
+            raise TransportError(f"could not create the worktree: {error.message}", code="worktree_create_failed") from error
+        worktree = result.get("worktree") or {}
+        if not worktree.get("path"):
+            raise TransportError("orca did not return the worktree path", code="bad_output")
+        return worktree
+
+    def remove(self, path: str) -> None:
+        try:
+            self._cli.call("worktree", "rm", "--worktree", f"path:{path}", "--force", "--delete-branch", timeout_s=120.0)
+        except TransportError as error:
+            if error.code == "selector_not_found":
+                return  # already gone
+            raise
+
+
+class WorktreeManager:
+    def __init__(
+        self, board: Board, cli: OrcaCli, namespace: str, max_patch_bytes: int = DEFAULT_MAX_PATCH_BYTES,
+        max_snapshot_bytes: int = DEFAULT_MAX_SNAPSHOT_BYTES,
+    ):
+        self._max_snapshot_bytes = max_snapshot_bytes
+        self._board = board
+        self._host = OrcaWorktrees(cli)
+        self._namespace = namespace
+        self._max_patch_bytes = max_patch_bytes
+
+    # ---- create -------------------------------------------------------------------------------
+
+    def prepare(self, attempt_id: str, repo_path: str, base: str = "head") -> dict:
+        """The attempt's worktree record, creating the worktree if needed. Safe to call again after a crash.
+
+        base="working_tree" starts the worktree from a snapshot of the repo's uncommitted state (tracked edits and
+        untracked files not covered by .gitignore are copied into the agent's worktree). The snapshot becomes the base
+        of the saved diff, so the diff holds only what the agent changed and applies on top of the user's own edits."""
+        conn = self._board.store.conn
+        existing = store.get(conn, attempt_id)
+        if existing is not None:
+            if not Path(existing["path"]).is_dir():
+                raise TransportError("the attempt's worktree directory is missing", code="worktree_missing")
+            return existing
+        repo = Path(repo_path).expanduser()
+        if not repo.is_dir():
+            raise TransportError("the repository path does not exist", code="worktree_repo_missing")
+        try:
+            head = head_commit(repo)
+        except GitError as error:
+            raise TransportError(f"cannot read the repository: {error}", code="worktree_git_failed") from error
+        name = worktree_name(self._namespace, attempt_id)
+        found = self._host.find(name)  # a crash after create and before register leaves one behind
+        if found is not None:
+            start = found.get("head") or head  # recovery: the worktree's own starting commit is the base
+        elif base == "working_tree":
+            start = self._snapshot_commit(repo, head, attempt_id)
+        else:
+            start = head
+        worktree = found if found is not None else self._host.create(name, str(repo.resolve()), start)
+        with self._board.store.transaction() as txn:
+            return store.register(
+                txn, attempt_id, name, worktree["path"], worktree.get("branch"), str(repo.resolve()), start, base,
+            )
+
+    def _snapshot_commit(self, repo: Path, head: str, attempt_id: str) -> str:
+        """HEAD itself when nothing is uncommitted, else an unreferenced commit holding the working state."""
+        try:
+            tree = snapshot_tree(repo)
+            changes = diff_between(repo, head, tree, self._max_snapshot_bytes)
+            if not changes:
+                return head
+            return commit_tree(repo, tree, head, f"agent-handoff: working-tree snapshot for {attempt_id}")
+        except PatchTooLarge as error:
+            raise TransportError(
+                f"the uncommitted changes are larger than {self._max_snapshot_bytes // 1_000_000} MB",
+                code="worktree_snapshot_too_large",
+            ) from error
+        except GitError as error:
+            raise TransportError(f"cannot snapshot the repository: {error}", code="worktree_git_failed") from error
+
+    # ---- save ---------------------------------------------------------------------------------
+
+    def capture(self, attempt_id: str) -> dict:
+        """Save the worktree's state (tree sha) and its patch against the base commit as a `diff` artifact."""
+        conn = self._board.store.conn
+        row = store.get(conn, attempt_id)
+        if row is None:
+            raise NotFound(f"attempt {attempt_id} has no worktree")
+        if row["state"] == "removed":
+            return row
+        try:
+            tree = snapshot_tree(row["path"])
+            patch = diff_between(row["path"], row["base_commit"], tree, self._max_patch_bytes)
+        except PatchTooLarge:
+            return self._attention(attempt_id, f"the changes are larger than {self._max_patch_bytes // 1_000_000} MB")
+        except GitError as error:
+            return self._attention(attempt_id, f"cannot read the working copy: {str(error)[:160]}")
+        if row["state"] == "captured" and row["tree_sha"] == tree:
+            return row  # nothing new
+        artifact_id = row["diff_artifact_id"]
+        if patch:
+            task_id = intents.attempt_view(conn, attempt_id)["task_id"]
+            scratch = self._board.store.tmp_dir / f"{attempt_id}-{hashlib.sha256(patch).hexdigest()[:12]}.diff"
+            scratch.write_bytes(patch)
+            try:
+                artifact_id = self._board.add_artifact(
+                    task_id, scratch, "diff", name=f"{attempt_id}.diff", created_by="board"
+                )["artifact_id"]
+            finally:
+                scratch.unlink(missing_ok=True)
+        with self._board.store.transaction() as txn:
+            return store.mark_captured(txn, attempt_id, tree, artifact_id)
+
+    def _attention(self, attempt_id: str, note: str) -> dict:
+        with self._board.store.transaction() as txn:
+            current = store.get(txn, attempt_id)
+            if current["state"] == "needs_attention":
+                return current
+            return store.mark_needs_attention(txn, attempt_id, note)
+
+    # ---- remove -------------------------------------------------------------------------------
+
+    def remove(self, attempt_id: str) -> dict:
+        """Remove the worktree if the attempt is finished and its saved changes are still exactly what is on disk."""
+        conn = self._board.store.conn
+        row = store.get(conn, attempt_id)
+        if row is None:
+            raise NotFound(f"attempt {attempt_id} has no worktree")
+        if row["state"] == "removed":
+            return row
+        view = intents.attempt_view(conn, attempt_id)
+        if view["state"] not in TERMINAL_ATTEMPT_STATES:
+            raise WorktreeNotRemovable("the attempt is still running")
+        if row["state"] == "needs_attention":
+            raise WorktreeNotRemovable(row["note"] or "the working copy needs your attention first")
+        if row["state"] == "created":
+            row = self.capture(attempt_id)
+            if row["state"] == "needs_attention":
+                raise WorktreeNotRemovable(row["note"] or "the working copy needs your attention first")
+        try:
+            current = snapshot_tree(row["path"]) if Path(row["path"]).is_dir() else None
+        except GitError as error:
+            raise WorktreeNotRemovable(f"cannot read the working copy: {str(error)[:160]}") from error
+        if current is not None and current != row["tree_sha"]:
+            self.capture(attempt_id)  # keep the new work; the user looks at it before it goes
+            raise WorktreeChanged(
+                "The working copy changed after its changes were saved. They were saved again; "
+                "review the new diff, then remove it once more."
+            )
+        if current is not None:
+            self._host.remove(row["path"])
+        self._delete_own_branch(row)
+        with self._board.store.transaction() as txn:
+            return store.mark_removed(txn, attempt_id)
+
+    def _delete_own_branch(self, row: dict) -> None:
+        """The host's own delete is a safe `git branch -d`, which keeps a branch whose commits are not merged into
+        anything (the working-tree snapshot commit is exactly that). The changes are saved by now, so finish the job,
+        but only for a branch the board's own worktree name identifies, never an arbitrary one."""
+        branch = row.get("branch") or ""
+        if not branch.startswith("refs/heads/"):
+            return
+        short = branch[len("refs/heads/"):]
+        if short.rsplit("/", 1)[-1] != row["name"]:
+            return
+        try:
+            delete_branch(row["repo_path"], short)
+        except GitError:
+            pass  # already gone, or the repository moved: nothing left to do
+
+    # ---- the periodic pass --------------------------------------------------------------------
+
+    def sweep(self, ready: Callable[[dict], bool] | None = None) -> list[dict]:
+        """Save changes of finished attempts and remove worktrees that are safe to remove. Returns what it removed.
+
+        `ready(attempt_view)` lets the caller hold removal back (changes are still saved); it is how the dispatcher
+        waits for the host to show the worker quiet before its terminal is closed."""
+        from . import views  # local: views imports the board
+
+        conn = self._board.store.conn
+        removed: list[dict] = []
+        for row in store.list_by_state(conn, ("created", "captured")):
+            attempt_id = row["attempt_id"]
+            view = intents.attempt_view(conn, attempt_id)
+            if view["state"] not in TERMINAL_ATTEMPT_STATES:
+                continue
+            try:
+                just_saved = row["state"] == "created"
+                if just_saved:
+                    row = self.capture(attempt_id)
+                    if row["state"] != "captured":
+                        continue
+                if view["state"] != "succeeded":
+                    # Evidence stays until the user removes it; only an untouched worktree has nothing to keep.
+                    if just_saved and row["diff_artifact_id"] is None and self._unchanged(row):
+                        if ready is None or ready(view):
+                            removed.append(self.remove(attempt_id))
+                    continue
+                if views.derive_status(conn, view["task_id"], self._board)["status"] == "done":
+                    if ready is None or ready(view):
+                        removed.append(self.remove(attempt_id))
+            except (WorktreeChanged, WorktreeNotRemovable, TransportError, GitError, BoardError):
+                continue  # try again on the next pass; the record says where it stands
+        return removed
+
+    def _unchanged(self, row: dict) -> bool:
+        try:
+            return diff_between(row["path"], row["base_commit"], snapshot_tree(row["path"]), self._max_patch_bytes) == b""
+        except GitError:
+            return False

@@ -86,6 +86,8 @@ def build_parser() -> argparse.ArgumentParser:
     complete.add_argument("--outcome", required=True, choices=("succeeded", "failed"))
     complete.add_argument("--note", default="")
     complete.add_argument("--by", default="agent")
+    abandon = attempt.add_parser("abandon", help="cancel an attempt whose agent has stopped (shown as stalled)")
+    abandon.add_argument("--attempt", required=True)
     resend = attempt.add_parser("resend")
     resend.add_argument("--intent", required=True)
     resend.add_argument("--confirm-unknown", action="store_true")
@@ -115,6 +117,11 @@ def build_parser() -> argparse.ArgumentParser:
     restore.add_argument("--src", required=True)
     restore.add_argument("--map", action="append", default=[], help="REPO_ID=NEW_PATH")
 
+    worktree = groups.add_parser("worktree").add_subparsers(dest="action", required=True)
+    remove_worktree = worktree.add_parser("remove")
+    remove_worktree.add_argument("--attempt", required=True)
+    worktree.add_parser("sweep")
+
     serve = groups.add_parser("serve")
     serve.add_argument("--port", type=int, default=8765, help="0 picks a free port")
     serve.add_argument("--no-dispatch", action="store_true", help="only record intents; never send")
@@ -122,9 +129,9 @@ def build_parser() -> argparse.ArgumentParser:
     dispatch = groups.add_parser("dispatch").add_subparsers(dest="action", required=True)
     for name in ("pause", "resume", "status"):
         dispatch.add_parser(name)
-    for name in ("run", "recover", "observe"):
+    for name in ("run", "recover", "observe", "collect"):
         command = dispatch.add_parser(name)
-        command.add_argument("--adapter", default="orca-terminal", choices=("orca-terminal",))
+        command.add_argument("--adapter", default="orca-terminal", choices=("orca-terminal", "orca-orchestration"))
         if name == "recover":
             command.add_argument("--lease-seconds", type=float, default=60.0)
     agent = groups.add_parser("agent").add_subparsers(dest="action", required=True)
@@ -136,6 +143,7 @@ def build_parser() -> argparse.ArgumentParser:
     add_agent.add_argument("--model")
     add_agent.add_argument("--effort")
     add_agent.add_argument("--terminal-title")
+    add_agent.add_argument("--launch-command", help="start the agent with this command when no terminal exists")
     add_agent.add_argument("--account", help="label of the login behind this profile; never a secret")
     add_agent.add_argument("--expires-on", help="YYYY-MM-DD, the first day the agent is not usable")
     add_agent.add_argument("--note", default="")
@@ -159,7 +167,7 @@ def _run_agent(args: argparse.Namespace) -> dict:
     if args.action == "add":
         profile = AgentProfile.from_json({
             "name": args.name, "orca_agent": args.orca_agent, "launch": args.launch, "model": args.model,
-            "effort": args.effort, "terminal_title": args.terminal_title, "account": args.account,
+            "effort": args.effort, "terminal_title": args.terminal_title, "launch_command": args.launch_command, "account": args.account,
             "expires_on": args.expires_on, "note": args.note,
         })
         registry.add(profile, replace=args.replace)
@@ -210,16 +218,34 @@ def _parse_acceptance(values: list[str]) -> list[dict]:
     return items
 
 
-def _run_dispatch(board: Board, args: argparse.Namespace) -> dict:
+def _make_dispatcher(board: Board, home: str):
     # Imported here so the plain task and artifact commands never need an Orca installation.
+    from .agents import AgentRegistry
     from .dispatch import Dispatcher
     from .orca_cli import OrcaCli
     from .orca_terminal import OrcaTerminalTransport
+    from .orca_worker_transport import OrcaWorkerTransport
     from .prompts import ContextPrompt
 
-    dispatcher = Dispatcher(
-        board, {"orca-terminal": OrcaTerminalTransport(OrcaCli())}, prompt_builder=ContextPrompt(board)
+    cli = OrcaCli()
+    transports = {
+        "orca-terminal": OrcaTerminalTransport(cli),
+        "orca-orchestration": OrcaWorkerTransport(
+            cli, AgentRegistry(Path(home).expanduser() / "agents.json"), namespace=board.instance_id()
+        ),
+    }
+    from .worktree_manager import WorktreeManager
+
+    return Dispatcher(
+        board, transports, prompt_builder=ContextPrompt(board),
+        worktrees=WorktreeManager(board, cli, namespace=board.instance_id()),
+        # Seconds of host-reported idleness before an unfinished attempt is shown as "agent stopped".
+        stall_after_seconds=float(os.environ.get("AGENT_HANDOFF_STALL_AFTER_SECONDS", "300")),
     )
+
+
+def _run_dispatch(board: Board, args: argparse.Namespace) -> dict:
+    dispatcher = _make_dispatcher(board, args.home)
     if args.action == "run":
         handled = []
         while (view := dispatcher.run_once()) is not None:
@@ -228,6 +254,12 @@ def _run_dispatch(board: Board, args: argparse.Namespace) -> dict:
     if args.action == "recover":
         resolved = dispatcher.recover(lease_seconds=args.lease_seconds)
         return {"resolved": [{"attempt_id": v["attempt_id"], "state": v["state"]} for v in resolved]}
+    if args.action == "collect":
+        moved = [{"attempt_id": v["attempt_id"], "state": v["state"]} for v in dispatcher.collect_completions()]
+        released = [{"attempt_id": v["attempt_id"]} for v in dispatcher.manage_sessions()]
+        cleaned = [{"attempt_id": r["attempt_id"]} for r in dispatcher.manage_worktrees()]
+        stalled = [{"attempt_id": v["attempt_id"]} for v in dispatcher.watch_stalls()]
+        return {"moved": moved, "released": released, "worktrees_removed": cleaned, "newly_stalled": stalled}
     upgraded = dispatcher.observe_progress()
     return {"upgraded": [{"attempt_id": v["attempt_id"], "state": v["state"]} for v in upgraded]}
 
@@ -236,18 +268,15 @@ def _run_serve(args: argparse.Namespace) -> dict:
     import signal
     import threading
 
-    from .dispatch import Dispatcher
-    from .orca_cli import OrcaCli
-    from .orca_terminal import OrcaTerminalTransport
-    from .prompts import ContextPrompt
     from .service import AgentHandoffService, orca_targets_provider
 
-    def make_dispatcher(board: Board) -> Dispatcher:
-        return Dispatcher(board, {"orca-terminal": OrcaTerminalTransport(OrcaCli())}, prompt_builder=ContextPrompt(board))
+    def make_dispatcher(board: Board):
+        return _make_dispatcher(board, args.home)
 
     service = AgentHandoffService(
         Path(args.home).expanduser(), port=args.port, targets_provider=orca_targets_provider(),
         dispatcher_factory=make_dispatcher, auto_dispatch=not args.no_dispatch,
+        collect_interval=0.0 if args.no_dispatch else 15.0,
     )
     service.start()
     print(json.dumps({"ok": True, "result": {"url": service.launch_url, "port": service.port,
@@ -311,6 +340,9 @@ def run(argv: list[str]) -> dict:
             return board.get_intent(args.key)
         if (args.group, args.action) == ("attempt", "show"):
             return board.get_attempt(args.attempt)
+        if (args.group, args.action) == ("attempt", "abandon"):
+            done = _make_dispatcher(board, args.home).abandon_stalled(args.attempt)
+            return {"attempt_id": done["attempt_id"], "state": done["state"]}
         if (args.group, args.action) == ("attempt", "complete"):
             evidence = {"via": "cli", "by": args.by}
             if args.note:
@@ -338,6 +370,12 @@ def run(argv: list[str]) -> dict:
             return {"dispatch_enabled": board.dispatch_enabled()}
         if args.group == "dispatch":
             return _run_dispatch(board, args)
+        if args.group == "worktree":
+            manager = _make_dispatcher(board, args.home).worktrees
+            if args.action == "remove":
+                row = manager.remove(args.attempt)
+                return {"attempt_id": args.attempt, "state": row["state"]}
+            return {"removed": [{"attempt_id": r["attempt_id"]} for r in manager.sweep()]}
         raise BoardError(f"unknown command: {args.group} {args.action}")
     finally:
         board.close()

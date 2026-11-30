@@ -1,0 +1,374 @@
+import subprocess
+from pathlib import Path
+
+from orchestration_fake import FakeOrchestration
+from support import TempDirTestCase, make_git_repo
+import test_dispatch_recovery as base
+
+from agent_handoff import attempt_worktrees as store
+from agent_handoff.errors import NotFound, TransportError
+from agent_handoff.orca_cli import OrcaCli
+from agent_handoff.worktree_manager import (
+    WorktreeChanged, WorktreeManager, WorktreeNotRemovable, parse_isolated, worktree_name,
+)
+from agent_handoff.worktree_manager import Isolation
+
+
+def git(cwd, *args):
+    return subprocess.run(["git", "-C", str(cwd), *args], check=True, capture_output=True, text=True).stdout.strip()
+
+
+class ParseTest(TempDirTestCase):
+    def test_only_the_isolated_form_is_recognised(self):
+        self.assertEqual(parse_isolated("codex-main@isolated:/work/repo"), Isolation("codex-main", "/work/repo", "head"))
+        self.assertEqual(parse_isolated("codex-main@isolated-wt:/work/repo"),
+                         Isolation("codex-main", "/work/repo", "working_tree"))
+        for plain in ("codex-main", "codex-main@path:/x", "codex-main@isolated:", "codex-main@isolated-wt:", "isolated:/x"):
+            self.assertIsNone(parse_isolated(plain))
+
+    def test_names_are_stable_and_safe(self):
+        self.assertEqual(worktree_name("3a01d6f2", "AT-12"), "ah-3a01d6f2-at-12")
+        self.assertEqual(worktree_name("x", "AT-1"), worktree_name("x", "AT-1"))
+        self.assertRegex(worktree_name("../x y", "AT-1; rm"), r"^ah-[a-z0-9-]+$")
+
+
+class ManagerBase(base.DispatchBase):
+    def setUp(self):
+        super().setUp()
+        self.orca = FakeOrchestration()
+        self.orca.workspaces = self.tmp / "workspaces"
+        self.orca.workspaces.mkdir()
+        self.manager = WorktreeManager(self.board, OrcaCli(binary="/fake/orca", runner=self.orca), "ns1")
+
+    def new_attempt(self, step=None) -> str:
+        """An attempt that exists and can be finished by hand (the fake transport accepts it)."""
+        intent = self.board.submit_intent(task_id=self.task, step_id=step or self.step, target=base.TARGET)
+        self.dispatcher.run_once()
+        return self.board.get_intent(intent["intent_key"])["attempts"][-1]["attempt_id"]
+
+    def finish(self, attempt_id: str, outcome: str = "succeeded") -> None:
+        self.board.complete_attempt(attempt_id, outcome, {"via": "test"})
+
+    def row(self, attempt_id):
+        return store.get(self.board.store.conn, attempt_id)
+
+    def edit(self, attempt_id, name="out.txt", text="hello\n"):
+        (Path(self.row(attempt_id)["path"]) / name).write_text(text, encoding="utf-8")
+
+
+class PrepareTest(ManagerBase):
+    def test_creates_one_worktree_from_the_repo_head_and_records_it(self):
+        attempt = self.new_attempt()
+        row = self.manager.prepare(attempt, str(self.repo))
+        self.assertEqual(row["state"], "created")
+        self.assertEqual(row["base_commit"], git(self.repo, "rev-parse", "HEAD"))
+        self.assertTrue(Path(row["path"]).is_dir())
+        self.assertEqual(git(row["path"], "rev-parse", "HEAD"), row["base_commit"])
+        self.assertEqual(len(self.orca.worktrees), 1)
+
+    def test_preparing_again_creates_nothing_new_even_from_a_fresh_manager(self):
+        attempt = self.new_attempt()
+        first = self.manager.prepare(attempt, str(self.repo))
+        again = WorktreeManager(self.board, OrcaCli(binary="/fake/orca", runner=self.orca), "ns1").prepare(attempt, str(self.repo))
+        self.assertEqual(first, again)
+        self.assertEqual(len(self.orca.worktrees), 1)
+
+    def test_a_crash_between_create_and_record_is_recovered_by_name_not_by_creating_a_second(self):
+        attempt = self.new_attempt()
+        self.manager.prepare(attempt, str(self.repo))
+        self.board.store.conn.execute("DELETE FROM attempt_worktrees")  # the record was lost, the worktree stayed
+        row = self.manager.prepare(attempt, str(self.repo))
+        self.assertEqual(len(self.orca.worktrees), 1)  # the host would have made "<name>-2" otherwise
+        self.assertEqual(Path(row["path"]).name, worktree_name("ns1", attempt))
+
+    def test_a_lost_create_reply_is_resolved_by_looking_the_worktree_up(self):
+        self.orca.lose_worktree_create_reply = True
+        attempt = self.new_attempt()
+        row = self.manager.prepare(attempt, str(self.repo))
+        self.assertEqual(len(self.orca.worktrees), 1)
+        self.assertEqual(row["state"], "created")
+
+    def test_a_missing_repository_is_a_clear_error(self):
+        attempt = self.new_attempt()
+        with self.assertRaises(TransportError) as raised:
+            self.manager.prepare(attempt, str(self.tmp / "nope"))
+        self.assertEqual(raised.exception.code, "worktree_repo_missing")
+        self.assertEqual(self.orca.worktrees, [])
+
+
+class CaptureAndRemoveTest(ManagerBase):
+    def setUp(self):
+        super().setUp()
+        self.attempt = self.new_attempt()
+        self.manager.prepare(self.attempt, str(self.repo))
+
+    def test_capture_stores_the_board_made_diff_and_the_tree(self):
+        self.edit(self.attempt, "out.txt", "hello\n")
+        row = self.manager.capture(self.attempt)
+        self.assertEqual(row["state"], "captured")
+        self.assertTrue(row["tree_sha"])
+        opened = self.board.open_artifact(row["diff_artifact_id"])
+        patch = Path(opened["path"]).read_bytes()
+        self.assertIn(b"out.txt", patch)
+        self.assertIn(b"+hello", patch)
+        self.assertEqual(self.board.store.conn.execute(
+            "SELECT kind, name FROM artifacts WHERE artifact_id = ?", (row["diff_artifact_id"],)).fetchone()[:], ("diff", f"{self.attempt}.diff"))
+
+    def test_the_patch_applies_to_a_clean_checkout_of_the_base(self):
+        self.edit(self.attempt, "out.txt", "hello\n")
+        (Path(self.row(self.attempt)["path"]) / "README.md").write_text("changed\n", encoding="utf-8")
+        row = self.manager.capture(self.attempt)
+        patch = Path(self.board.open_artifact(row["diff_artifact_id"])["path"]).read_bytes()
+        clone = self.tmp / "clone"
+        git(self.tmp, "clone", "-q", str(self.repo), str(clone))
+        subprocess.run(["git", "-C", str(clone), "apply", "-"], input=patch, check=True, capture_output=True)
+        self.assertEqual((clone / "out.txt").read_text(), "hello\n")
+        self.assertEqual((clone / "README.md").read_text(), "changed\n")
+
+    def test_capturing_the_same_state_twice_adds_nothing(self):
+        self.edit(self.attempt)
+        first = self.manager.capture(self.attempt)
+        count = self.board.store.conn.execute("SELECT COUNT(*) FROM artifact_versions").fetchone()[0]
+        second = self.manager.capture(self.attempt)
+        self.assertEqual(first, second)
+        self.assertEqual(self.board.store.conn.execute("SELECT COUNT(*) FROM artifact_versions").fetchone()[0], count)
+
+    def test_an_untouched_worktree_is_captured_without_an_artifact(self):
+        row = self.manager.capture(self.attempt)
+        self.assertEqual((row["state"], row["diff_artifact_id"]), ("captured", None))
+
+    def test_a_patch_over_the_limit_needs_attention_and_nothing_is_removed(self):
+        small = WorktreeManager(self.board, OrcaCli(binary="/fake/orca", runner=self.orca), "ns1", max_patch_bytes=50)
+        self.edit(self.attempt, "big.txt", "x" * 500)
+        self.finish(self.attempt)
+        row = small.capture(self.attempt)
+        self.assertEqual(row["state"], "needs_attention")
+        self.assertIn("larger", row["note"])
+        with self.assertRaises(WorktreeNotRemovable):
+            small.remove(self.attempt)
+        self.assertTrue(Path(row["path"]).is_dir())
+
+    def test_removal_needs_a_finished_attempt(self):
+        self.manager.capture(self.attempt)
+        with self.assertRaises(WorktreeNotRemovable):
+            self.manager.remove(self.attempt)
+
+    def test_removal_deletes_the_worktree_and_its_branch_and_is_repeatable(self):
+        self.edit(self.attempt)
+        self.manager.capture(self.attempt)
+        self.finish(self.attempt)
+        path = self.row(self.attempt)["path"]
+        removed = self.manager.remove(self.attempt)
+        self.assertEqual(removed["state"], "removed")
+        self.assertFalse(Path(path).exists())
+        self.assertEqual(self.orca.worktrees, [])
+        self.assertNotIn("fake/", git(self.repo, "branch", "--list"))
+        self.assertEqual(self.manager.remove(self.attempt)["state"], "removed")
+
+    def test_work_done_after_the_save_is_saved_again_and_blocks_this_removal(self):
+        self.edit(self.attempt, "a.txt", "one\n")
+        self.manager.capture(self.attempt)
+        self.finish(self.attempt)
+        self.edit(self.attempt, "b.txt", "later\n")  # someone kept working in it
+        with self.assertRaises(WorktreeChanged):
+            self.manager.remove(self.attempt)
+        row = self.row(self.attempt)
+        self.assertEqual(row["state"], "captured")
+        self.assertTrue(Path(row["path"]).is_dir())
+        patch = Path(self.board.open_artifact(row["diff_artifact_id"])["path"]).read_bytes()
+        self.assertIn(b"b.txt", patch)
+        self.assertEqual(self.manager.remove(self.attempt)["state"], "removed")  # now what is on disk is what is saved
+
+    def test_removing_something_the_host_already_removed_still_succeeds(self):
+        self.manager.capture(self.attempt)
+        self.finish(self.attempt)
+        record = self.orca.worktrees[0]
+        subprocess.run(["git", "-C", str(self.repo), "worktree", "remove", "--force", record["path"]], check=True, capture_output=True)
+        self.orca.worktrees.clear()
+        self.assertEqual(self.manager.remove(self.attempt)["state"], "removed")
+
+    def test_an_attempt_without_a_worktree_is_not_found(self):
+        other = self.new_attempt(step=self.board.add_step(self.task, "other", "implementer")["step_id"])
+        self.assertNotEqual(other, self.attempt)
+        for call in (self.manager.capture, self.manager.remove):
+            with self.assertRaises(NotFound):
+                call(other)
+
+
+class SweepTest(ManagerBase):
+    def setUp(self):
+        super().setUp()
+        self.attempt = self.new_attempt()
+        self.manager.prepare(self.attempt, str(self.repo))
+        self.edit(self.attempt)
+
+    def test_a_running_attempt_is_left_alone(self):
+        self.assertEqual(self.manager.sweep(), [])
+        self.assertEqual(self.row(self.attempt)["state"], "created")
+
+    def test_a_succeeded_attempt_is_saved_then_removed_once_the_card_is_done(self):
+        self.board.add_step(self.task, "second step", "implementer")  # card is not done while a step has no attempt
+        self.finish(self.attempt)
+        self.assertEqual(self.manager.sweep(), [])
+        self.assertEqual(self.row(self.attempt)["state"], "captured")
+        self.assertTrue(Path(self.row(self.attempt)["path"]).is_dir())
+        self.board.store.conn.execute("DELETE FROM steps WHERE position = 2")
+        removed = self.manager.sweep()
+        self.assertEqual([r["attempt_id"] for r in removed], [self.attempt])
+        self.assertEqual(self.orca.worktrees, [])
+
+    def test_a_failed_attempt_with_changes_keeps_its_worktree_as_evidence(self):
+        self.finish(self.attempt, "failed")
+        self.assertEqual(self.manager.sweep(), [])
+        self.assertEqual(self.manager.sweep(), [])
+        row = self.row(self.attempt)
+        self.assertEqual(row["state"], "captured")
+        self.assertTrue(Path(row["path"]).is_dir())
+        self.assertEqual(self.manager.remove(self.attempt)["state"], "removed")  # the user's decision
+
+    def test_a_failed_attempt_that_changed_nothing_is_cleaned_up(self):
+        (Path(self.row(self.attempt)["path"]) / "out.txt").unlink()
+        self.finish(self.attempt, "failed")
+        self.assertEqual([r["attempt_id"] for r in self.manager.sweep()], [self.attempt])
+        self.assertEqual(self.orca.worktrees, [])
+
+    def test_a_worktree_changed_after_the_save_is_never_swept_away(self):
+        self.finish(self.attempt)
+        self.manager.capture(self.attempt)
+        self.edit(self.attempt, "late.txt", "late\n")
+        self.assertEqual(self.manager.sweep(), [])
+        self.assertEqual(len(self.orca.worktrees), 1)
+        patch = Path(self.board.open_artifact(self.row(self.attempt)["diff_artifact_id"])["path"]).read_bytes()
+        self.assertIn(b"late.txt", patch)
+
+
+class WorkingTreeBaseTest(ManagerBase):
+    """`isolated-wt:` starts the worktree from the repo's uncommitted working state, so the agent sees the user's
+    unfinished work, while the diff it produces still contains only the agent's own changes."""
+
+    def setUp(self):
+        super().setUp()
+        (self.repo / ".gitignore").write_text("secret.env\n", encoding="utf-8")
+        git(self.repo, "add", ".gitignore")
+        git(self.repo, "commit", "-q", "-m", "ignore")
+        (self.repo / "README.md").write_text("fixture\nuncommitted edit\n", encoding="utf-8")
+        (self.repo / "draft.txt").write_text("not tracked yet\n", encoding="utf-8")
+        (self.repo / "secret.env").write_text("TOKEN=x\n", encoding="utf-8")
+        self.head = git(self.repo, "rev-parse", "HEAD")
+        self.before = (git(self.repo, "status", "--porcelain=v2"), git(self.repo, "branch", "--list"),
+                       git(self.repo, "stash", "list"))
+
+    def prepare(self, mode="working_tree"):
+        attempt = self.new_attempt()
+        return attempt, self.manager.prepare(attempt, str(self.repo), mode)
+
+    def test_the_worktree_contains_the_uncommitted_and_untracked_files_but_not_ignored_ones(self):
+        _, row = self.prepare()
+        path = Path(row["path"])
+        self.assertEqual((path / "README.md").read_text(), "fixture\nuncommitted edit\n")
+        self.assertEqual((path / "draft.txt").read_text(), "not tracked yet\n")
+        self.assertFalse((path / "secret.env").exists())
+        self.assertEqual(row["base_mode"], "working_tree")
+
+    def test_the_base_is_a_snapshot_commit_on_top_of_head_and_the_repo_is_left_untouched(self):
+        _, row = self.prepare()
+        self.assertNotEqual(row["base_commit"], self.head)
+        self.assertEqual(git(self.repo, "rev-parse", row["base_commit"] + "^"), self.head)
+        self.assertEqual(git(self.repo, "rev-parse", "HEAD"), self.head)
+        after = (git(self.repo, "status", "--porcelain=v2"), git(self.repo, "branch", "--list").replace("fake/", ""),
+                 git(self.repo, "stash", "list"))
+        self.assertEqual(after[0], self.before[0])  # same dirty state: nothing staged, nothing committed
+        self.assertEqual(after[2], self.before[2])
+
+    def test_the_plain_form_still_starts_from_the_committed_head(self):
+        _, row = self.prepare("head")
+        self.assertEqual(row["base_commit"], self.head)
+        self.assertEqual(row["base_mode"], "head")
+        self.assertFalse((Path(row["path"]) / "draft.txt").exists())
+
+    def test_the_diff_holds_only_the_agents_changes_and_applies_on_top_of_the_users_uncommitted_work(self):
+        attempt, row = self.prepare()
+        (Path(row["path"]) / "agent.py").write_text("print('agent')\n", encoding="utf-8")
+        (Path(row["path"]) / "draft.txt").write_text("not tracked yet\nagent line\n", encoding="utf-8")
+        saved = self.manager.capture(attempt)
+        patch = Path(self.board.open_artifact(saved["diff_artifact_id"])["path"]).read_bytes()
+        self.assertIn(b"agent.py", patch)
+        self.assertIn(b"+agent line", patch)
+        self.assertNotIn(b"uncommitted edit", patch)  # the user's own edit is not credited to the agent
+        subprocess.run(["git", "-C", str(self.repo), "apply", "-"], input=patch, check=True, capture_output=True)
+        self.assertEqual((self.repo / "draft.txt").read_text(), "not tracked yet\nagent line\n")
+        self.assertEqual((self.repo / "README.md").read_text(), "fixture\nuncommitted edit\n")
+
+    def test_a_clean_repository_needs_no_snapshot_commit(self):
+        git(self.repo, "checkout", "-q", "--", "README.md")
+        (self.repo / "draft.txt").unlink()
+        _, row = self.prepare()
+        self.assertEqual(row["base_commit"], self.head)
+        self.assertEqual(row["base_mode"], "working_tree")
+
+    def test_a_huge_working_state_is_refused_before_anything_is_created(self):
+        small = WorktreeManager(self.board, OrcaCli(binary="/fake/orca", runner=self.orca), "ns1", max_snapshot_bytes=100)
+        (self.repo / "big.bin").write_text("x" * 5000, encoding="utf-8")
+        attempt = self.new_attempt()
+        with self.assertRaises(TransportError) as raised:
+            small.prepare(attempt, str(self.repo), "working_tree")
+        self.assertEqual(raised.exception.code, "worktree_snapshot_too_large")
+        self.assertEqual(self.orca.worktrees, [])
+        self.assertIsNone(self.row(attempt))
+
+    def test_preparing_again_reuses_the_same_worktree_and_snapshot(self):
+        attempt, first = self.prepare()
+        (self.repo / "draft.txt").write_text("changed after the first prepare\n", encoding="utf-8")
+        again = self.manager.prepare(attempt, str(self.repo), "working_tree")
+        self.assertEqual(first, again)
+        self.assertEqual(len(self.orca.worktrees), 1)
+
+    def test_a_crash_after_creating_the_worktree_recovers_with_the_same_base_mode(self):
+        attempt, first = self.prepare()
+        self.board.store.conn.execute("DELETE FROM attempt_worktrees")
+        again = self.manager.prepare(attempt, str(self.repo), "working_tree")
+        self.assertEqual(len(self.orca.worktrees), 1)
+        self.assertEqual((again["base_mode"], again["base_commit"]), ("working_tree", first["base_commit"]))
+
+    def test_removal_leaves_no_branch_behind_even_though_the_snapshot_commit_is_unmerged(self):
+        attempt, row = self.prepare()
+        self.manager.capture(attempt)
+        self.finish(attempt)
+        self.assertIn(Path(row["path"]).name, git(self.repo, "branch", "--list"))
+        self.manager.remove(attempt)
+        self.assertNotIn(Path(row["path"]).name, git(self.repo, "branch", "--list"))
+
+    def test_only_a_branch_the_board_created_is_ever_deleted(self):
+        attempt, row = self.prepare()
+        self.manager.capture(attempt)
+        self.finish(attempt)
+        git(self.repo, "branch", "precious")
+        self.board.store.conn.execute("UPDATE attempt_worktrees SET branch = 'refs/heads/precious'")
+        self.manager.remove(attempt)
+        self.assertIn("precious", git(self.repo, "branch", "--list"))
+
+    def test_the_card_shows_which_base_the_working_copy_started_from(self):
+        attempt, _ = self.prepare()
+        self.assertEqual(self.board.get_attempt(attempt)["worktree"]["base"], "working_tree")
+
+
+class SweepReadinessTest(ManagerBase):
+    """Removal can be held back by the caller (for example while the host still shows the worker busy)."""
+
+    def setUp(self):
+        super().setUp()
+        self.attempt = self.new_attempt()
+        self.manager.prepare(self.attempt, str(self.repo))
+        self.edit(self.attempt)
+        self.finish(self.attempt)
+
+    def test_a_held_back_removal_still_saves_the_changes(self):
+        self.assertEqual(self.manager.sweep(ready=lambda view: False), [])
+        row = self.row(self.attempt)
+        self.assertEqual(row["state"], "captured")
+        self.assertTrue(Path(row["path"]).is_dir())
+
+    def test_when_the_caller_says_ready_the_worktree_goes(self):
+        self.manager.sweep(ready=lambda view: False)
+        removed = self.manager.sweep(ready=lambda view: True)
+        self.assertEqual([r["attempt_id"] for r in removed], [self.attempt])

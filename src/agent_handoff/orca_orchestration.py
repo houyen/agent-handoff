@@ -7,12 +7,14 @@ terminal. The board stays the source of truth: Orca ids are stored as references
 
 from __future__ import annotations
 
+import hashlib
 from dataclasses import dataclass
 
 from .errors import TransportError
 from .orca_cli import OrcaCli
 from .transport import AmbiguousSend, Tri
 
+MAX_RUN_PAGES = 5
 MALFORMED_TYPE = "malformed"
 COMPLETION_TYPES = frozenset({"worker_done"})
 ATTENTION_TYPES = frozenset({"escalation", "question"})
@@ -23,9 +25,12 @@ class WorkerRequest:
     run_id: str
     spec: str
     agent: str
-    model: str  # always explicit: the board never falls back to the host default model
-    effort: str
     request_key: str  # the board's attempt key; embedded in the task title so a lost reply can be reconciled
+    # A new launch needs an explicit model: the board never falls back to the host default model. Effort is
+    # optional because some agents carry it inside the model id. A reused terminal takes neither (Orca refuses).
+    model: str | None = None
+    effort: str | None = None
+    terminal: str | None = None  # handle of a prepared terminal to reuse instead of launching a new agent
     worktree: str = "current"
     keep_open: bool = False
     task_title: str = "board task"
@@ -42,6 +47,15 @@ class WorkerStarted:
     effort: str | None
     accepted: Tri
     started: Tri  # a successful worker-start only proves acceptance; the turn start is not observed yet
+    state: str | None = None  # the host's dispatch state at start, for example ready or outcome_unknown
+
+
+@dataclass(frozen=True)
+class FoundWorker:
+    run_id: str
+    task_id: str
+    dispatch_id: str
+    terminal: str | None
 
 
 @dataclass(frozen=True)
@@ -52,6 +66,7 @@ class WorkerStatus:
     liveness: str | None
     terminal_state: str | None  # active, reclaimable, retained, release_pending, release_unknown, released
     waiting_on_human: str | None
+    activity: str | None = None  # what the host sees the agent doing right now, for example idle or working
 
 
 @dataclass(frozen=True)
@@ -78,8 +93,30 @@ class OrchestrationEvent:
         return self.type == MALFORMED_TYPE
 
 
+def text_digest(text: str) -> str:
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()[:8]
+
+
+def task_title(request_key: str, spec: str, title: str) -> str:
+    """The board key and a digest of the spec ride in the title, so the host record alone can answer
+    "was this request received, and with this exact text"."""
+    return f"[board:{request_key}#{text_digest(spec)}] {title}"
+
+
+def run_objective(request_key: str) -> str:
+    return f"[board:{request_key}]"
+
+
+def parse_task_title(title: str) -> tuple[str, str] | None:
+    """Return (request_key, digest) from a board task title, or None when it is not one of ours."""
+    if not title.startswith("[board:") or "]" not in title:
+        return None
+    key, sep, digest = title[len("[board:"):title.index("]")].rpartition("#")
+    return (key, digest) if sep and key else None
+
+
 def _task_title(request: WorkerRequest) -> str:
-    return f"[board:{request.request_key}] {request.task_title}"
+    return task_title(request.request_key, request.spec, request.task_title)
 
 
 class OrcaOrchestration:
@@ -92,29 +129,24 @@ class OrcaOrchestration:
 
     def start_worker(self, request: WorkerRequest) -> WorkerStarted:
         """Start one worker. A lost or timed-out reply is reported as AmbiguousSend, never retried here."""
-        if not request.model or not request.effort:
-            raise TransportError("model and effort must be chosen explicitly", code="model_required")
-        for field in ("run_id", "spec", "agent", "request_key"):
+        if request.terminal:
+            if request.model or request.effort:
+                raise TransportError("a reused terminal cannot take model or effort", code="invalid_request")
+        elif not request.model:
+            raise TransportError("model must be chosen explicitly", code="model_required")
+        for field in ("run_id", "spec", "request_key"):
             if not getattr(request, field).strip():
                 raise TransportError(f"{field} must not be blank", code="invalid_request")
-        args = [
-            "orchestration",
-            "worker-start",
-            "--run",
-            request.run_id,
-            "--worktree",
-            request.worktree,
-            "--agent",
-            request.agent,
-            "--model",
-            request.model,
-            "--effort",
-            request.effort,
-            "--task-title",
-            _task_title(request),
-            "--spec",
-            request.spec,
-        ]
+        args = ["orchestration", "worker-start", "--run", request.run_id, "--worktree", request.worktree]
+        if request.terminal:
+            args += ["--terminal", request.terminal]
+        else:
+            if not request.agent.strip():
+                raise TransportError("agent must not be blank", code="invalid_request")
+            args += ["--agent", request.agent, "--model", request.model]
+            if request.effort:
+                args += ["--effort", request.effort]
+        args += ["--task-title", _task_title(request), "--spec", request.spec]
         if request.keep_open:
             args.append("--keep-open")
         try:
@@ -135,7 +167,48 @@ class OrcaOrchestration:
             effort=result.get("effort"),
             accepted=Tri.YES,
             started=Tri.UNKNOWN,
+            state=result.get("state"),
         )
+
+    def find_worker(self, request_key: str, spec: str | None = None) -> "FoundWorker | None":
+        """Look for the worker started for this board key, using only host records. Read-only.
+
+        Returns None when nothing is found. That is NOT proof that nothing was sent: the host can lose a
+        receipt, so callers must treat None as "unknown", never as "absent".
+        A different spec under the same key raises request_mismatch; pass spec=None to skip that check.
+        """
+        run_id = self._find_run(run_objective(request_key))
+        if run_id is None:
+            return None
+        tasks = self._cli.call("orchestration", "task-list", "--run", run_id).get("tasks") or []
+        for task in tasks:
+            parsed = parse_task_title(str(task.get("title", "")))
+            if parsed is None or parsed[0] != request_key:
+                continue
+            if spec is not None and parsed[1] != text_digest(spec):
+                raise TransportError(
+                    "this request key was already used with different text", code="request_mismatch"
+                )
+            task_id = _require(task, "id")
+            dispatch = self._cli.call("orchestration", "dispatch-show", "--task", task_id).get("dispatch") or {}
+            return FoundWorker(run_id=run_id, task_id=task_id, dispatch_id=_require(dispatch, "id"),
+                               terminal=dispatch.get("assignee_handle"))
+        return None
+
+    def _find_run(self, objective: str) -> str | None:
+        cursor = None
+        for _ in range(MAX_RUN_PAGES):
+            args = ["orchestration", "run-list", "--limit", "100"]
+            if cursor:
+                args += ["--cursor", cursor]
+            page = self._cli.call(*args)
+            for run in page.get("runs") or []:
+                if run.get("objective") == objective:
+                    return _require(run, "id")
+            cursor = page.get("nextCursor")
+            if not cursor:
+                return None
+        return None
 
     def poll_events(self, run_id: str, timeout_ms: int = 30000) -> list[OrchestrationEvent]:
         """Wait for mail of this Run. Returns [] on timeout. Reading marks the mail handled by this reader."""
@@ -154,11 +227,16 @@ class OrcaOrchestration:
             liveness=result.get("liveness"),
             terminal_state=result.get("terminalState"),
             waiting_on_human=result.get("waitingOnHuman"),
+            activity=result.get("activity"),
         )
 
     def keep_open(self, dispatch_id: str) -> dict:
         """Cancel a pending automatic release (used while the result is not stored yet)."""
         return self._cli.call("orchestration", "worker-keep-open", "--dispatch", dispatch_id)
+
+    def stop(self, dispatch_id: str) -> dict:
+        """Fence an unsettled Dispatch and close its agent terminal (`worker-release` refuses unsettled ones)."""
+        return self._cli.call("orchestration", "worker-stop", "--dispatch", dispatch_id, timeout_s=60.0)
 
     def release(self, dispatch_id: str) -> dict:
         """Release a settled worker's terminal now. Idempotent on the host side."""

@@ -8,8 +8,10 @@ from __future__ import annotations
 import hashlib
 import json
 import sqlite3
+from datetime import datetime
 
 from .attempts import ACTIVE_STATES, DISPLAY, InvalidTransition, check_transition
+from .lifecycle import READ_ONLY_ROLES
 from .errors import BoardError, InvalidInput, NotFound, VerifierNotIndependent
 from .store import utc_now
 
@@ -18,6 +20,18 @@ CLAIM_STATE = "claimed"
 
 class AttemptActive(BoardError):
     code = "attempt_active"
+
+
+class SessionReleased(BoardError):
+    code = "session_released"
+
+
+class NotStalled(BoardError):
+    code = "not_stalled"
+
+
+class NotSupervised(BoardError):
+    code = "not_supervised"
 
 
 class IntentNotResendable(BoardError):
@@ -334,6 +348,9 @@ def attempt_view(conn: sqlite3.Connection, attempt_id: str) -> dict:
         for e in conn.execute("SELECT * FROM attempt_events WHERE attempt_id = ? ORDER BY seq", (attempt_id,))
     ]
     display = DISPLAY[row["state"]]
+    session = session_info(conn, attempt_id, events, row["state"])
+    worktree = worktree_info(conn, attempt_id, row["state"])
+    stalled = stall_info(conn, attempt_id, row["state"])
     return {
         "attempt_id": row["attempt_id"],
         "intent_key": row["intent_key"],
@@ -353,6 +370,76 @@ def attempt_view(conn: sqlite3.Connection, attempt_id: str) -> dict:
         "role_brief_sha256": bundle.get("role_brief_sha256"),
         "resolved_inputs": json.loads(row["resolved_json"]) if row["resolved_json"] else [],
         "events": events,
+        "session": session,
+        "worktree": worktree,
+        "stalled": stalled,
+    }
+
+
+def latest_host_ref(events: list[dict]) -> dict:
+    for event in reversed(events):
+        ref = (event.get("evidence") or {}).get("ref")
+        if ref:
+            return ref
+    return {}
+
+
+def session_info(conn: sqlite3.Connection, attempt_id: str, events: list[dict], attempt_state: str = "") -> dict | None:
+    """What the user may do about the host session behind an attempt, or None when the board does not supervise one."""
+    ref = latest_host_ref(events)
+    if not ref:
+        return None
+    if ref.get("reused_terminal"):
+        # A terminal shared by many attempts outlives any one of them; the board neither closes nor needs to keep it.
+        return {"can_keep_open": False, "keep_open_requested": False, "released": False, "reusable": True,
+                "closes_after_result": False}
+    role = conn.execute(
+        "SELECT s.role FROM attempts a JOIN dispatch_intents i ON i.intent_key = a.intent_key"
+        " JOIN steps s ON s.step_id = i.step_id WHERE a.attempt_id = ?", (attempt_id,)
+    ).fetchone()
+    # The lifecycle policy closes only read-only roles; a writing role's session is left open for the user.
+    closes = role is not None and role["role"] in READ_ONLY_ROLES
+    marks = {
+        r["key"]: r["value"]
+        for r in conn.execute(
+            "SELECT key, value FROM settings WHERE key IN (?, ?)", (f"session:{attempt_id}", f"keepopen:{attempt_id}")
+        )
+    }
+    released = marks.get(f"session:{attempt_id}") == "released"
+    requested = marks.get(f"keepopen:{attempt_id}") == "1"
+    return {"can_keep_open": closes and not released and not requested and attempt_state != "cancelled", "keep_open_requested": requested,
+            "released": released, "reusable": False, "closes_after_result": closes}
+
+
+def stall_info(conn: sqlite3.Connection, attempt_id: str, attempt_state: str) -> dict | None:
+    """Set when the host has shown the agent idle for long enough that it has probably stopped. Only while active."""
+    if attempt_state not in ACTIVE_STATES:
+        return None
+    row = conn.execute("SELECT value FROM settings WHERE key = ?", (f"stall:{attempt_id}",)).fetchone()
+    if row is None:
+        return None
+    mark = json.loads(row["value"])
+    if not mark.get("flagged"):
+        return None
+    # idle_seconds is "as of the last check" (last_seen - first_idle), so reading never depends on today's clock.
+    idle = (datetime.fromisoformat(mark["last_seen"]) - datetime.fromisoformat(mark["first_idle"])).total_seconds()
+    return {"since": mark["first_idle"], "idle_seconds": int(idle), "host_state": mark.get("host_state"),
+            "stage": mark.get("stage")}
+
+
+def worktree_info(conn: sqlite3.Connection, attempt_id: str, attempt_state: str) -> dict | None:
+    """The attempt's own working copy as the user sees it (no absolute path), or None when it has none."""
+    row = conn.execute(
+        "SELECT name, branch, state, diff_artifact_id, note, base_mode FROM attempt_worktrees WHERE attempt_id = ?", (attempt_id,)
+    ).fetchone()
+    if row is None:
+        return None
+    branch = row["branch"][len("refs/heads/"):] if (row["branch"] or "").startswith("refs/heads/") else row["branch"]
+    return {
+        "state": row["state"], "name": row["name"], "branch": branch,
+        # Removal needs the changes saved first and the attempt finished.
+        "can_remove": row["state"] in ("captured", "kept") and attempt_state in ("succeeded", "failed", "cancelled"),
+        "diff_artifact_id": row["diff_artifact_id"], "note": row["note"], "base": row["base_mode"],
     }
 
 

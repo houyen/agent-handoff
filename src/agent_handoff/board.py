@@ -707,6 +707,112 @@ class Board:
                 return row["path"]
         return None
 
+    def instance_id(self) -> str:
+        """A random id for this board database, created once. It travels with backups and restores."""
+        with self.store.transaction() as conn:
+            row = conn.execute("SELECT value FROM settings WHERE key = 'instance_id'").fetchone()
+            if row is not None:
+                return row["value"]
+            value = secrets.token_hex(4)
+            conn.execute(
+                "INSERT INTO settings (key, value, updated_at) VALUES ('instance_id', ?, ?)", (value, utc_now())
+            )
+            return value
+
+    def attempt_artifact_stored(self, attempt_id: str) -> bool:
+        """Whether any artifact version was stored on the attempt's task since the attempt was claimed.
+
+        Artifacts belong to the task, not to a step, so this is the closest honest answer: two attempts running
+        on one task at the same time cannot be told apart.
+        """
+        view = intents.attempt_view(self.store.conn, attempt_id)
+        if not view["claimed_at"]:
+            return False
+        row = self.store.conn.execute(
+            "SELECT 1 FROM artifact_versions v JOIN artifacts a ON a.artifact_id = v.artifact_id"
+            " WHERE a.task_id = ? AND v.created_at >= ? LIMIT 1",
+            (view["task_id"], view["claimed_at"]),
+        ).fetchone()
+        return row is not None
+
+    def attempt_step_role(self, attempt_id: str) -> str:
+        return self.attempt_context(attempt_id)["step"]["role"]
+
+    def keep_open_requested(self, attempt_id: str) -> bool:
+        row = self.store.conn.execute(
+            "SELECT value FROM settings WHERE key = ?", (f"keepopen:{attempt_id}",)
+        ).fetchone()
+        return row is not None and row["value"] == "1"
+
+    def request_keep_open(self, attempt_id: str) -> dict:
+        """The user asks to keep the host session behind this attempt open. Safe to repeat.
+
+        Refused when the board does not supervise a session for the attempt, or when it was already released
+        (a closed terminal cannot be reopened, and saying "kept" would be a lie).
+        """
+        with self.store.transaction() as conn:
+            view = intents.attempt_view(conn, attempt_id)
+            if view["session"] is None or view["session"]["reusable"]:
+                raise intents.NotSupervised("the board does not supervise a closable host session for this attempt")
+            if view["session"]["released"]:
+                raise intents.SessionReleased("the session was already released and cannot be kept open")
+            conn.execute(
+                "INSERT INTO settings (key, value, updated_at) VALUES (?, '1', ?)"
+                " ON CONFLICT (key) DO UPDATE SET value = '1', updated_at = excluded.updated_at",
+                (f"keepopen:{attempt_id}", utc_now()),
+            )
+            return intents.attempt_view(conn, attempt_id)["session"]
+
+    def stall_state(self, attempt_id: str) -> dict | None:
+        row = self.store.conn.execute("SELECT value FROM settings WHERE key = ?", (f"stall:{attempt_id}",)).fetchone()
+        return json.loads(row["value"]) if row else None
+
+    def set_stall_state(self, attempt_id: str, mark: dict | None) -> None:
+        with self.store.transaction() as conn:
+            if mark is None:
+                conn.execute("DELETE FROM settings WHERE key = ?", (f"stall:{attempt_id}",))
+                return
+            conn.execute(
+                "INSERT INTO settings (key, value, updated_at) VALUES (?, ?, ?)"
+                " ON CONFLICT (key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
+                (f"stall:{attempt_id}", json.dumps(mark, sort_keys=True), utc_now()),
+            )
+
+    def stall_attempt_ids(self) -> list[str]:
+        return [r["key"][len("stall:"):] for r in self.store.conn.execute(
+            "SELECT key FROM settings WHERE key LIKE 'stall:%'")]
+
+    def idle_since(self, attempt_id: str) -> str | None:
+        """When the host was first seen idle for this attempt's unsettled worker (ISO time), or None."""
+        row = self.store.conn.execute("SELECT value FROM settings WHERE key = ?", (f"idle:{attempt_id}",)).fetchone()
+        return row["value"] if row else None
+
+    def set_idle_since(self, attempt_id: str, when: str | None) -> None:
+        with self.store.transaction() as conn:
+            if when is None:
+                conn.execute("DELETE FROM settings WHERE key = ?", (f"idle:{attempt_id}",))
+                return
+            conn.execute(
+                "INSERT INTO settings (key, value, updated_at) VALUES (?, ?, ?)"
+                " ON CONFLICT (key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
+                (f"idle:{attempt_id}", when, utc_now()),
+            )
+
+    def session_mark(self, attempt_id: str) -> str | None:
+        """What the lifecycle policy already did for this attempt's session: 'released' or 'kept_open'."""
+        row = self.store.conn.execute(
+            "SELECT value FROM settings WHERE key = ?", (f"session:{attempt_id}",)
+        ).fetchone()
+        return row["value"] if row else None
+
+    def set_session_mark(self, attempt_id: str, mark: str) -> None:
+        with self.store.transaction() as conn:
+            conn.execute(
+                "INSERT INTO settings (key, value, updated_at) VALUES (?, ?, ?)"
+                " ON CONFLICT (key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
+                (f"session:{attempt_id}", mark, utc_now()),
+            )
+
     def dispatch_enabled(self) -> bool:
         row = self.store.conn.execute("SELECT value FROM settings WHERE key = 'dispatch_enabled'").fetchone()
         return row is None or row["value"] == "1"

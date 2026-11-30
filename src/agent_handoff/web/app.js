@@ -174,9 +174,85 @@ function renderStep(step) {
       check.addEventListener('change', () => { send.disabled = !check.checked; });
       children.push(h('p', { text: 'Check the target before sending again' }), h('label', { className: 'checkbox' }, check, 'I understand it may be sent twice'), send);
     }
+    if (latest.stalled) children.push(renderStalled(latest));
+    if (latest.session) children.push(renderSession(latest));
+    if (latest.worktree) children.push(renderWorktree(latest));
     if (latest.can_resend) children.push(h('button', { type: 'button', text: 'Send again', onclick: (event) => resend(step.intent.intent_key, false, event.currentTarget) }));
   }
   return h('div', { className: 'step' }, children);
+}
+function renderStalled(attempt) {
+  const minutes = Math.max(1, Math.round(Number(attempt.stalled.idle_seconds || 0) / 60));
+  const button = h('button', { type: 'button', text: 'Stop waiting and cancel this attempt', onclick: () => abandonAttempt(attempt.attempt_id, button) });
+  return h('div', { className: 'alert', role: 'alert' },
+    h('p', { text: `The agent looks stopped: the host has seen it idle for ${minutes} min and this step is not finished.` }),
+    h('p', { className: 'note', text: 'It may have hit an error or a usage limit. Cancelling lets you send the step again.' }),
+    h('div', { className: 'actions' }, button));
+}
+async function abandonAttempt(attemptId, button) {
+  button.disabled = true;
+  try {
+    await api(`/api/attempts/${encodeURIComponent(attemptId)}/abandon`, { method: 'POST', body: JSON.stringify({}) });
+    live('Attempt cancelled'); await loadDetail(currentId); refreshBoard();
+  } catch (error) {
+    // The agent may have come back to life or finished meanwhile: show the real state with the server's reason.
+    if (error.code === 'not_stalled') await loadDetail(currentId, error.message);
+    else button.disabled = false;
+  }
+}
+function renderSession(attempt) {
+  const session = attempt.session;
+  if (session.reusable) return h('p', { className: 'note', text: 'This agent terminal is shared and stays open.' });
+  if (session.released) return h('p', { className: 'note', text: 'The agent session was closed after its result was stored.' });
+  if (session.keep_open_requested) return h('p', { className: 'note', text: 'This agent session will stay open.' });
+  // Only a read-only role's session is ever closed by the board. A writing role's stays open for you.
+  if (session.closes_after_result === false) return h('p', { className: 'note', text: 'This agent session stays open so you can continue it.' });
+  if (session.can_keep_open === false) return null; // for example a cancelled attempt: its worker is stopped
+  const button = h('button', { type: 'button', text: 'Keep session open', onclick: () => keepOpen(attempt.attempt_id, button) });
+  // An older server does not say whether the policy applies, so the page then claims nothing about it.
+  return h('div', { className: 'actions' }, button, session.closes_after_result === true
+    ? h('span', { className: 'note', text: 'This read-only session will be closed once its result is saved.' }) : null);
+}
+async function keepOpen(attemptId, button) {
+  button.disabled = true;
+  try {
+    await api(`/api/attempts/${encodeURIComponent(attemptId)}/keep-open`, { method: 'POST', body: JSON.stringify({}) });
+    live('Session will stay open'); await loadDetail(currentId);
+  } catch (error) {
+    button.disabled = false;
+    // The session may have closed while the panel was open: show the real state instead of a stale button.
+    if (error.code === 'session_released') await loadDetail(currentId, 'That session was already closed.');
+  }
+}
+function renderWorktree(attempt) {
+  const worktree = attempt.worktree;
+  const name = String(worktree.name ?? '');
+  const lines = [];
+  if (worktree.state === 'created') lines.push(`Working copy in use: ${name}`);
+  else if (worktree.state === 'captured') lines.push(`Changes saved to the card. Working copy: ${name}`);
+  else if (worktree.state === 'kept') lines.push(`Working copy kept: ${name}`);
+  else if (worktree.state === 'needs_attention') {
+    lines.push(`Working copy needs your attention: ${name}`);
+    if (worktree.note) lines.push(String(worktree.note));
+  } else if (worktree.state === 'removed') lines.push('Working copy removed after its changes were saved.');
+  if (worktree.base === 'working_tree' && worktree.state !== 'removed') lines.push("Started from the repository's uncommitted working state.");
+  const block = h('div', { className: 'worktree' }, lines.map((line) => h('p', { className: 'note', text: line })));
+  if (worktree.can_remove === true) {
+    const button = h('button', { type: 'button', text: 'Remove working copy', onclick: () => removeWorktree(attempt.attempt_id, button) });
+    block.append(h('div', { className: 'actions' }, button));
+  }
+  return block;
+}
+async function removeWorktree(attemptId, button) {
+  button.disabled = true;
+  try {
+    await api(`/api/attempts/${encodeURIComponent(attemptId)}/worktree/remove`, { method: 'POST', body: JSON.stringify({}) });
+    await loadDetail(currentId); live('Working copy removed');
+  } catch (error) {
+    // The working copy changed or can no longer be removed: show the server's reason with the real state.
+    if (error.code === 'worktree_changed' || error.code === 'worktree_not_removable') await loadDetail(currentId, error.message);
+    else button.disabled = false;
+  }
 }
 async function resend(intent, confirmUnknown, button) {
   const payload = { confirm_unknown: confirmUnknown };

@@ -12,10 +12,15 @@ from __future__ import annotations
 
 import os
 import uuid
+from datetime import datetime, timezone
 from typing import Callable, Mapping
 
+from .attempts import InvalidTransition
+from .intents import NotStalled
 from .board import Board
-from .errors import TransportError
+from .errors import BoardError, TransportError
+from .worktree_manager import WorktreeManager, parse_isolated
+from .lifecycle import Action, Opener, SessionFacts, decide
 from .transport import AGENT_KINDS, AmbiguousSend, Presence, Receipt, SessionTransport, Tri
 
 PromptBuilder = Callable[[dict], str]
@@ -27,13 +32,24 @@ def default_prompt(view: dict) -> str:
 
 
 def _receipt_evidence(receipt: Receipt, via: str) -> dict:
-    return {
+    evidence = {
         "via": via,
         "accepted": receipt.accepted.value,
         "submitted": receipt.submitted.value,
         "started": receipt.started.value,
         "detail": receipt.detail,
     }
+    if receipt.ref:
+        evidence["ref"] = receipt.ref
+    return evidence
+
+
+def _latest_ref(view: dict) -> dict:
+    for event in reversed(view.get("events") or []):
+        ref = (event.get("evidence") or {}).get("ref")
+        if ref:
+            return ref
+    return {}
 
 
 def _first_mismatch(expect: dict, attributes: dict) -> tuple[str, str, object] | None:
@@ -66,11 +82,19 @@ class Dispatcher:
         transports: Mapping[str, SessionTransport],
         worker_id: str | None = None,
         prompt_builder: PromptBuilder = default_prompt,
+        worktrees: "WorktreeManager | None" = None,
+        idle_grace_seconds: float = 20.0,
+        stall_after_seconds: float = 300.0,
+        clock: Callable[[], datetime] | None = None,
     ):
         self.board = board
         self.transports = transports
         self.worker_id = worker_id or f"worker-{os.getpid()}-{uuid.uuid4().hex[:6]}"
         self.prompt_builder = prompt_builder
+        self.worktrees = worktrees
+        self.idle_grace_seconds = idle_grace_seconds
+        self.stall_after_seconds = stall_after_seconds
+        self._clock = clock or (lambda: datetime.now(timezone.utc))
 
     # ---- normal path ---------------------------------------------------------------------
 
@@ -103,7 +127,8 @@ class Dispatcher:
 
         info = transport.describe(target["session_ref"])
         if not info.live:
-            return self._fail(attempt_id, "not_writable", "target session is not live")
+            code = info.attributes.get("unavailable_code", "not_writable")
+            return self._fail(attempt_id, code, "target session is not live")
         if info.kind not in AGENT_KINDS:
             return self._fail(attempt_id, "unsupported_target", "target is not a recognized agent")
 
@@ -114,9 +139,21 @@ class Dispatcher:
                 attempt_id, "target_changed", f"target {key!r} is {actual!r}, the user chose {expected!r}"
             )
 
+        send_ref = target["session_ref"]
+        isolated = parse_isolated(send_ref)
+        if isolated is not None:
+            if self.worktrees is None:
+                return self._fail(attempt_id, "isolation_unavailable", "this dispatcher cannot create worktrees")
+            profile, repo_path, base_mode = isolated
+            try:
+                row = self.worktrees.prepare(attempt_id, repo_path, base_mode)
+            except BoardError as error:
+                return self._fail(attempt_id, error.code, error.message)
+            send_ref = f"{profile}@path:{row['path']}"
+
         text = self.prompt_builder(view)
         try:
-            receipt = transport.send(target["session_ref"], text, view["request_id"])
+            receipt = transport.send(send_ref, text, view["request_id"])
         except AmbiguousSend:
             return self.board.transition_attempt(
                 attempt_id, "unknown_sent", {"delivery": "unknown", "request_id": view["request_id"]}
@@ -154,6 +191,166 @@ class Dispatcher:
                     self.board.transition_attempt(view["attempt_id"], "running", {"via": "observed_working"})
                 )
         return upgraded
+
+    # ---- following delegated work ---------------------------------------------------------
+
+    def collect_completions(self) -> list[dict]:
+        """Move attempts delegated to a supervised worker to running, succeeded or failed.
+
+        Only transports that offer `completion(session_ref, request_id, ref)` take part. The answer comes from
+        durable host state, not from consumable mail, so a crash between reading and recording loses nothing and
+        running this any number of times is safe. A host error on one attempt leaves that attempt unchanged.
+        """
+        moved: list[dict] = []
+        for view in self.board.attempts_in_states(("accepted", "running", "unknown_sent")):
+            transport = self.transports.get(view["target"]["adapter"])
+            poll = getattr(transport, "completion", None)
+            if poll is None:
+                continue
+            try:
+                report = poll(view["target"]["session_ref"], view["request_id"], _latest_ref(view))
+            except TransportError:
+                continue
+            if report is None:
+                continue
+            state, evidence = report
+            try:
+                if state in ("succeeded", "failed"):
+                    moved.append(self.board.complete_attempt(view["attempt_id"], state, evidence))
+                elif state == "running" and view["state"] != "running":
+                    moved.append(self.board.transition_attempt(view["attempt_id"], "running", evidence))
+            except InvalidTransition:
+                continue  # the agent reported through the CLI first; its record stands
+        return moved
+
+    def watch_stalls(self) -> list[dict]:
+        """Flag active attempts whose agent the host has shown idle for stall_after_seconds in a row.
+
+        A soft signal only: the card says the agent stopped, and the user decides. The mark is cleared the moment the
+        host shows activity again or the attempt ends. Returns the attempts newly flagged on this pass.
+        """
+        active = self.board.attempts_in_states(("accepted", "running", "unknown_sent"))
+        live_ids = {v["attempt_id"] for v in active}
+        for attempt_id in self.board.stall_attempt_ids():
+            if attempt_id not in live_ids:
+                self.board.set_stall_state(attempt_id, None)
+        flagged: list[dict] = []
+        now = self._clock()
+        for view in active:
+            transport = self.transports.get(view["target"]["adapter"])
+            ref = _latest_ref(view)
+            if not ref or not hasattr(transport, "observe"):
+                continue
+            try:
+                info = transport.observe(ref)
+            except TransportError:
+                continue  # a host hiccup says nothing about the agent
+            attempt_id = view["attempt_id"]
+            mark = self.board.stall_state(attempt_id)
+            if not info["idle"]:
+                if mark is not None:
+                    self.board.set_stall_state(attempt_id, None)
+                continue
+            mark = mark or {"first_idle": now.isoformat(), "flagged": False}
+            mark.update(last_seen=now.isoformat(), host_state=info["state"], stage=info["stage"])
+            if not mark["flagged"] and (now - datetime.fromisoformat(mark["first_idle"])).total_seconds() >= self.stall_after_seconds:
+                mark["flagged"] = True
+                flagged.append(view)
+            self.board.set_stall_state(attempt_id, mark)
+        return flagged
+
+    def abandon_stalled(self, attempt_id: str) -> dict:
+        """The user stops waiting for a stalled attempt: cancel it and, best effort, stop its worker."""
+        view = self.board.get_attempt(attempt_id)
+        if not view["stalled"]:
+            raise NotStalled("only an attempt shown as stopped can be abandoned")
+        transport = self.transports.get(view["target"]["adapter"])
+        ref = _latest_ref(view)
+        if ref and hasattr(transport, "stop"):
+            try:
+                transport.stop(ref)
+            except TransportError:
+                pass  # the attempt is cancelled either way; a worker that will not stop is the host's to report
+        done = self.board.transition_attempt(attempt_id, "cancelled", {"reason": "abandoned_stalled", "via": "user"})
+        self.board.set_stall_state(attempt_id, None)
+        return done
+
+    def manage_worktrees(self) -> list[dict]:
+        """Save finished attempts' changes and remove worktrees that are safe to remove."""
+        return self.worktrees.sweep(ready=self._host_quiet) if self.worktrees is not None else []
+
+    def _host_quiet(self, view: dict) -> bool:
+        """True when closing the attempt's terminal cannot cut a worker off: the host shows it settled or idle, or
+        there is nothing on the host to wait for. A worker that already told the board it was done may still be
+        sending its own report, and removing its worktree then ends it with a "worker lost" escalation."""
+        transport = self.transports.get(view["target"]["adapter"])
+        ref = _latest_ref(view)
+        if not ref or not hasattr(transport, "observe"):
+            return True
+        try:
+            info = transport.observe(ref)
+        except TransportError:
+            return False
+        return info["state"] in ("succeeded", "failed") or info["idle"]
+
+    def manage_sessions(self) -> list[dict]:
+        """Apply the session lifecycle policy to finished attempts. Returns the attempts whose session was released.
+
+        Workers start kept open, so nothing closes on a host timer. A read-only role is released only once its
+        result is stored as an artifact and the host shows the worker settled; a writing role stays open for the
+        user. Decisions that cannot change are marked, so a settled attempt costs no further host calls.
+        """
+        released: list[dict] = []
+        for view in self.board.attempts_in_states(("succeeded", "failed")):
+            transport = self.transports.get(view["target"]["adapter"])
+            ref = _latest_ref(view)
+            if not ref or not hasattr(transport, "release") or self.board.session_mark(view["attempt_id"]):
+                continue
+            if ref.get("reused_terminal"):
+                self.board.set_session_mark(view["attempt_id"], "kept_open")  # shared terminal: never closed here
+                continue
+            stored = self.board.attempt_artifact_stored(view["attempt_id"])
+            decision = decide(SessionFacts(
+                opener=Opener.BOARD_SUPERVISED,
+                state="done" if view["state"] == "succeeded" else "failed",
+                role=self.board.attempt_step_role(view["attempt_id"]),
+                artifact_submitted=stored,
+                keep_open_requested=self.board.keep_open_requested(view["attempt_id"]),
+                worker_done_received=True,  # confirmed against the host below, only when it matters
+            ))
+            if decision.action is Action.KEEP_OPEN and stored:
+                self.board.set_session_mark(view["attempt_id"], "kept_open")  # final: the user continues there
+            elif decision.action is Action.AUTO_RELEASE:
+                try:
+                    if transport.settled(ref):
+                        transport.release(ref)
+                    elif self._stoppable(view["attempt_id"], transport, ref):
+                        # The agent recorded its result on the board but never told the host, so the host
+                        # still calls it unsettled and refuses `release`. The board stops it instead.
+                        transport.stop(ref)
+                    else:
+                        continue
+                except TransportError:
+                    continue  # try again on the next pass
+                self.board.set_session_mark(view["attempt_id"], "released")
+                released.append(view)
+        return released
+
+    def _stoppable(self, attempt_id: str, transport, ref: dict) -> bool:
+        """True once the host has shown this unsettled worker idle on two passes at least the grace time apart.
+        Any sighting of it busy clears the first sighting, so a worker that comes back to life is never stopped."""
+        if not hasattr(transport, "idle") or not hasattr(transport, "stop"):
+            return False
+        if not transport.idle(ref):
+            if self.board.idle_since(attempt_id) is not None:
+                self.board.set_idle_since(attempt_id, None)
+            return False
+        first = self.board.idle_since(attempt_id)
+        now = self._clock()
+        if first is None:
+            self.board.set_idle_since(attempt_id, now.isoformat())
+            return False
+        return (now - datetime.fromisoformat(first)).total_seconds() >= self.idle_grace_seconds
 
     # ---- recovery ------------------------------------------------------------------------
 
