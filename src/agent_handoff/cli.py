@@ -129,6 +129,10 @@ def build_parser() -> argparse.ArgumentParser:
     serve.add_argument("--port", type=int, default=8765, help="0 picks a free port")
     serve.add_argument("--no-dispatch", action="store_true", help="only record intents; never send")
 
+    groups.add_parser("doctor", help="run read-only environment and board diagnostics")
+    demo = groups.add_parser("demo", help="start a throwaway seeded board in a temporary folder")
+    demo.add_argument("--port", type=int, default=8765, help="0 picks a free port")
+
     dispatch = groups.add_parser("dispatch").add_subparsers(dest="action", required=True)
     for name in ("pause", "resume", "status"):
         dispatch.add_parser(name)
@@ -376,9 +380,20 @@ def _run_serve(args: argparse.Namespace) -> dict:
 
 
 def run(argv: list[str]) -> dict:
-    args = build_parser().parse_args(argv)
+    return _run_args(build_parser().parse_args(argv))
+
+
+def _run_args(args: argparse.Namespace) -> dict:
     if args.group == "serve":
         return _run_serve(args)
+    if args.group == "doctor":
+        from .doctor import run_doctor
+
+        return run_doctor(args.home)
+    if args.group == "demo":
+        from .demo import run_demo
+
+        return run_demo(port=args.port)
     if args.group == "agent":
         return _run_agent(args)
     if args.group == "remote":
@@ -494,11 +509,17 @@ def run(argv: list[str]) -> dict:
 
 
 def main(argv: list[str] | None = None) -> int:
+    raw_argv = sys.argv[1:] if argv is None else argv
     try:
-        result = run(sys.argv[1:] if argv is None else argv)
+        args = build_parser().parse_args(raw_argv)
+        result = _run_args(args)
     except BoardError as error:
         print(json.dumps({"ok": False, "error": {"code": error.code, "message": error.message}}), file=sys.stderr)
         return 2
+    if args.group == "doctor":
+        ok = not any(c.get("status") == "fail" for c in result["checks"])
+        print(json.dumps({"ok": ok, "result": result}, sort_keys=True))
+        return 0 if ok else 1
     print(json.dumps({"ok": True, "result": result}, sort_keys=True))
     return 0
 
