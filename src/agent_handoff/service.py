@@ -289,11 +289,22 @@ class AgentHandoffService:
         checkout = self.board.repo_checkout_path(task_id)
         if checkout is None:
             raise InvalidInput("no checkout of this repository exists on this machine")
-        return {
+        chosen = {
             "adapter": "orca-orchestration",
             "session_ref": f"{profile}@{ISOLATION_SELECTORS[mode]}{checkout}",
             "expect": {"agent": profile},
         }
+        tier = target.get("tier")
+        lists_tiers = self._agent_registry is not None and self._agent_registry.get(profile).model_tiers
+        if tier is None and lists_tiers:
+            tier = "auto"  # a profile that lists models by tier is always routed, unless the card says otherwise
+        if tier is not None:
+            if tier not in MODEL_TIERS:
+                raise InvalidInput(f"tier must be one of {sorted(MODEL_TIERS)}")
+            if not lists_tiers:
+                raise InvalidInput("this agent lists no models by tier")
+            chosen["tier"] = tier
+        return chosen
 
     def _post_unblock(self, who, _query, _body, name):
         who.require_user()
@@ -497,10 +508,11 @@ def _first(query: dict, key: str) -> str | None:
 
 
 # What the card's worktree choice means to the orchestration transport (see worktree_manager.parse_isolated).
+MODEL_TIERS = {"auto", "strong", "balanced", "fast"}
 ISOLATION_SELECTORS = {"none": "path:", "head": "isolated:", "working_tree": "isolated-wt:"}
 
 
-def profile_targets(registry) -> list[dict]:
+def profile_targets(registry, quota=None) -> list[dict]:
     """Every agent profile as a send target. Profiles that cannot be used right now stay in the list with the
     reason, so the user sees why an agent is missing instead of wondering."""
     from .errors import TransportError
@@ -521,13 +533,33 @@ def profile_targets(registry) -> list[dict]:
         detail = " · ".join(part for part in (profile.orca_agent, model, profile.account) if part)
         targets.append({
             "adapter": "orca-orchestration", "session_ref": profile.name, "kind": "profile", "name": profile.name,
+            "tiers": bool(profile.model_tiers), "quota": _quota_summary(profile, quota),
             "label": f"{profile.name} · {detail}", "agent": profile.orca_agent, "worktree_label": "new session",
             "model": model, "usable": usable, "paused": bool(paused), "note": note, "expect": {"agent": profile.name},
         })
     return targets
 
 
-def orca_targets_provider(registry=None) -> TargetsProvider:
+def _quota_summary(profile, reader) -> list[dict]:
+    """What is left per model group of the profile's account, in whole percent, or [] when it cannot be read."""
+    from datetime import datetime, timezone
+
+    from .agent_quota import window_left
+    from .agents import quota_command_of
+
+    command = quota_command_of(profile) if reader is not None and profile.model_tiers else None
+    snapshot = reader.read(command) if command else None
+    if snapshot is None:
+        return []
+    now = datetime.now(timezone.utc)
+    return [{
+        "name": g.name,
+        "weekly": round(window_left(g.weekly, now) * 100), "weekly_resets": g.weekly.resets_at.isoformat() if g.weekly and g.weekly.resets_at else None,
+        "five_hour": round(window_left(g.five_hour, now) * 100), "five_hour_resets": g.five_hour.resets_at.isoformat() if g.five_hour and g.five_hour.resets_at else None,
+    } for g in snapshot.groups]
+
+
+def orca_targets_provider(registry=None, quota=None) -> TargetsProvider:
     """List live Claude and Codex terminals, and the configured agent profiles, as send targets.
 
     Each carries the `expect` facts the dispatcher will check."""
@@ -561,7 +593,7 @@ def orca_targets_provider(registry=None) -> TargetsProvider:
                 }
             )
         if registry is not None:
-            targets += profile_targets(registry)
+            targets += profile_targets(registry, quota=quota)
         return {"available": True, "note": "", "targets": targets}
 
     return provide

@@ -17,6 +17,8 @@ from agent_handoff.orca_cli import RunResult
 
 
 class FakeOrchestration:
+    rewrite_titles_to = None
+
     def __init__(self):
         self.runs: list[dict] = []  # newest first, like the host
         self.tasks: dict[str, list[dict]] = {}
@@ -114,6 +116,8 @@ class FakeOrchestration:
 
     def _terminal_create(self, o: dict) -> RunResult:
         handle = f"term_new_{len(self.terminals) + 1}"
+        # Observed: a terminal running the agy TUI takes the title "agy2" whatever title it was created with.
+        o = {**o, "title": self.rewrite_titles_to or o["title"]}
         selector = o.get("worktree", "current")
         path = selector[len("path:"):] if selector.startswith("path:") else "/work/repo"
         self.add_terminal(handle, o["title"], o.get("identity", "antigravity"), worktree_path=path,

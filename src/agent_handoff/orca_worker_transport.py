@@ -20,10 +20,16 @@ from __future__ import annotations
 import time
 from typing import Callable
 
-from .agents import AgentProfile, AgentRegistry, reset_time
+from dataclasses import replace
+from datetime import datetime, timezone
+
+from .agent_quota import ModelCatalog, QuotaReader, window_left
+from .agents import AgentProfile, AgentRegistry, pick_listed_model, quota_command_of, reset_time
+from .model_router import NoModelAvailable, RouterConfig, choose_model
 from .errors import BoardError, TransportError
 from .orca_cli import OrcaCli
 from .stop_cause import classify_stop
+from .terminal_lanes import LaneStore
 from .orca_orchestration import (
     FoundWorker,
     OrcaOrchestration,
@@ -68,6 +74,7 @@ class OrcaWorkerTransport:
         namespace: str = "",
         sleep: Callable[[float], None] = time.sleep,
         monotonic: Callable[[], float] = time.monotonic,
+        quota: QuotaReader | None = None,
     ):
         """`namespace` identifies this board to the host. Request ids repeat across boards (each starts at
         req-AT-1) while the host's records are shared, so every key sent to the host carries it."""
@@ -79,6 +86,8 @@ class OrcaWorkerTransport:
         self._cli = cli
         self._orchestration = OrcaOrchestration(cli)
         self._registry = registry
+        self._quota = quota or QuotaReader()
+        self._lanes = LaneStore(registry.path.parent / "lanes.json")
 
     def _key(self, request_id: str) -> str:
         return f"{self._namespace}.{request_id}" if self._namespace else request_id
@@ -103,9 +112,23 @@ class OrcaWorkerTransport:
             # With a launch_command a missing terminal is created on send, so the target counts as available.
         return TargetInfo(session_ref, kind, live=True, attributes=attributes)
 
-    def _find_terminal(self, profile: AgentProfile, worktree: str) -> str | None:
-        """The one live terminal with the profile's title, running its agent, in the wanted worktree, else None."""
+    def _find_terminal(self, profile: AgentProfile, worktree: str, lane_key: str | None = None) -> str | None:
+        """The one live terminal with the profile's title, running its agent, in the wanted worktree, else None.
+
+        For a lane (one terminal per model) the title cannot be trusted, so the handle the board remembered is looked
+        up and checked instead."""
         rows = self._cli.call("terminal", "list").get("terminals") or []
+        if lane_key is not None:
+            handle = self._lanes.get(lane_key)
+            row = next((r for r in rows if handle and r.get("handle") == handle), None)
+            usable = (row is not None and row.get("agentIdentity") == profile.orca_agent
+                      and row.get("connected") and row.get("writable")
+                      and (not worktree.startswith("path:") or row.get("worktreePath") == worktree[len("path:"):]))
+            if not usable:
+                if handle:
+                    self._lanes.forget(lane_key)
+                return None
+            return str(handle)
         matches = [
             row for row in rows
             if row.get("title") == profile.terminal_title
@@ -143,25 +166,36 @@ class OrcaWorkerTransport:
 
     # ---- send ----------------------------------------------------------------------------
 
-    def send(self, session_ref: str, text: str, request_id: str) -> Receipt:
+    # The dispatcher passes `hints` (role and tier) only to a transport that says it takes them.
+    accepts_hints = True
+
+    def send(self, session_ref: str, text: str, request_id: str, hints: dict | None = None) -> Receipt:
+        """Start the worker. `hints` carries the step's role and the user's tier; the model chosen from them, and why,
+        is written back into `hints["choice"]` for the caller to record."""
         name, worktree = split_ref(session_ref)
-        profile, model = self._registry.usable_model(name)  # raises unknown_agent, agent_disabled, agent_expired or a pause
+        profile, active = self._registry.gate(name)  # raises unknown_agent, agent_disabled, agent_expired or a pause
         if profile.orca_agent not in KIND_BY_ORCA_AGENT:
             raise TransportError("target is not a recognized agent", code="unsupported_target")
-        terminal = None
-        if profile.launch == "terminal":
-            terminal = self._ready_terminal(profile, worktree)
 
+        # A request already on the host is only reported back: no new model choice, no terminal to prepare.
         existing = self._orchestration.find_worker(self._key(request_id), text)  # request_mismatch propagates
         if existing is not None:
             return self._receipt(request_id, existing, state=self._state(existing.dispatch_id),
                                  reused_terminal=profile.launch == "terminal")
 
+        model = self._choose_model(profile, active, hints)
+        terminal = None
+        if profile.launch == "terminal":
+            lane, lane_key = self._lane(profile, model, worktree)
+            terminal = self._ready_terminal(lane, worktree, lane_key)
+
         run_id = self._orchestration.create_run(run_objective(self._key(request_id)))
         started = self._orchestration.start_worker(
             WorkerRequest(
                 run_id=run_id, spec=text, agent=profile.orca_agent,
-                request_key=self._key(request_id), model=model, effort=profile.effort if model == profile.model else None, terminal=terminal, worktree=worktree,
+                request_key=self._key(request_id), model=None if terminal else model,
+                effort=None if terminal or model != profile.model else profile.effort,
+                terminal=terminal, worktree=worktree,
                 task_title=f"board task via {profile.name}" + (f" · model={model}" if model else ""),
                 # The host would close a finished worker after about two minutes. The board decides when
                 # (lifecycle policy: only after the result is stored), so it always asks to keep it open.
@@ -176,9 +210,53 @@ class OrcaWorkerTransport:
         found = FoundWorker(started.run_id, started.task_id, started.dispatch_id, started.terminal, model=model)
         return self._receipt(request_id, found, state=started.state, reused_terminal=profile.launch == "terminal")
 
-    def _ready_terminal(self, profile: AgentProfile, worktree: str) -> str:
+    def _choose_model(self, profile: AgentProfile, active: dict, hints: dict | None) -> str | None:
+        """The profile's own model (with its fallbacks) unless the send asked for a tier and the profile lists models
+        by tier; then the router picks by role, tier and the account's remaining quota."""
+        tier = (hints or {}).get("tier")
+        if not tier or not profile.model_tiers:
+            return pick_listed_model(profile, active)
+        command = quota_command_of(profile)
+        snapshot = self._quota.read(command) if command else None
+        catalog = self._quota.catalog(command) if command else ModelCatalog({})
+        config = RouterConfig(profile.model_tiers, profile.role_tiers, profile.reserve_weekly, profile.reserve_five_hour)
+        try:
+            choice = choose_model(config, role=hints.get("role"), tier=None if tier == "auto" else tier,
+                                  snapshot=snapshot, catalog=catalog,
+                                  blocked={key for key in active if key != "*"}, now=datetime.now(timezone.utc))
+        except NoModelAvailable as error:
+            raise TransportError(str(error), code="no_model_available") from error
+        hints["choice"] = {"model": choice.model, "tier": choice.tier, "group": choice.group,
+                           "reason": choice.reason, "downgraded": choice.downgraded}
+        return choice.model
+
+    def preview(self, name: str, role: str | None, tier: str | None) -> dict:
+        """What a send to `name` would run on right now, and the quota it saw. Reads quota; starts nothing."""
+        profile, active = self._registry.gate(name)
+        if not profile.model_tiers:
+            raise TransportError(f"agent {name!r} lists no models by tier", code="invalid_request")
+        hints = {"role": role, "tier": tier or "auto"}
+        self._choose_model(profile, active, hints)
+        command = quota_command_of(profile)
+        snapshot = self._quota.read(command) if command else None
+        groups = [] if snapshot is None else [
+            {"name": g.name, "weekly": round(window_left(g.weekly, datetime.now(timezone.utc)) * 100),
+             "five_hour": round(window_left(g.five_hour, datetime.now(timezone.utc)) * 100)}
+            for g in snapshot.groups]
+        return {"choice": hints["choice"], "quota": groups}
+
+    @staticmethod
+    def _lane(profile: AgentProfile, model: str | None, worktree: str) -> tuple[AgentProfile, str | None]:
+        """A terminal profile that chooses models runs each model in its own terminal, started with that model.
+        Returns the profile to start it with and the key under which the board remembers that terminal."""
+        if profile.launch != "terminal" or not model or not profile.model_tiers:
+            return profile, None
+        return (replace(profile, launch_command=f"{profile.launch_command} --model {model}"),
+                f"{profile.name}|{model}|{worktree}")
+
+    def _ready_terminal(self, profile: AgentProfile, worktree: str, lane_key: str | None = None) -> str:
         """The terminal to type into: an existing idle one, or a new one that has settled. Never a busy one."""
-        handle = self._find_terminal(profile, worktree)
+        handle = self._find_terminal(profile, worktree, lane_key)
         if handle is not None:
             if not self._settled(handle, EXISTING_TERMINAL_TIMEOUT_S):
                 raise TransportError("the agent terminal is still printing; try again when it is idle", code="target_busy")
@@ -186,6 +264,8 @@ class OrcaWorkerTransport:
         if not profile.launch_command:
             raise TransportError("the prepared terminal is not available", code="not_writable")
         handle = self._create_terminal(profile, worktree)
+        if lane_key is not None:
+            self._lanes.put(lane_key, handle)
         if not self._settled(handle, NEW_TERMINAL_TIMEOUT_S):
             # Nothing was typed. The terminal stays; the next attempt finds it and waits again.
             raise TransportError("the new agent terminal did not settle in time", code="target_not_ready")

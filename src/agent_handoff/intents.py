@@ -84,6 +84,11 @@ def _clean_target(target: dict) -> dict:
         if not isinstance(expect, dict) or not all(isinstance(k, str) and isinstance(v, str) for k, v in expect.items()):
             raise InvalidInput("target 'expect' must map text keys to text values")
         clean["expect"] = dict(sorted(expect.items()))
+    tier = target.get("tier")
+    if tier is not None:
+        if tier not in ("auto", "strong", "balanced", "fast"):
+            raise InvalidInput("target 'tier' must be auto, strong, balanced or fast")
+        clean["tier"] = tier  # the model tier the user asked for; a transport that routes models reads it
     return clean
 
 
@@ -373,7 +378,17 @@ def attempt_view(conn: sqlite3.Connection, attempt_id: str) -> dict:
         "session": session,
         "worktree": worktree,
         "stalled": stalled,
+        "model_choice": _model_choice(events),
     }
+
+
+def _model_choice(events: list[dict]) -> dict | None:
+    """Which model the board picked for this attempt and why, as recorded when the send was accepted."""
+    for event in events:
+        choice = (event.get("evidence") or {}).get("model_choice")
+        if choice:
+            return choice
+    return None
 
 
 def latest_host_ref(events: list[dict]) -> dict:

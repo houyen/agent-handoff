@@ -1,0 +1,272 @@
+from datetime import datetime, timezone
+
+from orchestration_fake import FakeOrchestration
+from support import TempDirTestCase
+from test_agent_quota import MODELS, USAGE
+from test_orca_worker_transport import FakeClock
+
+from agent_handoff.agent_quota import QuotaReader
+from agent_handoff.agents import AgentProfile, AgentRegistry
+from agent_handoff.errors import TransportError
+from agent_handoff.orca_cli import OrcaCli
+from agent_handoff.orca_worker_transport import OrcaWorkerTransport
+
+TIERS = {
+    "strong": [["gemini-4-neon-high", "claude-opus-5-5-high"]],
+    "balanced": [["gemini-4-argon-medium", "claude-sonnet-5-5-medium"]],
+    "fast": [["gemini-3.8-flash-medium"]],
+}
+ROLE_TIERS = {"planner": "strong", "implementer": "balanced", "verifier": "strong", "recorder": "fast"}
+# The reading in the fixtures knows only some ids; give the catalog the ones these tests route between.
+MODELS_ALL = MODELS + "\n" + "\n".join([
+    "gemini-4-argon-medium\tGemini 4 Argon (Medium)",
+    "claude-sonnet-5-5-medium\tClaude Sonnet 5.5 (Medium)",
+])
+USAGE_ALL = USAGE.replace("Gemini 4 Hydrogen,", "Gemini 4 Hydrogen, Gemini 4 Argon,")
+
+
+class FakeAgy:
+    def __init__(self, usage=USAGE_ALL, models=MODELS_ALL, fail=False):
+        self.usage, self.models, self.fail, self.calls = usage, models, fail, []
+
+    def __call__(self, argv, timeout_s):
+        self.calls.append(argv)
+        if self.fail:
+            raise OSError("agy is not installed")
+        return 0, (self.usage if "/usage" in argv else self.models)
+
+
+class RoutingBase(TempDirTestCase):
+    def setUp(self):
+        super().setUp()
+        self.registry = AgentRegistry(self.tmp / "agents.json")
+        self.registry.add(AgentProfile(name="agy", orca_agent="antigravity", model="gemini-3.8-flash-high",
+                                       model_tiers=TIERS, role_tiers=ROLE_TIERS))
+        self.registry.add(AgentProfile(name="agy2", orca_agent="antigravity", launch="terminal", terminal_title="agy2",
+                                       launch_command="agy2", model_tiers=TIERS, role_tiers=ROLE_TIERS))
+        self.orca = FakeOrchestration()
+        self.agy = FakeAgy()
+        self.build()
+
+    def build(self, agy=None):
+        clock = FakeClock()
+        self.agy = agy or self.agy
+        self.transport = OrcaWorkerTransport(
+            OrcaCli(binary="/fake/orca", runner=self.orca), self.registry, namespace="ns",
+            sleep=clock.sleep, monotonic=clock.monotonic,
+            quota=QuotaReader(self.agy, clock=lambda: datetime(2026, 11, 30, 9, 0, tzinfo=timezone.utc)),
+        )
+
+    def started_model(self):
+        argv = self.orca.start_calls()[-1]
+        return argv[argv.index("--model") + 1] if "--model" in argv else None
+
+    def send(self, ref="agy", request="r1", **hints):
+        hints = dict(hints)
+        receipt = self.transport.send(ref, "do it", request, hints=hints)
+        return receipt, hints
+
+
+class ModelRoutingTest(RoutingBase):
+    def test_without_a_tier_the_profiles_own_model_is_used_as_before(self):
+        _, hints = self.send(role="verifier", tier=None)
+        self.assertEqual(self.started_model(), "gemini-3.8-flash-high")
+        self.assertNotIn("choice", hints)
+
+    def test_auto_follows_the_role_and_picks_the_group_with_more_room(self):
+        receipt, hints = self.send(role="verifier", tier="auto")
+        self.assertEqual(self.started_model(), "gemini-4-neon-high")  # Claude and GPT is at 48% a week
+        self.assertEqual(hints["choice"]["tier"], "strong")
+        self.assertIn("Gemini Models", hints["choice"]["reason"])
+        self.assertEqual(receipt.ref["model"], "gemini-4-neon-high")
+
+    def test_a_tier_the_user_picked_overrides_the_role(self):
+        self.send(role="verifier", tier="fast")
+        self.assertEqual(self.started_model(), "gemini-3.8-flash-medium")
+
+    def test_a_paused_model_is_routed_around(self):
+        self.registry.block("agy", "quota", model="gemini-4-neon-high")
+        self.send(role="verifier", tier="auto")
+        self.assertEqual(self.started_model(), "claude-opus-5-5-high")
+
+    def test_a_spent_group_is_left_alone_for_every_model_in_it(self):
+        spent = USAGE_ALL.replace("0.971", "0.02")
+        self.build(FakeAgy(usage=spent))
+        self.send(role="implementer", tier="auto")
+        self.assertEqual(self.started_model(), "claude-sonnet-5-5-medium")
+
+    def test_when_the_reading_fails_the_first_listed_model_is_used_and_it_says_so(self):
+        self.build(FakeAgy(fail=True))
+        _, hints = self.send(role="recorder", tier="auto")
+        self.assertEqual(self.started_model(), "gemini-3.8-flash-medium")
+        self.assertIn("quota unknown", hints["choice"]["reason"])
+
+    def test_a_replayed_request_neither_reroutes_nor_reads_quota_again(self):
+        self.send(role="verifier", tier="auto")
+        reads = len([c for c in self.agy.calls if "/usage" in c])
+        self.registry.block("agy", "quota", model="gemini-4-neon-high")
+        self.send(role="verifier", tier="auto")
+        self.assertEqual(len(self.orca.start_calls()), 1)
+        self.assertEqual(len([c for c in self.agy.calls if "/usage" in c]), reads)
+
+    def test_nothing_left_in_the_tier_is_a_clear_error_and_starts_nothing(self):
+        self.registry.block("agy", "quota", model="gemini-3.8-flash-medium")
+        with self.assertRaises(TransportError) as raised:
+            self.transport.send("agy", "do it", "r2", hints={"role": "recorder", "tier": "fast"})
+        self.assertEqual(raised.exception.code, "no_model_available")
+        self.assertEqual(self.orca.start_calls(), [])
+
+    def lane_terminals(self):
+        return len(self.orca.created_terminals())
+
+    def test_a_terminal_profile_gets_one_terminal_per_model_started_with_that_model(self):
+        receipt, _ = self.send("agy2", role="verifier", tier="auto")
+        created = self.orca.created_terminals()
+        self.assertEqual(len(created), 1)
+        self.assertIn("agy2 --model gemini-4-neon-high", created[0])
+        self.assertNotIn("--model", self.orca.start_calls()[-1])  # the host refuses a model for a reused terminal
+        self.assertEqual(receipt.ref["model"], "gemini-4-neon-high")
+
+    def test_a_lane_is_found_again_even_though_the_agent_renames_its_terminal(self):
+        # The agy TUI retitles its terminal to "agy2", so the board remembers the handle it created instead.
+        self.orca.rewrite_titles_to = "agy2"
+        self.send("agy2", request="a", role="verifier", tier="auto")
+        self.send("agy2", request="b", role="verifier", tier="auto")
+        self.assertEqual(self.lane_terminals(), 1)
+
+    def test_each_model_and_each_worktree_gets_its_own_lane(self):
+        self.orca.rewrite_titles_to = "agy2"
+        self.send("agy2", request="a", role="verifier", tier="auto")  # neon
+        self.send("agy2", request="b", role="recorder", tier="auto")  # flash
+        self.send("agy2@path:/elsewhere", request="c", role="verifier", tier="auto")
+        self.assertEqual(self.lane_terminals(), 3)
+
+    def test_the_lane_survives_a_restart_of_the_service(self):
+        self.orca.rewrite_titles_to = "agy2"
+        self.send("agy2", request="a", role="verifier", tier="auto")
+        self.build()  # a new transport over the same registry directory
+        self.send("agy2", request="b", role="verifier", tier="auto")
+        self.assertEqual(self.lane_terminals(), 1)
+
+    def test_a_lane_whose_terminal_was_closed_is_started_again(self):
+        self.orca.rewrite_titles_to = "agy2"
+        self.send("agy2", request="a", role="verifier", tier="auto")
+        self.orca.terminals.clear()
+        self.send("agy2", request="b", role="verifier", tier="auto")
+        self.assertEqual(self.lane_terminals(), 2)
+
+    def test_a_damaged_lane_file_is_ignored_not_fatal(self):
+        (self.tmp / "lanes.json").write_text("{not json", encoding="utf-8")
+        self.build()
+        self.send("agy2", request="a", role="verifier", tier="auto")
+        self.assertEqual(self.lane_terminals(), 1)
+
+    def test_the_account_quota_is_read_with_the_profiles_own_command(self):
+        self.send("agy2", role="verifier", tier="auto")
+        self.assertEqual(self.agy.calls[0][0], "agy2")
+        self.send("agy", request="r3", role="verifier", tier="auto")
+        self.assertIn("agy", [c[0] for c in self.agy.calls])
+
+
+from support import make_git_repo  # noqa: E402
+from test_board_actions import ServiceCase  # noqa: E402
+
+from agent_handoff.board import Board  # noqa: E402
+from agent_handoff.dispatch import Dispatcher  # noqa: E402
+from agent_handoff.service import AgentHandoffService, profile_targets  # noqa: E402
+
+
+class ModelChoiceOnTheCardTest(ServiceCase):
+    """The user picks Auto, Strongest, ... on the card; the card says which model ran and why."""
+
+    def setUp(self):
+        TempDirTestCase.setUp(self)
+        registry = AgentRegistry(self.tmp / "agents.json")
+        registry.add(AgentProfile(name="agy", orca_agent="antigravity", model="gemini-3.8-flash-high",
+                                  model_tiers=TIERS, role_tiers=ROLE_TIERS))
+        registry.add(AgentProfile(name="plain", orca_agent="codex", model="gpt-6-luna"))
+        self.registry = registry
+        self.orca = FakeOrchestration()
+        self.agy = FakeAgy()
+        reader = QuotaReader(self.agy)
+        transport = OrcaWorkerTransport(OrcaCli(binary="/fake/orca", runner=self.orca), registry, namespace="ns",
+                                        quota=reader)
+        self.service = AgentHandoffService(
+            self.home,
+            dispatcher_factory=lambda board: Dispatcher(board, {"orca-orchestration": transport}, worker_id="svc"),
+            targets_provider=lambda: {"available": True, "note": "", "targets": profile_targets(registry, quota=reader)},
+            agent_registry=registry,
+        )
+        self.service.start()
+        self.addCleanup(self.service.stop)
+        self.seed = Board(self.home)
+        self.addCleanup(self.seed.close)
+        self.repo_a = make_git_repo(self.tmp, "book-a")
+        self.token = self.service.user_token
+        self.task = self.seed.create_task(self.repo_a, "BOOK-1")["task_id"]
+        self.step = self.seed.add_step(self.task, "check it", "verifier")["step_id"]
+
+    def dispatch(self, session_ref="agy", **extra):
+        body = {"text": "go", "step_id": self.step, "event_id": f"e-{session_ref}-{extra}",
+                "target": {"adapter": "orca-orchestration", "session_ref": session_ref, "isolation": "none", **extra}}
+        self.result("POST", f"/api/tasks/{self.task}/dispatch", body)
+        self.result("POST", "/api/dispatch/run", {})
+        return self.result("GET", f"/api/tasks/{self.task}")["steps"][0]["intent"]["attempts"][-1]
+
+    def test_auto_runs_the_roles_tier_and_the_card_carries_the_reason(self):
+        attempt = self.dispatch(tier="auto")
+        self.assertEqual(attempt["target"]["tier"], "auto")
+        self.assertEqual(attempt["model_choice"]["model"], "gemini-4-neon-high")  # verifier: strong tier
+        self.assertIn("Gemini Models", attempt["model_choice"]["reason"])
+
+    def test_a_profile_with_tiers_defaults_to_auto_when_the_card_sends_no_tier(self):
+        self.assertEqual(self.dispatch()["target"]["tier"], "auto")
+
+    def test_an_explicit_tier_is_kept(self):
+        self.assertEqual(self.dispatch(tier="fast")["model_choice"]["model"], "gemini-3.8-flash-medium")
+
+    def test_unknown_tiers_and_tiers_on_a_profile_without_any_are_refused(self):
+        for session, tier in (("agy", "huge"), ("plain", "strong")):
+            body = {"text": "go", "step_id": self.step, "event_id": f"bad-{tier}",
+                    "target": {"adapter": "orca-orchestration", "session_ref": session, "isolation": "none", "tier": tier}}
+            self.assertEqual(self.error_code("POST", f"/api/tasks/{self.task}/dispatch", body, status=400), "invalid_input")
+
+    def test_a_profile_without_tiers_has_no_model_choice(self):
+        attempt = self.dispatch("plain")
+        self.assertIsNone(attempt["model_choice"])
+        self.assertNotIn("tier", attempt["target"])
+
+    def test_the_target_list_shows_each_groups_room_and_whether_tiers_are_offered(self):
+        targets = {t["session_ref"]: t for t in self.result("GET", "/api/targets")["targets"]}
+        self.assertTrue(targets["agy"]["tiers"])
+        self.assertFalse(targets["plain"]["tiers"])
+        groups = {g["name"]: g for g in targets["agy"]["quota"]}
+        self.assertEqual(groups["Gemini Models"]["weekly"], 97)
+        self.assertEqual(groups["Claude and GPT models"]["weekly"], 48)
+        self.assertEqual(targets["plain"]["quota"], [])
+
+    def test_an_unreadable_quota_is_an_empty_list_not_an_error(self):
+        self.agy.fail = True
+        targets = {t["session_ref"]: t for t in self.result("GET", "/api/targets")["targets"]}
+        self.assertEqual(targets["agy"]["quota"], [])
+
+
+class PreviewAndPresetTest(RoutingBase):
+    def test_the_preview_says_what_would_run_and_the_quota_it_saw_and_starts_nothing(self):
+        got = self.transport.preview("agy", role="verifier", tier=None)
+        self.assertEqual(got["choice"]["model"], "gemini-4-neon-high")
+        self.assertEqual({g["name"] for g in got["quota"]}, {"Gemini Models", "Claude and GPT models"})
+        self.assertEqual(self.orca.start_calls(), [])
+        self.assertEqual(self.orca.created_terminals(), [])
+
+    def test_the_preview_of_a_profile_without_tiers_is_refused(self):
+        self.registry.add(AgentProfile(name="plain", orca_agent="codex", model="gpt-6-luna"))
+        with self.assertRaises(TransportError):
+            self.transport.preview("plain", role="verifier", tier=None)
+
+    def test_the_antigravity_preset_is_valid_and_covers_every_role(self):
+        from agent_handoff.agents import ANTIGRAVITY_PRESET
+        profile = AgentProfile(name="x", orca_agent="antigravity", model="gemini-3.8-flash-medium", **ANTIGRAVITY_PRESET)
+        profile.validate()
+        self.assertEqual(set(profile.role_tiers), {"planner", "researcher", "implementer", "verifier", "recorder"})
+        self.assertEqual(set(profile.model_tiers), {"strong", "balanced", "fast"})

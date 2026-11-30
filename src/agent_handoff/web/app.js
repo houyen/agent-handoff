@@ -175,6 +175,8 @@ function renderStep(step) {
       children.push(h('p', { text: 'Check the target before sending again' }), h('label', { className: 'checkbox' }, check, 'I understand it may be sent twice'), send);
     }
     if (latest.stalled) children.push(renderStalled(latest));
+    const choice = modelChoiceText(latest);
+    if (choice) children.push(h('p', { className: 'note', text: choice }));
     if (latest.session) children.push(renderSession(latest));
     if (latest.worktree) children.push(renderWorktree(latest));
     if (latest.can_resend) children.push(h('button', { type: 'button', text: 'Send again', onclick: (event) => resend(step.intent.intent_key, false, event.currentTarget) }));
@@ -322,9 +324,27 @@ const ISOLATION_MODES = [
   ['working_tree', 'Own worktree from the working tree (includes uncommitted edits)'],
   ['none', 'Shared checkout (the agent edits your files directly)'],
 ];
+// What the user can ask of a profile that lists models by tier. Auto follows the step's role and the quota left.
+const TIER_CHOICES = [
+  ['auto', 'Auto (by task and quota left)'],
+  ['strong', 'Strongest'],
+  ['balanced', 'Balanced'],
+  ['fast', 'Fastest and cheapest'],
+];
+function quotaLines(item) {
+  if (item.kind !== 'profile' || !item.tiers) return [];
+  const groups = Array.isArray(item.quota) ? item.quota : [];
+  if (!groups.length) return ['Quota not readable: the first listed model of each tier is used'];
+  return groups.map((group) => `${group.name}: week ${group.weekly}% · 5h ${group.five_hour}%`);
+}
+function modelChoiceText(attempt) { return attempt.model_choice ? `Model: ${attempt.model_choice.reason}` : null; }
 function defaultIsolation(role) { return role === 'implementer' ? 'head' : 'none'; }
-function dispatchTarget(selected, isolation) {
-  if (selected.kind === 'profile') return { adapter: selected.adapter, session_ref: selected.session_ref, isolation };
+function dispatchTarget(selected, isolation, tier) {
+  if (selected.kind === 'profile') {
+    const target = { adapter: selected.adapter, session_ref: selected.session_ref, isolation };
+    if (selected.tiers && tier) target.tier = tier;
+    return target;
+  }
   return { adapter: selected.adapter, session_ref: selected.session_ref, expect: selected.expect };
 }
 async function unblockProfile(name, button) {
@@ -350,7 +370,15 @@ function renderDecision(data, targetData) {
   const target = h('select', { id: 'decision-target' }, h('option', { value: '', text: 'Choose a target' }), targets.map((item, index) => h('option', { value: String(index), text: targetOptionText(item), disabled: targetUnavailable(item) })));
   const isolation = h('select', { id: 'decision-isolation' }, ISOLATION_MODES.map(([value, text]) => h('option', { value, text })));
   const isolationRow = h('div', { hidden: true }, h('label', { htmlFor: 'decision-isolation', text: 'Worktree' }), isolation);
-  const syncIsolation = () => { isolationRow.hidden = targets[Number(target.value)]?.kind !== 'profile'; };
+  const tier = h('select', { id: 'decision-tier' }, TIER_CHOICES.map(([value, text]) => h('option', { value, text })));
+  const tierRow = h('div', { hidden: true }, h('label', { htmlFor: 'decision-tier', text: 'Model' }), tier);
+  const quotaBox = h('div', {});
+  const syncIsolation = () => {
+    const chosen = targets[Number(target.value)];
+    isolationRow.hidden = chosen?.kind !== 'profile';
+    tierRow.hidden = !(chosen?.kind === 'profile' && chosen.tiers);
+    quotaBox.replaceChildren(...quotaLines(chosen || {}).map((line) => h('p', { className: 'note', text: line })));
+  };
   const save = h('button', { type: 'button', text: 'Save only' });
   const send = h('button', { type: 'button', className: 'primary', text: 'Save and send', disabled: true });
   const update = () => { send.disabled = !textarea.value.trim() || !step.value || target.value === '' || !targetData.available; save.disabled = !textarea.value.trim(); };
@@ -365,16 +393,16 @@ function renderDecision(data, targetData) {
   target.addEventListener('change', () => { selections.set(id, { ...selections.get(id), target: targets[Number(target.value)]?.session_ref }); syncIsolation(); update(); });
   syncIsolation();
   update();
-  save.addEventListener('click', () => submitDecision(false, data, textarea, step, target, isolation, save, send));
-  send.addEventListener('click', () => submitDecision(true, data, textarea, step, target, isolation, save, send));
+  save.addEventListener('click', () => submitDecision(false, data, textarea, step, target, isolation, tier, save, send));
+  send.addEventListener('click', () => submitDecision(true, data, textarea, step, target, isolation, tier, save, send));
   return h('section', {}, h('h3', { text: 'Decision' }), h('p', { className: 'note', text: 'Comments and Save only never start an agent. Only Save and send does.' }),
     h('label', { htmlFor: 'decision-text', text: 'Decision text' }), textarea, h('label', { htmlFor: 'decision-step', text: 'Step' }), step,
-    h('label', { htmlFor: 'decision-target', text: 'Target' }), target, renderPaused(targets), isolationRow, !targetData.available ? h('p', { className: 'note', text: targetData.note }) : null,
+    h('label', { htmlFor: 'decision-target', text: 'Target' }), target, renderPaused(targets), isolationRow, tierRow, quotaBox, !targetData.available ? h('p', { className: 'note', text: targetData.note }) : null,
     h('div', { className: 'actions' }, save, send));
 }
-async function submitDecision(dispatch, data, textarea, step, target, isolation, save, send) {
+async function submitDecision(dispatch, data, textarea, step, target, isolation, tier, save, send) {
   const payload = { text: textarea.value, expected_revision: data.task.revision, viewed_artifacts: data.artifacts.map((item) => ({ artifact_id: item.artifact_id, version: item.latest_version })) };
-  if (dispatch) { const selected = targets[Number(target.value)]; payload.step_id = step.value; payload.target = dispatchTarget(selected, isolation.value); }
+  if (dispatch) { const selected = targets[Number(target.value)]; payload.step_id = step.value; payload.target = dispatchTarget(selected, isolation.value, tier.value); }
   const key = `decision:${data.task.task_id}:${dispatch}`;
   save.disabled = send.disabled = true;
   try {

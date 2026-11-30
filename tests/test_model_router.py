@@ -1,0 +1,87 @@
+import unittest
+from datetime import datetime, timezone
+
+from agent_handoff.agent_quota import ModelCatalog, parse_usage
+from agent_handoff.model_router import NoModelAvailable, RouterConfig, choose_model
+from test_agent_quota import MODELS, USAGE
+
+NOW = datetime(2026, 11, 30, 9, 0, tzinfo=timezone.utc)
+CATALOG = ModelCatalog.parse(MODELS)
+SNAPSHOT = parse_usage(USAGE)  # Gemini ~97% / 99%; Claude and GPT 48% weekly
+
+CONFIG = RouterConfig(
+    tiers={
+        "strong": [["gemini-4-neon-high", "claude-opus-5-5-high"]],
+        "balanced": [["claude-sonnet-5-5-low", "gemini-4-hydrogen-low"]],
+        "fast": [["gemini-3.8-flash-medium"], ["gpt-oss-120b-medium"]],
+    },
+    role_tiers={"planner": "strong", "implementer": "balanced", "verifier": "strong", "recorder": "fast"},
+)
+
+
+def pick(role="implementer", tier=None, snapshot=SNAPSHOT, blocked=(), config=CONFIG):
+    return choose_model(config, role=role, tier=tier, snapshot=snapshot, catalog=CATALOG, blocked=set(blocked), now=NOW)
+
+
+class ChooseModelTest(unittest.TestCase):
+    def test_the_role_decides_the_tier(self):
+        self.assertEqual(pick("verifier").tier, "strong")
+        self.assertEqual(pick("recorder").tier, "fast")
+        self.assertEqual(pick("implementer").tier, "balanced")
+
+    def test_among_equals_the_group_with_more_room_wins(self):
+        # Claude and GPT is at 48% a week, Gemini at 97%: the scarcer group is spared.
+        got = pick("verifier")
+        self.assertEqual(got.model, "gemini-4-neon-high")
+        self.assertIn("Gemini Models", got.reason)
+
+    def test_a_group_below_the_reserve_is_skipped(self):
+        spent = parse_usage(USAGE.replace("0.971", "0.04"))
+        got = pick("verifier", snapshot=spent)
+        self.assertEqual(got.model, "claude-opus-5-5-high")
+
+    def test_a_reactively_blocked_model_is_skipped(self):
+        self.assertEqual(pick("verifier", blocked=["gemini-4-neon-high"]).model, "claude-opus-5-5-high")
+
+    def test_an_exhausted_tier_is_downgraded_for_auto_and_says_so(self):
+        got = pick("verifier", blocked=["gemini-4-neon-high", "claude-opus-5-5-high"])
+        self.assertEqual(got.tier, "balanced")
+        self.assertTrue(got.downgraded)
+        self.assertIn("downgraded", got.reason)
+
+    def test_a_tier_the_user_asked_for_is_never_downgraded(self):
+        with self.assertRaises(NoModelAvailable) as raised:
+            pick("recorder", tier="strong", blocked=["gemini-4-neon-high", "claude-opus-5-5-high"])
+        self.assertIn("strong", str(raised.exception))
+
+    def test_a_tier_the_user_asked_for_overrides_the_role(self):
+        self.assertEqual(pick("recorder", tier="strong").tier, "strong")
+
+    def test_ranks_are_tried_in_order(self):
+        got = pick("recorder", blocked=["gemini-3.8-flash-medium"])
+        self.assertEqual(got.model, "gpt-oss-120b-medium")
+
+    def test_without_a_reading_the_first_listed_model_is_used(self):
+        got = pick("verifier", snapshot=None)
+        self.assertEqual(got.model, "gemini-4-neon-high")
+        self.assertIn("quota unknown", got.reason)
+
+    def test_a_model_the_reading_does_not_know_is_still_allowed(self):
+        config = RouterConfig(tiers={"fast": [["mystery-1"]]}, role_tiers={"recorder": "fast"})
+        self.assertEqual(pick("recorder", config=config).model, "mystery-1")
+
+    def test_a_role_without_a_tier_uses_the_balanced_one(self):
+        self.assertEqual(pick("researcher").tier, "balanced")
+
+    def test_everything_exhausted_is_an_error_that_names_the_cause(self):
+        everything = [m for rank in sum(CONFIG.tiers.values(), []) for m in rank]
+        with self.assertRaises(NoModelAvailable):
+            pick("recorder", blocked=everything)
+
+    def test_the_reserve_applies_to_the_five_hour_window_too(self):
+        low_five = parse_usage(USAGE.replace("0.9899", "0.03"))
+        self.assertEqual(pick("verifier", snapshot=low_five).model, "claude-opus-5-5-high")
+
+
+if __name__ == "__main__":
+    unittest.main()

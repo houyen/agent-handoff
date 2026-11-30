@@ -144,3 +144,13 @@ class AgentCliTest(TempDirTestCase):
         self.assertEqual(registry.get("agy").blocks, {})
         self.assertEqual(self.run_cli("agent", "add", "--name", "bad", "--orca-agent", "codex", "--model", "m1",
                                       "--fallback-model", "m1").returncode, 2)
+
+    def test_the_antigravity_preset_fills_the_tiers_and_route_is_refused_for_a_plain_profile(self):
+        self.ok("agent", "add", "--name", "agy", "--orca-agent", "antigravity", "--model", "gemini-3.8-flash-medium",
+                "--preset", "antigravity")
+        agent = self.ok("agent", "list")["agents"][0]
+        self.assertEqual(agent["role_tiers"]["verifier"], "strong")
+        self.assertIn("balanced", agent["model_tiers"])
+        self.ok("agent", "add", "--name", "plain", "--orca-agent", "codex", "--model", "gpt-6-luna")
+        refused = self.run_cli("agent", "route", "--name", "plain")
+        self.assertNotEqual(refused.returncode, 0)

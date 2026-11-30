@@ -23,6 +23,9 @@ from .errors import InvalidInput, NotFound, TransportError
 LAUNCH_MODES = ("new", "terminal")
 _NAME = re.compile(r"^[a-z0-9][a-z0-9_-]{0,39}$")
 # Typed into a shell, so only plain words, paths, flags and key=value are allowed: no quoting, no operators.
+ROLES = ("planner", "researcher", "implementer", "verifier", "recorder")
+_MODEL_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.:-]{0,79}$")
+_WORD = re.compile(r"^[A-Za-z0-9_./=:@,+-]+$")
 _COMMAND = re.compile(r"^[A-Za-z0-9_./=:@,+-]+( [A-Za-z0-9_./=:@,+-]+){0,7}$")
 
 
@@ -47,6 +50,16 @@ class AgentProfile:
     # board when an agent stops on a spent quota or a lost sign-in. `until` is when the agent said it resets, or None
     # when only the user can lift it (`agent unblock`, or replacing the profile).
     blocks: dict = field(default_factory=dict)
+    # Model choice by task. model_tiers: {"strong"|"balanced"|"fast": [[model id, ...], ...]}, each inner list one
+    # rank of models that are equals (the one whose quota group has most room is used). role_tiers: {role: tier}.
+    # Tiers follow the Claude scale (strong ~ Opus, balanced ~ Sonnet, fast ~ Haiku). The reserve is the fraction
+    # of a quota window below which a model group is left alone.
+    model_tiers: dict = field(default_factory=dict)
+    role_tiers: dict = field(default_factory=dict)
+    reserve_weekly: float = 0.10
+    reserve_five_hour: float = 0.10
+    # Command that reads this account's quota, a single word. Default: `agy`, or the first word of launch_command.
+    quota_command: str | None = None
 
     def validate(self) -> None:
         if not _NAME.match(self.name or ""):
@@ -65,6 +78,7 @@ class AgentProfile:
                 raise InvalidInput("fallback_models must be distinct, non-blank model ids that differ from model")
         if not isinstance(self.blocks, dict):
             raise InvalidInput("blocks must be an object")
+        self._validate_tiers()
         if self.effort and not self.model:
             raise InvalidInput("effort requires a model")
         if self.launch_command is not None:
@@ -78,6 +92,33 @@ class AgentProfile:
                 raise InvalidInput("a terminal-launch profile cannot set model or effort")
             if not (self.terminal_title or "").strip():
                 raise InvalidInput("a terminal-launch profile needs terminal_title")
+
+    def _validate_tiers(self) -> None:
+        if not isinstance(self.model_tiers, dict) or not isinstance(self.role_tiers, dict):
+            raise InvalidInput("model_tiers and role_tiers must be objects")
+        if not self.model_tiers:
+            if self.role_tiers:
+                raise InvalidInput("role_tiers need model_tiers")
+            return
+        if self.launch == "terminal" and not self.launch_command:
+            raise InvalidInput("a terminal profile can choose models only if launch_command can start one per model")
+        for tier, ranks in self.model_tiers.items():
+            if tier not in ("strong", "balanced", "fast"):
+                raise InvalidInput("tiers are strong, balanced and fast")
+            if not isinstance(ranks, list) or not ranks:
+                raise InvalidInput(f"tier {tier!r} needs at least one rank of models")
+            for rank in ranks:
+                if (not isinstance(rank, list) or not rank or len(set(rank)) != len(rank)
+                        or any(not isinstance(m, str) or not _MODEL_ID.match(m) for m in rank)):
+                    raise InvalidInput(f"each rank of tier {tier!r} must be distinct model ids")
+        for role, tier in self.role_tiers.items():
+            if role not in ROLES or tier not in self.model_tiers:
+                raise InvalidInput(f"role_tiers {role!r}: {tier!r} must name a role and a tier that has models")
+        for value in (self.reserve_weekly, self.reserve_five_hour):
+            if not isinstance(value, (int, float)) or not 0 <= value < 1:
+                raise InvalidInput("reserve must be a fraction from 0 up to, not including, 1")
+        if self.quota_command is not None and not _WORD.match(self.quota_command):
+            raise InvalidInput("quota_command must be a single plain word")
 
     def to_json(self) -> dict:
         data = asdict(self)
@@ -194,12 +235,11 @@ class AgentRegistry:
         profiles[name] = AgentProfile.from_json({**profiles[name].to_json(), "blocks": blocks})
         self._save(profiles)
 
-    def usable_model(self, name: str, today: date | None = None, now: datetime | None = None) -> tuple[AgentProfile, str | None]:
-        """The profile and the model to start it with, or TransportError.
+    def gate(self, name: str, today: date | None = None, now: datetime | None = None) -> tuple[AgentProfile, dict]:
+        """The profile and the pauses in force on its models, or TransportError.
 
-        Raises unknown_agent, agent_disabled, agent_expired, agent_quota_blocked or agent_auth_blocked. The model is the
-        first of `model` and `fallback_models` that is not paused; None for a profile that sets no model (it reuses
-        a terminal). A pause that carries a reset time ends by itself when that time comes."""
+        Raises unknown_agent, agent_disabled, agent_expired, or agent_quota_blocked / agent_auth_blocked when the
+        whole profile is paused. Pauses on single models are returned for the caller to route around."""
         profile = self._load().get(name)
         if profile is None:
             raise TransportError(f"no agent named {name!r}", code="unknown_agent")
@@ -209,16 +249,17 @@ class AgentRegistry:
             raise TransportError(f"agent {name!r} expired on {profile.expires_on.isoformat()}", code="agent_expired")
         moment = now or _now()
         active = {key: block for key, block in profile.blocks.items() if _in_force(block, moment)}
-        whole = active.get(BLOCK_ALL)
-        if whole is not None:
-            raise _paused(name, [whole])
-        candidates = [profile.model, *profile.fallback_models] if profile.model else []
-        if not candidates:
-            return profile, None
-        free = [m for m in candidates if m not in active]
-        if not free:
-            raise _paused(name, [active[m] for m in candidates])
-        return profile, free[0]
+        if BLOCK_ALL in active:
+            raise _paused(name, [active[BLOCK_ALL]])
+        return profile, active
+
+    def usable_model(self, name: str, today: date | None = None, now: datetime | None = None) -> tuple[AgentProfile, str | None]:
+        """The profile and the model to start it with, or TransportError (see gate).
+
+        The model is the first of `model` and `fallback_models` that is not paused; None for a profile that sets no
+        model (it reuses a terminal). A pause that carries a reset time ends by itself when that time comes."""
+        profile, active = self.gate(name, today=today, now=now)
+        return profile, pick_listed_model(profile, active)
 
     def active_blocks(self, name: str, now: datetime | None = None) -> dict:
         """The pauses in force on a profile, {model or "*": block}. Pauses whose reset time has passed are not listed."""
@@ -232,6 +273,45 @@ class AgentRegistry:
 
 
 BLOCK_ALL = "*"
+
+# Models by tier for an Antigravity account, on the Claude scale. This is an inference, not a measurement: Opus-like
+# for Gemini 4 Neon (newest, offers XHigh) and Carbon (the Orchestrator's planner), Sonnet-like for Argon (the "pro"
+# subagent) and Claude Sonnet, Haiku-like for Gemini 3.8 Flash (the "flash" subagent), Hydrogen (the Orchestrator's
+# executor, used where speed matters) and GPT-OSS. Models in one inner list are equals: the one whose quota group has
+# the most room is used, which spares the scarcer group. Edit the profile to change any of it.
+ANTIGRAVITY_PRESET = {
+    "model_tiers": {
+        "strong": [["gemini-4-neon-high", "claude-opus-5-5-high"], ["gemini-4-carbon-high"]],
+        "balanced": [["gemini-4-argon-medium", "claude-sonnet-5-5-medium"], ["gemini-4-carbon-medium"]],
+        "fast": [["gemini-3.8-flash-medium", "gemini-4-hydrogen-medium"], ["gpt-oss-120b-medium"]],
+    },
+    "role_tiers": {
+        "planner": "strong", "verifier": "strong", "implementer": "balanced", "researcher": "balanced",
+        "recorder": "fast",
+    },
+}
+
+
+def pick_listed_model(profile: AgentProfile, active: dict) -> str | None:
+    """`model`, else the first fallback that is not paused. None when the profile sets no model."""
+    candidates = [profile.model, *profile.fallback_models] if profile.model else []
+    if not candidates:
+        return None
+    free = [m for m in candidates if m not in active]
+    if not free:
+        raise _paused(profile.name, [active[m] for m in candidates])
+    return free[0]
+
+
+def quota_command_of(profile: AgentProfile) -> str | None:
+    """The command that reads this profile's account quota, or None for agents that have no such reading."""
+    if profile.quota_command:
+        return profile.quota_command
+    if profile.orca_agent != "antigravity":
+        return None
+    if profile.launch == "terminal" and profile.launch_command:
+        return profile.launch_command.split()[0]
+    return "agy"
 _RESET_MARGIN = timedelta(seconds=15)
 
 

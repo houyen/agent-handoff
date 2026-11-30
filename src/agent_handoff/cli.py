@@ -68,6 +68,7 @@ def build_parser() -> argparse.ArgumentParser:
     submit.add_argument("--adapter", required=True)
     submit.add_argument("--session", required=True)
     submit.add_argument("--expect", action="append", default=[], help="KEY=VALUE the target must match")
+    submit.add_argument("--tier", choices=("auto", "strong", "balanced", "fast"), help="model tier, for an agent profile that lists models by tier")
     submit.add_argument("--input", action="append", default=[], help="ARTIFACT_ID:VERSION or name:ARTIFACT_NAME")
     submit.add_argument("--decision-revision", type=int)
     submit.add_argument("--producer")
@@ -147,13 +148,18 @@ def build_parser() -> argparse.ArgumentParser:
     add_agent.add_argument("--account", help="label of the login behind this profile; never a secret")
     add_agent.add_argument("--expires-on", help="YYYY-MM-DD, the first day the agent is not usable")
     add_agent.add_argument("--fallback-model", action="append", default=[], help="model to use when the previous one hits its quota (repeatable, in order)")
+    add_agent.add_argument("--preset", choices=("antigravity",), help="list models by tier for this kind of agent")
+    add_agent.add_argument("--quota-command", help="single word that reads this account's quota (default: agy, or the first word of --launch-command)")
     add_agent.add_argument("--note", default="")
     add_agent.add_argument("--replace", action="store_true")
-    for name in ("remove", "enable", "disable", "unblock", "check"):
+    for name in ("remove", "enable", "disable", "unblock", "check", "route"):
         command = agent.add_parser(name)
         command.add_argument("--name", required=True)
         if name == "check":
             command.add_argument("--today", help="YYYY-MM-DD, for testing expiry")
+        if name == "route":
+            command.add_argument("--role", choices=("planner", "researcher", "implementer", "verifier", "recorder"))
+            command.add_argument("--tier", choices=("auto", "strong", "balanced", "fast"))
         if name == "unblock":
             command.add_argument("--model", help="lift the pause on this model only (default: every pause on the profile)")
     return parser
@@ -162,7 +168,7 @@ def build_parser() -> argparse.ArgumentParser:
 def _run_agent(args: argparse.Namespace) -> dict:
     from datetime import date
 
-    from .agents import AgentProfile, AgentRegistry
+    from .agents import ANTIGRAVITY_PRESET, AgentProfile, AgentRegistry
 
     registry = AgentRegistry(Path(args.home).expanduser() / "agents.json")
     if args.action == "list":
@@ -170,7 +176,8 @@ def _run_agent(args: argparse.Namespace) -> dict:
     if args.action == "add":
         profile = AgentProfile.from_json({
             "name": args.name, "orca_agent": args.orca_agent, "launch": args.launch, "model": args.model,
-            "effort": args.effort, "terminal_title": args.terminal_title, "launch_command": args.launch_command, "account": args.account, "fallback_models": args.fallback_model,
+            "effort": args.effort, "terminal_title": args.terminal_title, "launch_command": args.launch_command, "account": args.account, "fallback_models": args.fallback_model, "quota_command": args.quota_command,
+            **(ANTIGRAVITY_PRESET if args.preset == "antigravity" else {}),
             "expires_on": args.expires_on, "note": args.note,
         })
         registry.add(profile, replace=args.replace)
@@ -181,6 +188,11 @@ def _run_agent(args: argparse.Namespace) -> dict:
     if args.action in ("enable", "disable"):
         registry.set_enabled(args.name, args.action == "enable")
         return registry.get(args.name).to_json()
+    if args.action == "route":
+        from .orca_cli import OrcaCli
+        from .orca_worker_transport import OrcaWorkerTransport
+
+        return OrcaWorkerTransport(OrcaCli(), registry).preview(args.name, args.role, args.tier)
     if args.action == "unblock":
         registry.clear_blocked(args.name, model=args.model)
         return registry.get(args.name).to_json()
@@ -274,6 +286,7 @@ def _run_serve(args: argparse.Namespace) -> dict:
     import signal
     import threading
 
+    from .agent_quota import QuotaReader
     from .agents import AgentRegistry
     from .service import AgentHandoffService, orca_targets_provider
 
@@ -281,8 +294,9 @@ def _run_serve(args: argparse.Namespace) -> dict:
         return _make_dispatcher(board, args.home)
 
     registry = AgentRegistry(Path(args.home).expanduser() / "agents.json")
+    quota = QuotaReader()
     service = AgentHandoffService(
-        Path(args.home).expanduser(), port=args.port, targets_provider=orca_targets_provider(registry), agent_registry=registry,
+        Path(args.home).expanduser(), port=args.port, targets_provider=orca_targets_provider(registry, quota=quota), agent_registry=registry,
         dispatcher_factory=make_dispatcher, auto_dispatch=not args.no_dispatch,
         collect_interval=0.0 if args.no_dispatch else 15.0,
     )
@@ -338,6 +352,8 @@ def run(argv: list[str]) -> dict:
             target = {"adapter": args.adapter, "session_ref": args.session}
             if args.expect:
                 target["expect"] = _parse_pairs(args.expect)
+            if args.tier:
+                target["tier"] = args.tier
             return board.submit_intent(
                 args.task, args.step, target, inputs=_parse_inputs(args.input),
                 decision_revision=args.decision_revision, producer_intent=args.producer,

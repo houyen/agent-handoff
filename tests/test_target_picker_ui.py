@@ -14,6 +14,10 @@ __FUNCS__
 const profile = { adapter: 'orca-orchestration', session_ref: 'agy', kind: 'profile', label: 'agy · antigravity', usable: true, note: '' };
 const paused = { ...profile, usable: false, note: 'paused after hitting a usage limit' };
 const fallback = { ...profile, name: 'agy', paused: true, note: 'paused: m1; this send will use m2' };
+const tiered = { ...profile, tiers: true, quota: [
+  { name: 'Gemini Models', weekly: 97, five_hour: 99, five_hour_resets: '2026-11-30T13:46:28+00:00' },
+  { name: 'Claude and GPT models', weekly: 48, five_hour: 96 }] };
+const blind = { ...profile, tiers: true, quota: [] };
 const terminal = { adapter: 'orca-terminal', session_ref: 'term_1', label: 'codex · repo · x', agent: 'codex', worktree_label: 'repo', expect: { agent: 'codex' } };
 process.stdout.write(JSON.stringify({
   profileText: targetOptionText(profile),
@@ -22,6 +26,14 @@ process.stdout.write(JSON.stringify({
   usableDisabled: targetUnavailable(profile),
   fallbackText: targetOptionText(fallback),
   pausedNames: pausedTargets([profile, fallback, paused, terminal]).map((t) => t.name),
+  quotaLines: quotaLines(tiered),
+  blindLines: quotaLines(blind),
+  plainLines: quotaLines(profile),
+  tieredTarget: dispatchTarget(tiered, 'head', 'strong'),
+  plainTarget: dispatchTarget(profile, 'head', 'strong'),
+  tiers: TIER_CHOICES.map((c) => c[0]),
+  choiceText: modelChoiceText({ model_choice: { model: 'm', reason: 'm: Gemini Models has 97% left' } }),
+  noChoice: modelChoiceText({ model_choice: null }),
   terminalText: targetOptionText(terminal),
   terminalDisabled: targetUnavailable(terminal),
   profileTarget: dispatchTarget(profile, 'head'),
@@ -45,6 +57,7 @@ class TargetPickerSourceTest(unittest.TestCase):
             self.assertIn(mode, source)
         self.assertIn("decision-isolation", source)
         self.assertIn("/unblock", source)
+        self.assertIn("decision-tier", source)
         self.assertNotRegex(source, r"isolated:")  # the browser never builds the target string itself
         for pattern in (r"innerHTML", r"outerHTML", r"insertAdjacentHTML", r"document\.write", r"\beval\s*\("):
             self.assertIsNone(re.search(pattern, source), pattern)
@@ -75,6 +88,22 @@ class TargetPickerBehaviourTest(unittest.TestCase):
     def test_a_profile_running_on_its_fallback_model_says_so_in_the_list(self):
         self.assertIn("this send will use m2", self.out["fallbackText"])
         self.assertEqual(self.out["pausedNames"], ["agy"])
+
+    def test_quota_is_shown_per_group_and_an_unreadable_one_says_so(self):
+        lines = self.out["quotaLines"]
+        self.assertIn("Gemini Models: week 97% · 5h 99%", lines[0])
+        self.assertIn("Claude and GPT models: week 48% · 5h 96%", lines[1])
+        self.assertIn("not readable", self.out["blindLines"][0])
+        self.assertEqual(self.out["plainLines"], [])  # a profile without tiers has nothing to route by
+
+    def test_a_tiered_profile_sends_its_tier_and_a_plain_one_does_not(self):
+        self.assertEqual(self.out["tieredTarget"], {"adapter": "orca-orchestration", "session_ref": "agy", "isolation": "head", "tier": "strong"})
+        self.assertNotIn("tier", self.out["plainTarget"])
+        self.assertEqual(self.out["tiers"], ["auto", "strong", "balanced", "fast"])
+
+    def test_the_card_says_which_model_ran_and_why(self):
+        self.assertEqual(self.out["choiceText"], "Model: m: Gemini Models has 97% left")
+        self.assertIsNone(self.out["noChoice"])
 
     def test_terminal_targets_look_and_behave_as_before(self):
         self.assertEqual(self.out["terminalText"], "codex · repo · x · codex · repo")

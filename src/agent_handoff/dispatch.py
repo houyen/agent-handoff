@@ -152,8 +152,14 @@ class Dispatcher:
             send_ref = f"{profile}@path:{row['path']}"
 
         text = self.prompt_builder(view)
+        # The step's role and the tier chosen on the card, for a transport that picks the model itself. It writes
+        # its choice and the reason back into `hints`.
+        hints = None
+        if getattr(transport, "accepts_hints", False):
+            hints = {"role": self.board.attempt_step_role(attempt_id), "tier": target.get("tier")}
         try:
-            receipt = transport.send(send_ref, text, view["request_id"])
+            receipt = (transport.send(send_ref, text, view["request_id"], hints=hints) if hints is not None
+                       else transport.send(send_ref, text, view["request_id"]))
         except AmbiguousSend:
             return self.board.transition_attempt(
                 attempt_id, "unknown_sent", {"delivery": "unknown", "request_id": view["request_id"]}
@@ -163,6 +169,8 @@ class Dispatcher:
 
         to_state = _state_for(receipt)
         evidence = _receipt_evidence(receipt, via="send")
+        if hints and hints.get("choice"):
+            evidence["model_choice"] = hints["choice"]
         if to_state == "failed":
             evidence["delivered"] = "no"
         return self.board.transition_attempt(attempt_id, to_state, evidence)
