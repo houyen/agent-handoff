@@ -243,6 +243,11 @@ function renderWorktree(attempt) {
     if (worktree.note) lines.push(String(worktree.note));
   } else if (worktree.state === 'removed') lines.push('Working copy removed after its changes were saved.');
   if (worktree.base === 'working_tree' && worktree.state !== 'removed') lines.push("Started from the repository's uncommitted working state.");
+  const leftOut = Array.isArray(worktree.left_out) ? worktree.left_out : [];
+  if (leftOut.length && worktree.state !== 'removed') {
+    const shown = leftOut.slice(0, 5).map(String).join(', ');
+    lines.push(`Not copied because they look like secrets: ${shown}${leftOut.length > 5 ? ` and ${leftOut.length - 5} more` : ''}`);
+  }
   const block = h('div', { className: 'worktree' }, lines.map((line) => h('p', { className: 'note', text: line })));
   if (worktree.can_remove === true) {
     const button = h('button', { type: 'button', text: 'Remove working copy', onclick: () => removeWorktree(attempt.attempt_id, button) });

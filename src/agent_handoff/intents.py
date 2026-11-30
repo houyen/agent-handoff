@@ -428,6 +428,12 @@ def stall_info(conn: sqlite3.Connection, attempt_id: str, attempt_state: str) ->
             "cause": mark.get("cause"), "excerpt": mark.get("excerpt")}
 
 
+def _left_out(conn: sqlite3.Connection, attempt_id: str) -> list[str]:
+    """Untracked files the board kept out of the agent's copy because they looked like secrets (paths only)."""
+    row = conn.execute("SELECT value FROM settings WHERE key = ?", (f"leftout:{attempt_id}",)).fetchone()
+    return json.loads(row["value"]) if row else []
+
+
 def worktree_info(conn: sqlite3.Connection, attempt_id: str, attempt_state: str) -> dict | None:
     """The attempt's own working copy as the user sees it (no absolute path), or None when it has none."""
     row = conn.execute(
@@ -441,6 +447,7 @@ def worktree_info(conn: sqlite3.Connection, attempt_id: str, attempt_state: str)
         # Removal needs the changes saved first and the attempt finished.
         "can_remove": row["state"] in ("captured", "kept") and attempt_state in ("succeeded", "failed", "cancelled"),
         "diff_artifact_id": row["diff_artifact_id"], "note": row["note"], "base": row["base_mode"],
+        "left_out": _left_out(conn, attempt_id),
     }
 
 

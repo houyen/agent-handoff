@@ -15,6 +15,7 @@ Policy (see the per-attempt worktree section of docs/agent-coordination-orca-orc
 from __future__ import annotations
 
 import hashlib
+import json
 import re
 from pathlib import Path
 
@@ -23,6 +24,7 @@ from . import intents
 from .board import Board
 from .errors import BoardError, NotFound, TransportError
 from .orca_cli import OrcaCli
+from .store import utc_now
 from typing import Callable, NamedTuple
 
 from .worktree_git import (
@@ -34,6 +36,7 @@ WORKING_TREE_PREFIX = "isolated-wt:"
 DEFAULT_MAX_SNAPSHOT_BYTES = 20_000_000
 TERMINAL_ATTEMPT_STATES = ("succeeded", "failed", "cancelled")
 DEFAULT_MAX_PATCH_BYTES = 5_000_000
+LEFT_OUT_LIMIT = 50
 
 
 class WorktreeChanged(BoardError):
@@ -143,22 +146,33 @@ class WorktreeManager:
             raise TransportError(f"cannot read the repository: {error}", code="worktree_git_failed") from error
         name = worktree_name(self._namespace, attempt_id)
         found = self._host.find(name)  # a crash after create and before register leaves one behind
+        left_out: list[str] = []
         if found is not None:
             start = found.get("head") or head  # recovery: the worktree's own starting commit is the base
         elif base == "working_tree":
-            start = self._snapshot_commit(repo, head, attempt_id)
+            start = self._snapshot_commit(repo, head, attempt_id, left_out)
         else:
             start = head
         worktree = found if found is not None else self._host.create(name, str(repo.resolve()), start)
         with self._board.store.transaction() as txn:
-            return store.register(
+            row = store.register(
                 txn, attempt_id, name, worktree["path"], worktree.get("branch"), str(repo.resolve()), start, base,
             )
+            if left_out:
+                # Paths only, never content. Shown on the card so the user knows what the agent could not see.
+                txn.execute(
+                    "INSERT INTO settings (key, value, updated_at) VALUES (?, ?, ?)"
+                    " ON CONFLICT (key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
+                    (f"leftout:{attempt_id}", json.dumps(left_out[:LEFT_OUT_LIMIT]), utc_now()),
+                )
+            return row
 
-    def _snapshot_commit(self, repo: Path, head: str, attempt_id: str) -> str:
-        """HEAD itself when nothing is uncommitted, else an unreferenced commit holding the working state."""
+    def _snapshot_commit(self, repo: Path, head: str, attempt_id: str, left_out: list[str]) -> str:
+        """HEAD itself when nothing is uncommitted, else an unreferenced commit holding the working state.
+
+        Untracked files that look like secrets are left out of the copy and their paths added to `left_out`."""
         try:
-            tree = snapshot_tree(repo)
+            tree = snapshot_tree(repo, left_out=left_out)
             changes = diff_between(repo, head, tree, self._max_snapshot_bytes)
             if not changes:
                 return head

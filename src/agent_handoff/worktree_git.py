@@ -5,6 +5,8 @@ import subprocess
 import tempfile
 from pathlib import Path
 
+from .copy_guard import secret_reason
+
 
 class GitError(Exception):
     """Git could not read or capture the requested checkout."""
@@ -43,7 +45,11 @@ def head_commit(worktree) -> str:
     return _resolve(worktree, "HEAD", "commit")
 
 
-def snapshot_tree(worktree) -> str:
+def snapshot_tree(worktree, left_out: list | None = None) -> str:
+    """Capture the whole working state as a git tree.
+
+    Pass a list as `left_out` to leave untracked files that look like secrets out of the tree; their paths are
+    appended to it. Leave it None to capture everything, as the agent's own worktree must be."""
     root = Path(os.fsdecode(_git(worktree, "rev-parse", "--show-toplevel")[:-1])).resolve()
     temp_parent = Path(tempfile.gettempdir()).resolve()
     if temp_parent.is_relative_to(root):
@@ -56,7 +62,15 @@ def snapshot_tree(worktree) -> str:
         with tempfile.TemporaryDirectory(dir=temp_parent) as folder:
             index = Path(folder) / "index"
             _git(root, "update-index", "-z", "--index-info", index=index, data=entries)
+            skipped = []
+            if left_out is not None:
+                untracked = _git(root, "ls-files", "--others", "--exclude-standard", "-z").split(b"\0")
+                skipped = [p for p in (os.fsdecode(u) for u in untracked if u) if secret_reason(root, p)]
             _git(root, "add", "--all", "--", ".", index=index)
+            if skipped:
+                _git(root, "update-index", "--force-remove", "-z", "--stdin", index=index,
+                     data=b"".join(os.fsencode(p) + b"\0" for p in skipped))
+                left_out.extend(sorted(skipped))
             return _git(root, "write-tree", index=index).strip().decode("ascii")
     except OSError as exc:
         raise GitError(f"Cannot create snapshot for {root}: {exc}") from exc
