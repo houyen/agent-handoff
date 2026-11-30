@@ -33,9 +33,9 @@ class SessionListTest(TempDirTestCase):
         self.assertIsNone(listed["b"]["task_id"])
 
     def test_the_worktree_is_shown_by_name_and_never_as_a_path(self):
-        (entry,) = list_sessions(self.board, [row("a", path="/Users/someone/work/book-17")])
+        (entry,) = list_sessions(self.board, [row("a", path="/work/checkouts/book-17")])
         self.assertEqual(entry["worktree_label"], "book-17")
-        self.assertNotIn("/Users", str(entry))
+        self.assertNotIn("/work", str(entry))
 
     def test_terminals_the_board_started_itself_are_left_out(self):
         listed = list_sessions(self.board, [row("a"), row("b")], hide={"b"})
