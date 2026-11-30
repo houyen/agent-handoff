@@ -29,6 +29,7 @@ from urllib.parse import parse_qs, urlparse
 from . import views
 from .blobs import verify_blob
 from .board import Board
+from .agents import is_pool_ref
 from .errors import (
     ArtifactMissing,
     BoardError,
@@ -295,7 +296,13 @@ class AgentHandoffService:
             "expect": {"agent": profile},
         }
         tier = target.get("tier")
-        lists_tiers = self._agent_registry is not None and self._agent_registry.get(profile).model_tiers
+        if is_pool_ref(profile):
+            members = self._agent_registry.pool_members(profile[len("pool:"):]) if self._agent_registry else []
+            if not members:
+                raise InvalidInput(f"no agent profile belongs to {profile!r}")
+            lists_tiers = any(m.model_tiers for m in members)
+        else:
+            lists_tiers = self._agent_registry is not None and self._agent_registry.get(profile).model_tiers
         if tier is None and lists_tiers:
             tier = "auto"  # a profile that lists models by tier is always routed, unless the card says otherwise
         if tier is not None:
@@ -537,7 +544,32 @@ def profile_targets(registry, quota=None) -> list[dict]:
             "label": f"{profile.name} · {detail}", "agent": profile.orca_agent, "worktree_label": "new session",
             "model": model, "usable": usable, "paused": bool(paused), "note": note, "expect": {"agent": profile.name},
         })
+    for pool in sorted({p.pool for p in registry.list() if p.pool}):
+        targets.append(_pool_target(registry, pool, quota))
     return targets
+
+
+def _pool_target(registry, pool: str, reader) -> dict:
+    """One target standing for every account of a pool; the account is chosen when the work is sent."""
+    from .errors import TransportError
+
+    members = [m for m in registry.pool_members(pool) if m.model_tiers]
+    usable = []
+    for member in members:
+        try:
+            registry.gate(member.name)
+            usable.append(member)
+        except TransportError:
+            continue
+    quota = [{**g, "name": f"{member.name} · {g['name']}"} for member in members for g in _quota_summary(member, reader)]
+    ref = f"pool:{pool}"
+    return {
+        "adapter": "orca-orchestration", "session_ref": ref, "kind": "profile", "name": ref, "tiers": True,
+        "quota": quota, "label": f"{pool} · best account for the task ({', '.join(m.name for m in members)})",
+        "agent": members[0].orca_agent if members else "", "worktree_label": "new session", "model": None,
+        "usable": bool(usable), "paused": False,
+        "note": "" if usable else "no account of this pool can be used right now", "expect": {"agent": ref},
+    }
 
 
 def _quota_summary(profile, reader) -> list[dict]:

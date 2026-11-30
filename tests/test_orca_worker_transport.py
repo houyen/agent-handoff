@@ -91,7 +91,7 @@ class WorkerTransportTest(TempDirTestCase):
         receipt = self.transport.send("codex-main", "do it", "r1")
         self.assertEqual(receipt.accepted, Tri.YES)
         self.assertEqual(receipt.started, Tri.UNKNOWN)
-        self.assertEqual(set(receipt.ref), {"run_id", "task_id", "dispatch_id", "model"})
+        self.assertEqual(set(receipt.ref), {"run_id", "task_id", "dispatch_id", "model", "profile"})
         self.assertEqual(receipt.ref["model"], "gpt-6-luna")  # the model that ran, read back from the host record
 
     def test_expired_disabled_and_unknown_agents_get_their_own_error_and_receive_nothing(self):

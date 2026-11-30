@@ -60,6 +60,9 @@ class AgentProfile:
     reserve_five_hour: float = 0.10
     # Command that reads this account's quota, a single word. Default: `agy`, or the first word of launch_command.
     quota_command: str | None = None
+    # Profiles that share a pool are interchangeable accounts of one agent: a send to "pool:<name>" runs on the
+    # one that has the most room for the task. Pool members must list their models by tier.
+    pool: str | None = None
 
     def validate(self) -> None:
         if not _NAME.match(self.name or ""):
@@ -78,6 +81,8 @@ class AgentProfile:
                 raise InvalidInput("fallback_models must be distinct, non-blank model ids that differ from model")
         if not isinstance(self.blocks, dict):
             raise InvalidInput("blocks must be an object")
+        if self.pool is not None and not _NAME.match(self.pool):
+            raise InvalidInput("pool must be 1-40 chars of a-z, 0-9, '_' or '-'")
         self._validate_tiers()
         if self.effort and not self.model:
             raise InvalidInput("effort requires a model")
@@ -261,6 +266,10 @@ class AgentRegistry:
         profile, active = self.gate(name, today=today, now=now)
         return profile, pick_listed_model(profile, active)
 
+    def pool_members(self, pool: str) -> list[AgentProfile]:
+        """The profiles of a pool, by name. Each is checked for use on its own at send time."""
+        return [p for p in self.list() if p.pool == pool]
+
     def active_blocks(self, name: str, now: datetime | None = None) -> dict:
         """The pauses in force on a profile, {model or "*": block}. Pauses whose reset time has passed are not listed."""
         profile = self.get(name)
@@ -273,6 +282,11 @@ class AgentRegistry:
 
 
 BLOCK_ALL = "*"
+POOL_PREFIX = "pool:"
+
+
+def is_pool_ref(name: str) -> bool:
+    return name.startswith(POOL_PREFIX)
 
 # Models by tier for an Antigravity account, on the Claude scale. This is an inference, not a measurement: Opus-like
 # for Gemini 4 Neon (newest, offers XHigh) and Carbon (the Orchestrator's planner), Sonnet-like for Argon (the "pro"

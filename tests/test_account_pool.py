@@ -1,0 +1,222 @@
+import json
+from datetime import datetime, timezone
+
+from orchestration_fake import FakeOrchestration
+from support import TempDirTestCase, make_git_repo
+from test_agent_quota import MODELS
+from test_model_routing import MODELS_ALL, ROLE_TIERS, TIERS, USAGE_ALL
+from test_orca_worker_transport import FakeClock
+from test_board_actions import ServiceCase
+
+from agent_handoff.agent_quota import QuotaReader
+from agent_handoff.agents import AgentProfile, AgentRegistry
+from agent_handoff.board import Board
+from agent_handoff.dispatch import Dispatcher
+from agent_handoff.errors import InvalidInput, TransportError
+from agent_handoff.orca_cli import OrcaCli
+from agent_handoff.orca_worker_transport import OrcaWorkerTransport
+from agent_handoff.service import AgentHandoffService, profile_targets
+
+POOL = "pool:antigravity"
+# agy: Claude and GPT at 48% a week. agy2: everything nearly full.
+USAGE_AGY = USAGE_ALL
+USAGE_AGY2 = (USAGE_ALL.replace("0.4828", "1.0").replace("0.9657", "1.0").replace("0.971", "0.99")
+              .replace("0.9899", "1.0"))
+
+
+class ByCommand:
+    """A fake `agy` that answers per account command, like the real wrappers do."""
+
+    def __init__(self, usage_by_command):
+        self.usage_by_command, self.calls = usage_by_command, []
+
+    def __call__(self, argv, timeout_s):
+        self.calls.append(argv)
+        if "/usage" in argv:
+            if argv[0] not in self.usage_by_command:
+                raise OSError("no such command")
+            return 0, self.usage_by_command[argv[0]]
+        return 0, MODELS_ALL
+
+
+class PoolBase(TempDirTestCase):
+    def setUp(self):
+        super().setUp()
+        self.registry = AgentRegistry(self.tmp / "agents.json")
+        self.registry.add(AgentProfile(name="agy", orca_agent="antigravity", model="gemini-3.8-flash-high", pool="antigravity",
+                                       model_tiers=TIERS, role_tiers=ROLE_TIERS))
+        self.registry.add(AgentProfile(name="agy2", orca_agent="antigravity", launch="terminal", terminal_title="agy2",
+                                       launch_command="agy2", pool="antigravity", model_tiers=TIERS, role_tiers=ROLE_TIERS))
+        self.orca = FakeOrchestration()
+        self.orca.rewrite_titles_to = "agy2"
+        self.agy = ByCommand({"agy": USAGE_AGY, "agy2": USAGE_AGY2})
+        self.build()
+
+    def build(self):
+        clock = FakeClock()
+        self.transport = OrcaWorkerTransport(
+            OrcaCli(binary="/fake/orca", runner=self.orca), self.registry, namespace="ns",
+            sleep=clock.sleep, monotonic=clock.monotonic,
+            quota=QuotaReader(self.agy, clock=lambda: datetime(2026, 11, 30, 9, 0, tzinfo=timezone.utc)))
+
+    def send(self, request="r1", ref=POOL, **hints):
+        hints = dict(hints)
+        return self.transport.send(ref, "do it", request, hints=hints), hints
+
+
+class PoolSelectionTest(PoolBase):
+    def test_the_account_with_more_room_in_the_group_the_task_needs_is_chosen(self):
+        receipt, hints = self.send(role="verifier", tier="auto")
+        self.assertEqual(hints["choice"]["profile"], "agy2")  # agy has Claude at 48%; agy2 has it full
+        self.assertEqual(hints["choice"]["model"], "claude-opus-5-5-high")
+        self.assertEqual(receipt.ref["profile"], "agy2")
+
+    def test_a_cheap_task_goes_where_the_gemini_group_has_more_room(self):
+        _, hints = self.send(role="recorder", tier="auto")
+        self.assertEqual(hints["choice"]["profile"], "agy2")  # 99% against 97%
+        self.assertEqual(hints["choice"]["model"], "gemini-3.8-flash-medium")
+
+    def test_an_account_that_is_paused_as_a_whole_is_skipped(self):
+        self.registry.block("agy2", "auth")
+        _, hints = self.send(role="verifier", tier="auto")
+        self.assertEqual(hints["choice"]["profile"], "agy")
+
+    def test_an_account_whose_group_is_spent_gives_way_to_the_other(self):
+        self.agy = ByCommand({"agy": USAGE_AGY, "agy2": USAGE_AGY2.replace("0.99", "0.02", 1)})
+        self.build()
+        # agy2's Gemini group is spent but its Claude group is full: it still serves a task that fits Claude.
+        _, hints = self.send(role="verifier", tier="auto")
+        self.assertEqual(hints["choice"]["profile"], "agy2")
+        self.assertEqual(hints["choice"]["model"], "claude-opus-5-5-high")
+
+    def test_an_account_that_would_have_to_downgrade_loses_to_one_that_does_not(self):
+        self.registry.block("agy2", "quota", model="gemini-4-neon-high")
+        self.registry.block("agy2", "quota", model="claude-opus-5-5-high")
+        _, hints = self.send(role="verifier", tier="auto")
+        self.assertEqual(hints["choice"]["profile"], "agy")
+        self.assertFalse(hints["choice"]["downgraded"])
+
+    def test_without_a_reading_the_first_account_in_the_pool_is_used(self):
+        self.agy = ByCommand({})
+        self.build()
+        _, hints = self.send(role="verifier", tier="auto")
+        self.assertEqual(hints["choice"]["profile"], "agy")
+        self.assertIn("quota unknown", hints["choice"]["reason"])
+
+    def test_an_explicit_tier_is_kept_and_a_missing_tier_means_auto(self):
+        _, hints = self.send(request="a", role="verifier", tier="fast")
+        self.assertEqual(hints["choice"]["tier"], "fast")
+        _, hints = self.send(request="b", role="verifier", tier=None)
+        self.assertEqual(hints["choice"]["tier"], "strong")
+
+    def test_no_usable_account_is_a_clear_error_and_starts_nothing(self):
+        self.registry.block("agy", "auth")
+        self.registry.block("agy2", "auth")
+        with self.assertRaises(TransportError) as raised:
+            self.send(role="verifier", tier="auto")
+        self.assertEqual(raised.exception.code, "no_model_available")
+        self.assertEqual(self.orca.start_calls(), [])
+
+    def test_the_agent_check_sees_the_pool_as_an_antigravity_agent_that_is_live_while_any_account_is(self):
+        info = self.transport.describe(POOL)
+        self.assertTrue(info.live)
+        self.assertEqual(info.attributes["agent"], POOL)
+        self.registry.block("agy", "auth")
+        self.registry.block("agy2", "auth")
+        self.assertFalse(self.transport.describe(POOL).live)
+        self.assertFalse(self.transport.describe("pool:nothing").live)
+
+
+class PoolReplayTest(PoolBase):
+    def test_a_replay_reports_the_same_receipt_without_choosing_again(self):
+        first, _ = self.send(role="verifier", tier="auto")
+        self.registry.block("agy2", "auth")  # would now route to agy
+        reads = len([c for c in self.agy.calls if "/usage" in c])
+        replay, _ = self.send(role="verifier", tier="auto")
+        self.assertEqual(first, replay)
+        self.assertEqual(len(self.orca.start_calls()), 1)
+        self.assertEqual(len([c for c in self.agy.calls if "/usage" in c]), reads)
+
+    def test_reconcile_reports_the_same_receipt(self):
+        first, _ = self.send(role="verifier", tier="auto")
+        got = self.transport.reconcile(POOL, "r1")
+        self.assertEqual(got.receipt, first)
+
+    def test_a_stop_pauses_the_model_of_the_account_that_ran_not_the_pool(self):
+        receipt, _ = self.send(role="verifier", tier="auto")
+        dispatch = receipt.ref["dispatch_id"]
+        self.orca.set_tail(dispatch, ["Third-party quota reached. Resets in 10m"])
+        found = self.transport.diagnose_stop(POOL, receipt.ref)
+        self.assertEqual(found["cause"], "quota")
+        self.assertIn("claude-opus-5-5-high", self.registry.get("agy2").blocks)
+        self.assertEqual(self.registry.get("agy").blocks, {})
+
+
+class PoolRegistryTest(TempDirTestCase):
+    def test_pool_names_are_plain_words_and_members_are_listed_in_order(self):
+        registry = AgentRegistry(self.tmp / "agents.json")
+        for name in ("b", "a"):
+            registry.add(AgentProfile(name=name, orca_agent="codex", model="m", pool="p"))
+        registry.add(AgentProfile(name="c", orca_agent="codex", model="m"))
+        self.assertEqual([p.name for p in registry.pool_members("p")], ["a", "b"])
+        for bad in ("pool:x", "A B", ""):
+            with self.assertRaises(InvalidInput):
+                registry.add(AgentProfile(name="d", orca_agent="codex", model="m", pool=bad), replace=True)
+
+
+class PoolOnTheCardTest(ServiceCase):
+    def setUp(self):
+        TempDirTestCase.setUp(self)
+        self.registry = AgentRegistry(self.tmp / "agents.json")
+        for name, kw in (("agy", {}), ("agy2", {"launch": "terminal", "terminal_title": "agy2", "launch_command": "agy2"})):
+            self.registry.add(AgentProfile(
+                name=name, orca_agent="antigravity", pool="antigravity", model_tiers=TIERS, role_tiers=ROLE_TIERS,
+                **({"model": "gemini-3.8-flash-high"} if not kw else kw)))
+        self.orca = FakeOrchestration()
+        self.orca.rewrite_titles_to = "agy2"
+        reader = QuotaReader(ByCommand({"agy": USAGE_AGY, "agy2": USAGE_AGY2}))
+        transport = OrcaWorkerTransport(OrcaCli(binary="/fake/orca", runner=self.orca), self.registry,
+                                        namespace="ns", quota=reader)
+        self.service = AgentHandoffService(
+            self.home,
+            dispatcher_factory=lambda board: Dispatcher(board, {"orca-orchestration": transport}, worker_id="svc"),
+            targets_provider=lambda: {"available": True, "note": "",
+                                      "targets": profile_targets(self.registry, quota=reader)},
+            agent_registry=self.registry,
+        )
+        self.service.start()
+        self.addCleanup(self.service.stop)
+        self.seed = Board(self.home)
+        self.addCleanup(self.seed.close)
+        self.repo_a = make_git_repo(self.tmp, "book-a")
+        self.token = self.service.user_token
+        self.task = self.seed.create_task(self.repo_a, "BOOK-1")["task_id"]
+        self.step = self.seed.add_step(self.task, "check it", "verifier")["step_id"]
+
+    def dispatch(self, session_ref, **extra):
+        body = {"text": "go", "step_id": self.step, "event_id": f"e-{session_ref}-{extra}",
+                "target": {"adapter": "orca-orchestration", "session_ref": session_ref, "isolation": "none", **extra}}
+        self.result("POST", f"/api/tasks/{self.task}/dispatch", body)
+        self.result("POST", "/api/dispatch/run", {})
+        return self.result("GET", f"/api/tasks/{self.task}")["steps"][0]["intent"]["attempts"][-1]
+
+    def test_the_target_list_offers_the_pool_with_every_accounts_quota(self):
+        targets = {t["session_ref"]: t for t in self.result("GET", "/api/targets")["targets"]}
+        pool = targets[POOL]
+        self.assertTrue(pool["usable"] and pool["tiers"])
+        self.assertEqual(pool["kind"], "profile")
+        names = [g["name"] for g in pool["quota"]]
+        self.assertIn("agy · Gemini Models", names)
+        self.assertIn("agy2 · Claude and GPT models", names)
+
+    def test_choosing_the_pool_runs_on_the_best_account_and_the_card_says_which(self):
+        attempt = self.dispatch(POOL, tier="auto")
+        self.assertEqual(attempt["target"]["session_ref"].split("@")[0], POOL)
+        self.assertEqual(attempt["model_choice"]["profile"], "agy2")
+        self.assertIn("agy2", attempt["model_choice"]["reason"])
+
+    def test_the_pool_defaults_to_auto_and_an_empty_pool_is_refused(self):
+        self.assertEqual(self.dispatch(POOL)["target"]["tier"], "auto")
+        body = {"text": "go", "step_id": self.step, "event_id": "empty",
+                "target": {"adapter": "orca-orchestration", "session_ref": "pool:nothing", "isolation": "none"}}
+        self.assertEqual(self.error_code("POST", f"/api/tasks/{self.task}/dispatch", body, status=400), "invalid_input")

@@ -24,7 +24,7 @@ from dataclasses import replace
 from datetime import datetime, timezone
 
 from .agent_quota import ModelCatalog, QuotaReader, window_left
-from .agents import AgentProfile, AgentRegistry, pick_listed_model, quota_command_of, reset_time
+from .agents import AgentProfile, AgentRegistry, is_pool_ref, pick_listed_model, quota_command_of, reset_time
 from .model_router import NoModelAvailable, RouterConfig, choose_model
 from .errors import BoardError, TransportError
 from .orca_cli import OrcaCli
@@ -96,6 +96,8 @@ class OrcaWorkerTransport:
 
     def describe(self, session_ref: str) -> TargetInfo:
         name, worktree = split_ref(session_ref)
+        if is_pool_ref(name):
+            return self._describe_pool(session_ref, name, worktree)
         try:
             profile = self._registry.require_usable(name)
         except TransportError as error:
@@ -111,6 +113,23 @@ class OrcaWorkerTransport:
                 return TargetInfo(session_ref, kind, live=False, attributes=attributes)
             # With a launch_command a missing terminal is created on send, so the target counts as available.
         return TargetInfo(session_ref, kind, live=True, attributes=attributes)
+
+    def _describe_pool(self, session_ref: str, pool_ref: str, worktree: str) -> TargetInfo:
+        """A pool is available while any of its accounts can be used. The account is chosen at send time."""
+        usable = []
+        for member in self._registry.pool_members(pool_ref[len("pool:"):]):
+            try:
+                profile, _ = self._registry.gate(member.name)
+            except TransportError:
+                continue
+            if profile.model_tiers:
+                usable.append(profile)
+        if not usable:
+            code = "agent_unavailable" if self._registry.pool_members(pool_ref[len("pool:"):]) else "unknown_agent"
+            return TargetInfo(session_ref, TargetKind.UNKNOWN, live=False, attributes={"unavailable_code": code})
+        kind = KIND_BY_ORCA_AGENT.get(usable[0].orca_agent, TargetKind.UNKNOWN)
+        return TargetInfo(session_ref, kind, live=True, attributes={
+            "agent": pool_ref, "orca_agent": usable[0].orca_agent, "worktree": worktree, "launch": "pool"})
 
     def _find_terminal(self, profile: AgentProfile, worktree: str, lane_key: str | None = None) -> str | None:
         """The one live terminal with the profile's title, running its agent, in the wanted worktree, else None.
@@ -173,17 +192,26 @@ class OrcaWorkerTransport:
         """Start the worker. `hints` carries the step's role and the user's tier; the model chosen from them, and why,
         is written back into `hints["choice"]` for the caller to record."""
         name, worktree = split_ref(session_ref)
-        profile, active = self._registry.gate(name)  # raises unknown_agent, agent_disabled, agent_expired or a pause
-        if profile.orca_agent not in KIND_BY_ORCA_AGENT:
-            raise TransportError("target is not a recognized agent", code="unsupported_target")
+        pooled = is_pool_ref(name)
+        if not pooled:
+            profile, active = self._registry.gate(name)  # raises unknown_agent, agent_disabled, agent_expired or a pause
+            if profile.orca_agent not in KIND_BY_ORCA_AGENT:
+                raise TransportError("target is not a recognized agent", code="unsupported_target")
 
-        # A request already on the host is only reported back: no new model choice, no terminal to prepare.
+        # A request already on the host is only reported back: no new account or model choice, no terminal to prepare.
         existing = self._orchestration.find_worker(self._key(request_id), text)  # request_mismatch propagates
         if existing is not None:
+            ran = self._profile_of(existing, None if pooled else profile)
             return self._receipt(request_id, existing, state=self._state(existing.dispatch_id),
-                                 reused_terminal=profile.launch == "terminal")
+                                 reused_terminal=ran is not None and ran.launch == "terminal")
 
-        model = self._choose_model(profile, active, hints)
+        if pooled:
+            profile, choice = self._resolve_pool(name, hints)
+            model = choice.model
+            if hints is not None:
+                hints["choice"] = self._choice_record(profile, choice, pooled=True)
+        else:
+            model = self._choose_model(profile, active, hints)
         terminal = None
         if profile.launch == "terminal":
             lane, lane_key = self._lane(profile, model, worktree)
@@ -207,8 +235,28 @@ class OrcaWorkerTransport:
             raise AmbiguousSend(
                 f"worker-start ended in state {started.state!r}; reconcile before retrying", request_id=request_id
             )
-        found = FoundWorker(started.run_id, started.task_id, started.dispatch_id, started.terminal, model=model)
+        found = FoundWorker(started.run_id, started.task_id, started.dispatch_id, started.terminal, model=model,
+                            profile=profile.name)
         return self._receipt(request_id, found, state=started.state, reused_terminal=profile.launch == "terminal")
+
+    def _route(self, profile: AgentProfile, active: dict, role: str | None, tier: str):
+        """The router's choice for one account: role, tier and the quota that account has left."""
+        command = quota_command_of(profile)
+        snapshot = self._quota.read(command) if command else None
+        catalog = self._quota.catalog(command) if command else ModelCatalog({})
+        config = RouterConfig(profile.model_tiers, profile.role_tiers, profile.reserve_weekly, profile.reserve_five_hour)
+        try:
+            return choose_model(config, role=role, tier=None if tier == "auto" else tier, snapshot=snapshot,
+                                catalog=catalog, blocked={key for key in active if key != "*"},
+                                now=datetime.now(timezone.utc))
+        except NoModelAvailable as error:
+            raise TransportError(str(error), code="no_model_available") from error
+
+    @staticmethod
+    def _choice_record(profile: AgentProfile, choice, pooled: bool = False) -> dict:
+        reason = f"account {profile.name}, {choice.reason}" if pooled else choice.reason
+        return {"profile": profile.name, "model": choice.model, "tier": choice.tier, "group": choice.group,
+                "reason": reason, "downgraded": choice.downgraded}
 
     def _choose_model(self, profile: AgentProfile, active: dict, hints: dict | None) -> str | None:
         """The profile's own model (with its fallbacks) unless the send asked for a tier and the profile lists models
@@ -216,33 +264,67 @@ class OrcaWorkerTransport:
         tier = (hints or {}).get("tier")
         if not tier or not profile.model_tiers:
             return pick_listed_model(profile, active)
-        command = quota_command_of(profile)
-        snapshot = self._quota.read(command) if command else None
-        catalog = self._quota.catalog(command) if command else ModelCatalog({})
-        config = RouterConfig(profile.model_tiers, profile.role_tiers, profile.reserve_weekly, profile.reserve_five_hour)
-        try:
-            choice = choose_model(config, role=hints.get("role"), tier=None if tier == "auto" else tier,
-                                  snapshot=snapshot, catalog=catalog,
-                                  blocked={key for key in active if key != "*"}, now=datetime.now(timezone.utc))
-        except NoModelAvailable as error:
-            raise TransportError(str(error), code="no_model_available") from error
-        hints["choice"] = {"model": choice.model, "tier": choice.tier, "group": choice.group,
-                           "reason": choice.reason, "downgraded": choice.downgraded}
+        choice = self._route(profile, active, hints.get("role"), tier)
+        hints["choice"] = self._choice_record(profile, choice)
         return choice.model
 
+    def _resolve_pool(self, pool_ref: str, hints: dict | None):
+        """The account of a pool that suits the task best, with the model chosen on it.
+
+        Each usable account is routed on its own quota. An account that can serve the wanted tier beats one that would
+        have to step down; then the one with more room in the group it would use wins; an account whose quota could not
+        be read ranks last; ties go to the first account by name."""
+        pool = pool_ref[len("pool:"):]
+        role, tier = (hints or {}).get("role"), (hints or {}).get("tier") or "auto"
+        ranked = []
+        for index, member in enumerate(self._registry.pool_members(pool)):
+            try:
+                profile, active = self._registry.gate(member.name)
+                if not profile.model_tiers:
+                    continue
+                choice = self._route(profile, active, role, tier)
+            except TransportError:
+                continue
+            room = choice.headroom if choice.headroom is not None else -1.0
+            ranked.append((not choice.downgraded, room, -index, profile, choice))
+        if not ranked:
+            raise TransportError(f"no account in pool {pool!r} has a model available for this task",
+                                 code="no_model_available")
+        best = max(ranked, key=lambda r: r[:3])
+        return best[3], best[4]
+
+    def _profile_of(self, found: FoundWorker, given: AgentProfile | None) -> AgentProfile | None:
+        """The profile that ran a worker: the one the send named, else the one the host record names."""
+        if given is not None:
+            return given
+        try:
+            return self._registry.get(found.profile) if found.profile else None
+        except BoardError:
+            return None
+
     def preview(self, name: str, role: str | None, tier: str | None) -> dict:
-        """What a send to `name` would run on right now, and the quota it saw. Reads quota; starts nothing."""
-        profile, active = self._registry.gate(name)
-        if not profile.model_tiers:
-            raise TransportError(f"agent {name!r} lists no models by tier", code="invalid_request")
+        """What a send to `name` (a profile or a pool) would run on right now, and the quota it saw. Reads quota;
+        starts nothing."""
         hints = {"role": role, "tier": tier or "auto"}
-        self._choose_model(profile, active, hints)
-        command = quota_command_of(profile)
-        snapshot = self._quota.read(command) if command else None
-        groups = [] if snapshot is None else [
-            {"name": g.name, "weekly": round(window_left(g.weekly, datetime.now(timezone.utc)) * 100),
-             "five_hour": round(window_left(g.five_hour, datetime.now(timezone.utc)) * 100)}
-            for g in snapshot.groups]
+        if is_pool_ref(name):
+            profile, choice = self._resolve_pool(name, hints)
+            hints["choice"] = self._choice_record(profile, choice, pooled=True)
+            members = [m for m in self._registry.pool_members(name[len("pool:"):]) if m.model_tiers]
+        else:
+            profile, active = self._registry.gate(name)
+            if not profile.model_tiers:
+                raise TransportError(f"agent {name!r} lists no models by tier", code="invalid_request")
+            self._choose_model(profile, active, hints)
+            members = [profile]
+        now = datetime.now(timezone.utc)
+        groups = []
+        for member in members:
+            command = quota_command_of(member)
+            snapshot = self._quota.read(command) if command else None
+            for g in [] if snapshot is None else snapshot.groups:
+                groups.append({"account": member.name, "name": g.name,
+                               "weekly": round(window_left(g.weekly, now) * 100),
+                               "five_hour": round(window_left(g.five_hour, now) * 100)})
         return {"choice": hints["choice"], "quota": groups}
 
     @staticmethod
@@ -277,6 +359,8 @@ class OrcaWorkerTransport:
     @staticmethod
     def _receipt(request_id: str, worker: FoundWorker, state: str | None, reused_terminal: bool = False) -> Receipt:
         ref = {"run_id": worker.run_id, "task_id": worker.task_id, "dispatch_id": worker.dispatch_id}
+        if worker.profile:
+            ref["profile"] = worker.profile  # which account ran it: a pool picks one at send time
         if worker.model:
             ref["model"] = worker.model  # lets a later stop pause the model that actually ran, not the profile's first
         if reused_terminal:
@@ -299,8 +383,9 @@ class OrcaWorkerTransport:
         state = self._state(found.dispatch_id)
         if state not in STARTED_STATES:
             return ReconcileResult(Presence.UNKNOWN)
-        return ReconcileResult(Presence.DELIVERED, receipt=self._receipt(
-            request_id, found, state, reused_terminal=self._reuses_terminal(session_ref)))
+        ran = self._profile_of(found, None)
+        reused = ran.launch == "terminal" if ran is not None else self._reuses_terminal(session_ref)
+        return ReconcileResult(Presence.DELIVERED, receipt=self._receipt(request_id, found, state, reused_terminal=reused))
 
     def _reuses_terminal(self, session_ref: str) -> bool:
         try:
@@ -343,7 +428,7 @@ class OrcaWorkerTransport:
         found = classify_stop(self._orchestration.worker_tail(dispatch_id))
         if found is None:
             return None
-        name = split_ref(session_ref)[0]
+        name = ref.get("profile") or split_ref(session_ref)[0]  # a pool send ran on one account of the pool
         try:
             if found["cause"] == "quota":
                 model = ref.get("model") or self._registry.get(name).model

@@ -58,6 +58,7 @@ class FoundWorker:
     dispatch_id: str
     terminal: str | None
     model: str | None = None  # read back from the Task title, where the board wrote it when it started the worker
+    profile: str | None = None  # the agent profile that ran it, read back the same way
 
 
 @dataclass(frozen=True)
@@ -110,6 +111,13 @@ def run_objective(request_key: str) -> str:
 
 
 _TITLE_MODEL = re.compile(r" · model=(\S+)$")
+_TITLE_PROFILE = re.compile(r"\] board task via ([a-z0-9][a-z0-9_-]*)")
+
+
+def title_profile(title: str) -> str | None:
+    """The agent profile the board named in a Task title ("board task via <profile>"), or None."""
+    found = _TITLE_PROFILE.search(title)
+    return found.group(1) if found else None
 
 
 def title_model(title: str) -> str | None:
@@ -203,7 +211,8 @@ class OrcaOrchestration:
             task_id = _require(task, "id")
             dispatch = self._cli.call("orchestration", "dispatch-show", "--task", task_id).get("dispatch") or {}
             return FoundWorker(run_id=run_id, task_id=task_id, dispatch_id=_require(dispatch, "id"),
-                               terminal=dispatch.get("assignee_handle"), model=title_model(str(task.get("title", ""))))
+                               terminal=dispatch.get("assignee_handle"), model=title_model(str(task.get("title", ""))),
+                               profile=title_profile(str(task.get("title", ""))))
         return None
 
     def _find_run(self, objective: str) -> str | None:
