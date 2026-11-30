@@ -161,6 +161,8 @@ class FakeOrchestration:
                          "terminal": self.dispatches[dispatch_id]["assignee_handle"]})
 
     def _task_list(self, o: dict) -> RunResult:
+        if o["run"] not in self.tasks:
+            return self._error("not_found", "no such run")
         return self._ok({"tasks": self.tasks.get(o["run"], []), "runId": o["run"]})
 
     def _dispatch_show(self, o: dict) -> RunResult:

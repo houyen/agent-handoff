@@ -10,6 +10,7 @@ treated as already gone that day, so nothing is dispatched into a login about to
 
 from __future__ import annotations
 
+import functools
 import json
 import os
 import re
@@ -19,6 +20,7 @@ from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 
 from .errors import InvalidInput, NotFound, TransportError
+from .file_lock import file_lock
 
 LAUNCH_MODES = ("new", "terminal")
 _NAME = re.compile(r"^[a-z0-9][a-z0-9_-]{0,39}$")
@@ -151,6 +153,17 @@ class AgentProfile:
             raise InvalidInput(f"invalid agent entry: {error}") from error
 
 
+def _mutating(method):
+    """Run a registry change under the file lock: the service and the CLI both change this file."""
+
+    @functools.wraps(method)
+    def wrapper(self, *args, **kwargs):
+        with file_lock(self.path):
+            return method(self, *args, **kwargs)
+
+    return wrapper
+
+
 class AgentRegistry:
     def __init__(self, path: Path | str):
         self.path = Path(path)
@@ -198,6 +211,7 @@ class AgentRegistry:
             raise NotFound(f"no agent named {name!r}")
         return profiles[name]
 
+    @_mutating
     def add(self, profile: AgentProfile, replace: bool = False) -> None:
         profile.validate()
         profiles = self._load()
@@ -206,6 +220,7 @@ class AgentRegistry:
         profiles[profile.name] = profile
         self._save(profiles)
 
+    @_mutating
     def remove(self, name: str) -> None:
         profiles = self._load()
         if name not in profiles:
@@ -213,6 +228,7 @@ class AgentRegistry:
         del profiles[name]
         self._save(profiles)
 
+    @_mutating
     def set_enabled(self, name: str, enabled: bool) -> None:
         profiles = self._load()
         if name not in profiles:
@@ -220,6 +236,7 @@ class AgentRegistry:
         profiles[name] = AgentProfile.from_json({**profiles[name].to_json(), "enabled": enabled})
         self._save(profiles)
 
+    @_mutating
     def block(self, name: str, cause: str, model: str | None = None, until: datetime | None = None,
               when: datetime | None = None) -> None:
         """Pause one model (quota with a known model) or, otherwise, the whole profile."""
@@ -232,6 +249,7 @@ class AgentRegistry:
         profiles[name] = AgentProfile.from_json({**profiles[name].to_json(), "blocks": blocks})
         self._save(profiles)
 
+    @_mutating
     def clear_blocked(self, name: str, model: str | None = None) -> None:
         profiles = self._load()
         if name not in profiles:

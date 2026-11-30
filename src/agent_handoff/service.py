@@ -30,6 +30,7 @@ from . import views
 from .blobs import verify_blob
 from .board import Board
 from .agents import is_pool_ref
+from .process_lock import DispatcherLock
 from .errors import (
     ArtifactMissing,
     BoardError,
@@ -94,6 +95,8 @@ class AgentHandoffService:
         collect_interval: float = 0.0,
         agent_registry=None,
     ):
+        self._home = Path(home).expanduser()
+        self._dispatcher_lock: DispatcherLock | None = None
         self.board = Board(home, shared_across_threads=True)
         self._agent_registry = agent_registry
         self.lock = threading.RLock()  # one writer at a time; SQLite stays behind this lock
@@ -125,6 +128,11 @@ class AgentHandoffService:
         return f"{self.origin}/#token={self.user_token}"
 
     def start(self) -> None:
+        # A service that dispatches is the only process that does: it holds the dispatcher lock until it stops.
+        if self._dispatcher_factory is not None and (self.auto_dispatch or self._collect_interval > 0):
+            lock = DispatcherLock(self._home)
+            lock.acquire()
+            self._dispatcher_lock = lock
         self._thread = threading.Thread(
             target=lambda: self._server.serve_forever(poll_interval=0.05), name="agent-handoff-service", daemon=True
         )
@@ -164,6 +172,9 @@ class AgentHandoffService:
             self._thread.join(timeout=5)
         with self.lock:
             self.board.close()
+        if self._dispatcher_lock is not None:
+            self._dispatcher_lock.release()
+            self._dispatcher_lock = None
 
     # ---- routing --------------------------------------------------------------------------
 

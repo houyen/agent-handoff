@@ -139,12 +139,18 @@ def _task_title(request: WorkerRequest) -> str:
 
 
 class OrcaOrchestration:
-    def __init__(self, cli: OrcaCli):
+    def __init__(self, cli: OrcaCli, run_index=None):
+        """`run_index` maps each Run objective to its id. Without it, finding a Run means scanning the newest few
+        hundred; with it, a Run is found however many were created since."""
         self._cli = cli
+        self._run_index = run_index
 
     def create_run(self, objective: str) -> str:
         result = self._cli.call("orchestration", "run-create", "--objective", objective)
-        return _require(result, "runId")
+        run_id = _require(result, "runId")
+        if self._run_index is not None:
+            self._run_index.put(objective, run_id)  # the host has no way to delete Runs and lists only the newest
+        return run_id
 
     def start_worker(self, request: WorkerRequest) -> WorkerStarted:
         """Start one worker. A lost or timed-out reply is reported as AmbiguousSend, never retried here."""
@@ -196,10 +202,22 @@ class OrcaOrchestration:
         receipt, so callers must treat None as "unknown", never as "absent".
         A different spec under the same key raises request_mismatch; pass spec=None to skip that check.
         """
-        run_id = self._find_run(run_objective(request_key))
+        objective = run_objective(request_key)
+        run_id = tasks = None
+        indexed = self._run_index.get(objective) if self._run_index is not None else None
+        if indexed:
+            try:
+                tasks = self._cli.call("orchestration", "task-list", "--run", indexed).get("tasks") or []
+                run_id = indexed
+            except TransportError:
+                self._run_index.forget(objective)  # the host no longer has that Run: let the scan decide
         if run_id is None:
-            return None
-        tasks = self._cli.call("orchestration", "task-list", "--run", run_id).get("tasks") or []
+            run_id = self._find_run(objective)
+            if run_id is None:
+                return None
+            if self._run_index is not None:
+                self._run_index.put(objective, run_id)
+            tasks = self._cli.call("orchestration", "task-list", "--run", run_id).get("tasks") or []
         for task in tasks:
             parsed = parse_task_title(str(task.get("title", "")))
             if parsed is None or parsed[0] != request_key:

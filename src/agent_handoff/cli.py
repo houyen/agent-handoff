@@ -237,7 +237,10 @@ def _parse_acceptance(values: list[str]) -> list[dict]:
     return items
 
 
-def _make_dispatcher(board: Board, home: str):
+_HELD_LOCKS: list = []  # kept for the life of this command
+
+
+def _make_dispatcher(board: Board, home: str, lock: bool = True):
     # Imported here so the plain task and artifact commands never need an Orca installation.
     from .agents import AgentRegistry
     from .dispatch import Dispatcher
@@ -246,6 +249,13 @@ def _make_dispatcher(board: Board, home: str):
     from .orca_worker_transport import OrcaWorkerTransport
     from .prompts import ContextPrompt
 
+    if lock:
+        # A command that runs dispatch passes is the only process doing so; a dispatching service holds this too.
+        from .process_lock import DispatcherLock
+
+        held = DispatcherLock(home)
+        held.acquire()
+        _HELD_LOCKS.append(held)
     cli = OrcaCli()
     transports = {
         "orca-terminal": OrcaTerminalTransport(cli),
@@ -292,7 +302,7 @@ def _run_serve(args: argparse.Namespace) -> dict:
     from .service import AgentHandoffService, orca_targets_provider
 
     def make_dispatcher(board: Board):
-        return _make_dispatcher(board, args.home)
+        return _make_dispatcher(board, args.home, lock=False)  # the service itself holds the lock
 
     registry = AgentRegistry(Path(args.home).expanduser() / "agents.json")
     quota = QuotaReader()

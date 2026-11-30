@@ -29,6 +29,7 @@ from .model_router import NoModelAvailable, RouterConfig, choose_model
 from .errors import BoardError, TransportError
 from .orca_cli import OrcaCli
 from .stop_cause import classify_stop
+from .json_map import JsonMap
 from .terminal_lanes import LaneStore
 from .orca_orchestration import (
     FoundWorker,
@@ -59,6 +60,7 @@ SETTLE_READS = 3
 SETTLE_INTERVAL_S = 1.0
 NEW_TERMINAL_TIMEOUT_S = 60.0
 EXISTING_TERMINAL_TIMEOUT_S = 15.0
+RUN_INDEX_LIMIT = 5000  # newest Runs remembered by request; the host keeps all of them and cannot delete any
 
 
 def split_ref(session_ref: str) -> tuple[str, str]:
@@ -84,7 +86,7 @@ class OrcaWorkerTransport:
         self._sleep = sleep
         self._monotonic = monotonic
         self._cli = cli
-        self._orchestration = OrcaOrchestration(cli)
+        self._orchestration = OrcaOrchestration(cli, run_index=JsonMap(registry.path.parent / "runs.json", limit=RUN_INDEX_LIMIT))
         self._registry = registry
         self._quota = quota or QuotaReader()
         self._lanes = LaneStore(registry.path.parent / "lanes.json")
