@@ -14,17 +14,29 @@ from .board import Board
 
 
 class ContextPrompt:
-    def __init__(self, board: Board, python: str = "python3", src_dir: Path | str | None = None):
+    def __init__(self, board: Board, python: str = "python3", src_dir: Path | str | None = None,
+                 remote_url: str | None = None):
+        """With `remote_url` (a running board service) the agent reports over HTTP with a token that covers its own
+        attempt, and the prompt never shows the data folder. Without it, the agent uses the command line directly."""
         self._board = board
+        self._remote_url = remote_url
         package_parent = Path(src_dir) if src_dir else Path(__file__).resolve().parent.parent
+        self._package_parent = package_parent
+        self._python = python
         self._prefix = (
             f"AGENT_HANDOFF_HOME={shlex.quote(str(board.store.home))} "
             f"PYTHONPATH={shlex.quote(str(package_parent))} {python} -m agent_handoff"
         )
 
+    def _remote_prefix(self, context: dict, attempt_id: str, role: str) -> str:
+        token = self._board.write_capability(context["task_id"], attempt_id, role)
+        return (f"AGENT_HANDOFF_URL={shlex.quote(self._remote_url)} AGENT_HANDOFF_TOKEN={shlex.quote(token)} "
+                f"PYTHONPATH={shlex.quote(str(self._package_parent))} {self._python} -m agent_handoff remote")
+
     def __call__(self, view: dict) -> str:
         context = self._board.attempt_context(view["attempt_id"])
         step = context["step"]
+        remote = self._remote_prefix(context, view["attempt_id"], step["role"]) if self._remote_url else None
         lines = [
             f"agent-handoff task {context['task_id']}: {context['task_title']}",
             f"Step {step['position']} (role: {step['role']}): {step['title']}",
@@ -53,17 +65,36 @@ class ContextPrompt:
         if context["inputs"]:
             lines.append("Inputs: first create a private folder with INPUT_DIR=$(mktemp -d), then export each input into it")
             lines.append("and read only those named copies (never browse the agent-handoff data folder):")
+            if remote:
+                lines += [
+                    f"- {self._board.artifact_name(ref['artifact_id'])} ({ref['artifact_id']} version {ref['version']}): "
+                    f"{remote} artifact get --artifact {ref['artifact_id']} --version {ref['version']} "
+                    f"--name {shlex.quote(self._board.artifact_name(ref['artifact_id']))} --to \"$INPUT_DIR\""
+                    for ref in context["inputs"]
+                ]
+            else:
+                lines += [
+                    f"- {self._board.artifact_name(ref['artifact_id'])} ({ref['artifact_id']} version {ref['version']}): "
+                    f"{self._prefix} artifact export --artifact {ref['artifact_id']} --version {ref['version']} --to \"$INPUT_DIR\""
+                    for ref in context["inputs"]
+                ]
+        if remote:
             lines += [
-                f"- {self._board.artifact_name(ref['artifact_id'])} ({ref['artifact_id']} version {ref['version']}): "
-                f"{self._prefix} artifact export --artifact {ref['artifact_id']} --version {ref['version']} --to \"$INPUT_DIR\""
-                for ref in context["inputs"]
+                "When you finish:",
+                f"1. For each output file run: {remote} artifact add --attempt {view['attempt_id']} "
+                "--file <path> --kind <kind>",
+                f"2. Report the result: {remote} attempt complete --attempt {view['attempt_id']} "
+                "--outcome succeeded --note \"<one line>\"",
+            ]
+        else:
+            lines += [
+                "When you finish:",
+                f"1. For each output file run: {self._prefix} artifact add --task {context['task_id']} "
+                f"--file <path> --kind <kind> --by {step['role']}",
+                f"2. Report the result: {self._prefix} attempt complete --attempt {view['attempt_id']} "
+                "--outcome succeeded --note \"<one line>\"",
             ]
         lines += [
-            "When you finish:",
-            f"1. For each output file run: {self._prefix} artifact add --task {context['task_id']} "
-            f"--file <path> --kind <kind> --by {step['role']}",
-            f"2. Report the result: {self._prefix} attempt complete --attempt {view['attempt_id']} "
-            "--outcome succeeded --note \"<one line>\"",
             "If the step does not say where to write a file, write it under a temporary directory, not in the repository.",
             "If you cannot finish, use --outcome failed with a one-line note. Do nothing outside this step.",
         ]

@@ -13,6 +13,7 @@ Security model (design review items 12 and 13, see docs/agent-coordination-secur
 
 from __future__ import annotations
 
+import base64
 import csv
 import hmac
 import io
@@ -58,11 +59,13 @@ TargetsProvider = Callable[[], dict]
 class Principal:
     """Who is calling. `task_id` is None for the user, who may touch every card."""
 
-    def __init__(self, kind: str, task_id: str | None = None, scope: str = "full", label: str = ""):
+    def __init__(self, kind: str, task_id: str | None = None, scope: str = "full", label: str = "",
+                 attempt_id: str | None = None):
         self.kind = kind  # 'user' | 'capability'
         self.task_id = task_id
         self.scope = scope
         self.label = label
+        self.attempt_id = attempt_id
 
     @property
     def is_user(self) -> bool:
@@ -190,6 +193,8 @@ class AgentHandoffService:
             ("POST", r"^/api/tasks/([^/]+)/decisions$", self._post_decision),
             ("POST", r"^/api/tasks/([^/]+)/dispatch$", self._post_dispatch),
             ("POST", r"^/api/intents/([^/]+)/resend$", self._post_resend),
+            ("POST", r"^/api/attempts/([^/]+)/artifacts$", self._post_attempt_artifact),
+            ("POST", r"^/api/attempts/([^/]+)/complete$", self._post_attempt_complete),
             ("POST", r"^/api/agents/([^/]+)/unblock$", self._post_unblock),
             ("POST", r"^/api/attempts/([^/]+)/keep-open$", self._post_keep_open),
             ("POST", r"^/api/attempts/([^/]+)/worktree/remove$", self._post_worktree_remove),
@@ -254,7 +259,7 @@ class AgentHandoffService:
 
     def _post_comment(self, who, _query, body, task_id):
         who.require_task(task_id)
-        if not who.is_user and who.scope != "comment":
+        if not who.is_user and who.scope not in ("comment", "write"):
             raise Forbidden("this token is read-only")
         author = "user" if who.is_user else (who.label or "agent")
         kind = "user" if who.is_user else "agent"
@@ -324,6 +329,50 @@ class AgentHandoffService:
                 raise InvalidInput("this agent lists no models by tier")
             chosen["tier"] = tier
         return chosen
+
+    def _require_attempt_writer(self, who, attempt_id: str) -> str:
+        """The card of the attempt, if this caller may write for it: the user, or the write token made for that attempt."""
+        with self.lock:
+            task_id = self.board.attempt_context(attempt_id)["task_id"]
+        who.require_task(task_id)
+        if not who.is_user and (who.scope != "write" or who.attempt_id != attempt_id):
+            raise Forbidden("this token may not write for that attempt")
+        return task_id
+
+    def _post_attempt_artifact(self, who, _query, body, attempt_id):
+        """An agent adds a file to its card. The content travels as base64 in JSON, and the name is reduced to a
+        plain file name, so a token never chooses where anything is written."""
+        task_id = self._require_attempt_writer(who, attempt_id)
+        name = Path(str(body.get("name") or "")).name
+        if not name or name in (".", ".."):
+            raise InvalidInput("name must be a file name")
+        try:
+            content = base64.b64decode(str(body.get("content_b64") or ""), validate=True)
+        except (ValueError, TypeError) as error:
+            raise InvalidInput("content_b64 must be base64") from error
+        if not content:
+            raise InvalidInput("content must not be empty")
+        if len(content) > REMOTE_ARTIFACT_MAX_BYTES:
+            raise InvalidInput(f"content is larger than the {REMOTE_ARTIFACT_MAX_BYTES} byte limit for this route")
+        with self.lock:
+            scratch = self.board.store.tmp_dir / f"remote-{secrets.token_hex(8)}-{name}"
+            scratch.write_bytes(content)
+            try:
+                return self.board.add_artifact(task_id, scratch, str(body.get("kind") or ""), name=name,
+                                               created_by=who.label or "user", event_id=body.get("event_id"))
+            finally:
+                scratch.unlink(missing_ok=True)
+
+    def _post_attempt_complete(self, who, _query, body, attempt_id):
+        self._require_attempt_writer(who, attempt_id)
+        outcome = body.get("outcome")
+        if outcome not in ("succeeded", "failed"):
+            raise InvalidInput("outcome must be succeeded or failed")
+        evidence = {"via": "http", "by": who.label or "user"}
+        if body.get("note"):
+            evidence["note"] = str(body["note"])[:500]
+        with self.lock:
+            return self.board.complete_attempt(attempt_id, outcome, evidence)
 
     def _post_unblock(self, who, _query, _body, name):
         who.require_user()
@@ -397,7 +446,8 @@ class AgentHandoffService:
             capability = self.board.verify_capability(token)
         if capability is None:
             raise ApiError(401, "unauthorized", "unknown or expired token")
-        return Principal("capability", capability["task_id"], capability["scope"], capability["label"])
+        return Principal("capability", capability["task_id"], capability["scope"], capability["label"],
+                         capability["attempt_id"])
 
     def _make_handler(self):
         service = self
@@ -527,6 +577,7 @@ def _first(query: dict, key: str) -> str | None:
 
 
 # What the card's worktree choice means to the orchestration transport (see worktree_manager.parse_isolated).
+REMOTE_ARTIFACT_MAX_BYTES = 32 * 1024 * 1024  # an agent's file over HTTP; the CLI path allows more
 MODEL_TIERS = {"auto", "strong", "balanced", "fast"}
 ISOLATION_SELECTORS = {"none": "path:", "head": "isolated:", "working_tree": "isolated-wt:"}
 

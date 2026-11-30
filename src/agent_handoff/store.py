@@ -11,7 +11,7 @@ from typing import Callable, Iterator
 
 from .errors import EventConflict
 
-SCHEMA_VERSION = 6
+SCHEMA_VERSION = 7
 SCHEMA_PATH = Path(__file__).with_name("schema.sql")  # version 1 baseline
 MIGRATIONS_DIR = Path(__file__).with_name("migrations")  # NNN_name.sql, applied in order above version 1
 

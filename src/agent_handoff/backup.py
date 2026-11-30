@@ -97,6 +97,7 @@ def create_backup(board: Board, dest: Path | str, git_bundles: bool = False) -> 
         # Machine-specific rows never travel: absolute checkout paths, terminal bindings, capability tokens.
         for table in ("checkouts", "session_bindings", "capabilities"):
             copy.execute(f"DELETE FROM {table}")
+        copy.execute("DELETE FROM settings WHERE key = 'capsecret'")  # the secret tokens are made from stays here
         copy.execute("VACUUM")
         integrity = copy.execute("PRAGMA integrity_check").fetchone()[0]
         referenced = [dict(zip(("sha256", "size_bytes"), r)) for r in copy.execute(

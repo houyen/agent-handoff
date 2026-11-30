@@ -135,6 +135,28 @@ def build_parser() -> argparse.ArgumentParser:
         command.add_argument("--adapter", default="orca-terminal", choices=("orca-terminal", "orca-orchestration"))
         if name == "recover":
             command.add_argument("--lease-seconds", type=float, default=60.0)
+    remote = groups.add_parser("remote", help="report back to a running board service over HTTP (what dispatched agents use)")
+    remote_groups = remote.add_subparsers(dest="remote_group", required=True)
+    for group_name, actions in (("artifact", ("add", "get")), ("attempt", ("complete",))):
+        actions_parser = remote_groups.add_parser(group_name).add_subparsers(dest="action", required=True)
+        for action in actions:
+            command = actions_parser.add_parser(action)
+            command.add_argument("--url", help="the service address (or set AGENT_HANDOFF_URL)")
+            command.add_argument("--token", help="the token for this attempt (or set AGENT_HANDOFF_TOKEN)")
+            if (group_name, action) == ("artifact", "add"):
+                command.add_argument("--attempt", required=True)
+                command.add_argument("--file", required=True)
+                command.add_argument("--kind", required=True)
+                command.add_argument("--name")
+            if (group_name, action) == ("artifact", "get"):
+                command.add_argument("--artifact", required=True)
+                command.add_argument("--version", type=int, required=True)
+                command.add_argument("--name")
+                command.add_argument("--to", required=True)
+            if (group_name, action) == ("attempt", "complete"):
+                command.add_argument("--attempt", required=True)
+                command.add_argument("--outcome", required=True, choices=("succeeded", "failed"))
+                command.add_argument("--note", default="")
     report = groups.add_parser("report").add_subparsers(dest="action", required=True)
     report.add_parser("models", help="per model: attempts, outcomes, time and the quota the work used")
     agent = groups.add_parser("agent").add_subparsers(dest="action", required=True)
@@ -242,7 +264,7 @@ def _parse_acceptance(values: list[str]) -> list[dict]:
 _HELD_LOCKS: list = []  # kept for the life of this command
 
 
-def _make_dispatcher(board: Board, home: str, lock: bool = True):
+def _make_dispatcher(board: Board, home: str, lock: bool = True, remote_url: str | None = None):
     # Imported here so the plain task and artifact commands never need an Orca installation.
     from .agents import AgentRegistry
     from .dispatch import Dispatcher
@@ -268,7 +290,7 @@ def _make_dispatcher(board: Board, home: str, lock: bool = True):
     from .worktree_manager import WorktreeManager
 
     return Dispatcher(
-        board, transports, prompt_builder=ContextPrompt(board),
+        board, transports, prompt_builder=ContextPrompt(board, remote_url=remote_url),
         worktrees=WorktreeManager(board, cli, namespace=board.instance_id()),
         # Seconds of host-reported idleness before an unfinished attempt is shown as "agent stopped".
         stall_after_seconds=float(os.environ.get("AGENT_HANDOFF_STALL_AFTER_SECONDS", "300")),
@@ -305,7 +327,8 @@ def _run_serve(args: argparse.Namespace) -> dict:
     from .service import AgentHandoffService, orca_targets_provider
 
     def make_dispatcher(board: Board):
-        return _make_dispatcher(board, args.home, lock=False)  # the service itself holds the lock
+        # the service itself holds the lock, and agents it dispatches report back to it over HTTP
+        return _make_dispatcher(board, args.home, lock=False, remote_url=service.origin)
 
     registry = AgentRegistry(Path(args.home).expanduser() / "agents.json")
     quota = QuotaReader()
@@ -331,6 +354,14 @@ def run(argv: list[str]) -> dict:
         return _run_serve(args)
     if args.group == "agent":
         return _run_agent(args)
+    if args.group == "remote":
+        from . import remote_client
+
+        if (args.remote_group, args.action) == ("artifact", "add"):
+            return remote_client.add_artifact(args.url, args.token, args.attempt, args.file, args.kind, args.name)
+        if (args.remote_group, args.action) == ("artifact", "get"):
+            return remote_client.get_artifact(args.url, args.token, args.artifact, args.version, args.name, args.to)
+        return remote_client.complete_attempt(args.url, args.token, args.attempt, args.outcome, args.note)
     if args.group == "restore":
         from .backup import restore_backup
 

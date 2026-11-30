@@ -49,8 +49,8 @@ class AttemptWorktreesTest(TempDirTestCase):
         return aw.register(self.conn, attempt or self.at, *ARGS)
 
     def test_schema_version_is_current_and_table_exists(self):
-        self.assertEqual(SCHEMA_VERSION, 6)
-        self.assertEqual(self.conn.execute("PRAGMA user_version").fetchone()[0], 6)
+        self.assertEqual(SCHEMA_VERSION, 7)
+        self.assertEqual(self.conn.execute("PRAGMA user_version").fetchone()[0], SCHEMA_VERSION)
         cols = [r[1] for r in self.conn.execute("PRAGMA table_info(attempt_worktrees)")]
         self.assertEqual(
             cols,
@@ -65,7 +65,7 @@ class AttemptWorktreesTest(TempDirTestCase):
         self.store.close()
         again = Store(self.home)
         self.addCleanup(again.close)
-        self.assertEqual(again.conn.execute("PRAGMA user_version").fetchone()[0], 6)
+        self.assertEqual(again.conn.execute("PRAGMA user_version").fetchone()[0], SCHEMA_VERSION)
         self.assertEqual(aw.get(again.conn, self.at)["state"], "created")
 
     def test_migration_upgrades_a_version_four_database(self):
@@ -76,7 +76,7 @@ class AttemptWorktreesTest(TempDirTestCase):
         store.close()
         upgraded = Store(old_home)
         self.addCleanup(upgraded.close)
-        self.assertEqual(upgraded.conn.execute("PRAGMA user_version").fetchone()[0], 6)
+        self.assertEqual(upgraded.conn.execute("PRAGMA user_version").fetchone()[0], SCHEMA_VERSION)
         self.assertEqual(aw.list_by_state(upgraded.conn, ("created",)), [])
 
     def test_register_inserts_created_row_with_plain_dict(self):

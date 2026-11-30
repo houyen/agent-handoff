@@ -5,7 +5,7 @@ from pathlib import Path
 
 from support import SRC  # noqa: F401
 import agent_handoff.store as st
-from agent_handoff.store import Store
+from agent_handoff.store import SCHEMA_VERSION, Store
 
 
 class BaseModeMigrationTest(unittest.TestCase):
@@ -29,7 +29,7 @@ class BaseModeMigrationTest(unittest.TestCase):
         conn.close()
         store = Store(home)
         self.addCleanup(store.close)
-        self.assertEqual(store.conn.execute("PRAGMA user_version").fetchone()[0], 6)
+        self.assertEqual(store.conn.execute("PRAGMA user_version").fetchone()[0], SCHEMA_VERSION)
         columns = {r[1]: r for r in store.conn.execute("PRAGMA table_info(attempt_worktrees)")}
         self.assertIn("base_mode", columns)
         self.assertEqual(columns["base_mode"][4], "'head'")  # the default old rows get

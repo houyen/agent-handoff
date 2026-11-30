@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import base64
 import hashlib
+import hmac
 import json
 import secrets
 from datetime import datetime, timedelta, timezone
@@ -590,6 +592,30 @@ class Board:
                 "INSERT INTO capabilities (token_hash, task_id, attempt_id, scope, label, created_at, expires_at)"
                 " VALUES (?, ?, ?, ?, ?, ?, ?)",
                 (_hash_token(raw), task_id, attempt_id, scope, label[:80], utc_now(), expires),
+            )
+        return raw
+
+    def write_capability(self, task_id: str, attempt_id: str, label: str, ttl_seconds: int = 8 * 3600) -> str:
+        """The token an agent uses to add artifacts to its card and complete its attempt over HTTP.
+
+        Derived from a secret that stays in this database, so the same attempt always gets the same token: the prompt
+        carries it, and a replayed send must rebuild exactly the same prompt. Only the hash is stored."""
+        with self.store.transaction() as conn:
+            self._require_task(task_id)
+            row = conn.execute("SELECT value FROM settings WHERE key = 'capsecret'").fetchone()
+            if row is None:
+                secret = secrets.token_hex(32)
+                conn.execute("INSERT INTO settings (key, value, updated_at) VALUES ('capsecret', ?, ?)", (secret, utc_now()))
+            else:
+                secret = row["value"]
+            digest = hmac.new(bytes.fromhex(secret), f"write:{task_id}:{attempt_id}".encode(), hashlib.sha256).digest()
+            raw = base64.urlsafe_b64encode(digest).decode("ascii").rstrip("=")
+            expires = (datetime.now(timezone.utc) + timedelta(seconds=ttl_seconds)).isoformat(timespec="seconds")
+            conn.execute(
+                "INSERT INTO capabilities (token_hash, task_id, attempt_id, scope, label, created_at, expires_at)"
+                " VALUES (?, ?, ?, 'write', ?, ?, ?)"
+                " ON CONFLICT (token_hash) DO UPDATE SET expires_at = excluded.expires_at",
+                (_hash_token(raw), task_id, attempt_id, label[:80], utc_now(), expires),
             )
         return raw
 
