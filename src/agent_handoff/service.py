@@ -29,7 +29,7 @@ from urllib.parse import parse_qs, urlparse
 
 from . import views
 from .blobs import verify_blob
-from .board import Board
+from .board import ACCEPTANCE_CHECKS, ROLES, Board
 from .acceptance_checks import run_check
 from .agents import is_pool_ref
 from .sessions import create_card_from_session, list_sessions
@@ -217,7 +217,9 @@ class AgentHandoffService:
             ("GET", r"^/api/targets$", self._get_targets),
             ("GET", r"^/api/sessions$", self._get_sessions),
             ("POST", r"^/api/sessions/card$", self._post_session_card),
+            ("POST", r"^/api/tasks$", self._post_task),
             ("GET", r"^/api/tasks/([^/]+)$", self._get_task),
+            ("POST", r"^/api/tasks/([^/]+)/steps$", self._post_step),
             ("GET", r"^/api/artifacts/([^/]+)/versions/(\d+)/preview$", self._get_preview),
             ("GET", r"^/api/artifacts/([^/]+)/versions/(\d+)/content$", self._get_content),
             ("POST", r"^/api/tasks/([^/]+)/comments$", self._post_comment),
@@ -333,6 +335,54 @@ class AgentHandoffService:
         return _Raw(path.read_bytes(), "application/octet-stream", f'attachment; filename="{artifact_id}-v{version}.bin"')
 
     # ---- write handlers -------------------------------------------------------------------
+
+    def _checkout_for_repo(self, repo_id: str) -> str:
+        conn = self.board.store.conn
+        if conn.execute("SELECT 1 FROM repos WHERE repo_id = ?", (repo_id,)).fetchone() is None:
+            raise InvalidInput(f"unknown repo_id: {repo_id}")
+        for row in conn.execute("SELECT path FROM checkouts WHERE repo_id = ? ORDER BY checkout_id", (repo_id,)):
+            if Path(row["path"]).is_dir():
+                return row["path"]
+        raise InvalidInput("no checkout of this repository exists on this machine")
+
+    def _post_task(self, who, _query, body):
+        who.require_user()
+        event_id = _require_event_id(body)
+        title = _require_title(body.get("title"))
+        raw_repo_id = body.get("repo_id")
+        raw_repo_path = body.get("repo_path")
+        if raw_repo_id is not None and not isinstance(raw_repo_id, str):
+            raise InvalidInput("repo_id must be text")
+        if raw_repo_path is not None and not isinstance(raw_repo_path, str):
+            raise InvalidInput("repo_path must be text")
+        repo_id = raw_repo_id.strip() if isinstance(raw_repo_id, str) else ""
+        repo_path = raw_repo_path.strip() if isinstance(raw_repo_path, str) else ""
+        if bool(repo_id) == bool(repo_path):
+            raise InvalidInput("provide exactly one of repo_id or repo_path")
+        with self.lock:
+            if repo_id:
+                target_path: Path | str = self._checkout_for_repo(repo_id)
+            else:
+                candidate = Path(repo_path).expanduser()
+                try:
+                    is_dir = candidate.is_dir()
+                except (OSError, ValueError) as error:
+                    raise InvalidInput("repo_path is not a valid directory path") from error
+                if not is_dir:
+                    raise InvalidInput(f"repo_path must be an existing directory: {repo_path}")
+                target_path = candidate
+            return self.board.create_task(target_path, title, event_id=event_id)
+
+    def _post_step(self, who, _query, body, task_id):
+        who.require_user()
+        event_id = _require_event_id(body)
+        title = _require_title(body.get("title"))
+        role = body.get("role")
+        if not isinstance(role, str) or role not in ROLES:
+            raise InvalidInput(f"role must be one of {ROLES}")
+        acceptance = _parse_step_acceptance(body.get("acceptance"))
+        with self.lock:
+            return self.board.add_step(task_id, title, role, acceptance=acceptance, event_id=event_id)
 
     def _post_comment(self, who, _query, body, task_id):
         who.require_task(task_id)
@@ -683,6 +733,45 @@ class _Raw:
 def _first(query: dict, key: str) -> str | None:
     values = query.get(key)
     return values[0] if values else None
+
+
+def _require_event_id(body: dict) -> str:
+    event_id = body.get("event_id")
+    if not isinstance(event_id, str) or not event_id.strip():
+        raise InvalidInput("event_id is required: it is what makes a double click harmless")
+    return event_id
+
+
+def _require_title(raw: object) -> str:
+    if not isinstance(raw, str):
+        raise InvalidInput("title must be text")
+    title = raw.strip()
+    if not title or len(title) > 200:
+        raise InvalidInput("title must be 1 to 200 characters")
+    return title
+
+
+def _parse_step_acceptance(raw: object) -> list[dict]:
+    if raw is None:
+        return []
+    if not isinstance(raw, list):
+        raise InvalidInput("acceptance must be a list")
+    if len(raw) > 10:
+        raise InvalidInput("at most 10 acceptance items are allowed")
+    items = []
+    for item in raw:
+        if not isinstance(item, dict):
+            raise InvalidInput("each acceptance item must be an object")
+        if item.get("run") is not None or item.get("timeout_s") is not None:
+            raise InvalidInput("acceptance items cannot set 'run' from the HTTP API")
+        text = item.get("text")
+        check = item.get("check")
+        if not isinstance(text, str) or not text.strip():
+            raise InvalidInput("each acceptance item needs a non-empty 'text'")
+        if not isinstance(check, str) or check not in ACCEPTANCE_CHECKS:
+            raise InvalidInput(f"acceptance 'check' must be one of {ACCEPTANCE_CHECKS}")
+        items.append({"text": text.strip(), "check": check})
+    return items
 
 
 # What the card's worktree choice means to the orchestration transport (see worktree_manager.parse_isolated).

@@ -96,13 +96,16 @@ class Board:
         role: str,
         acceptance: list[dict] | None = None,
         max_loops: int = 2,
+        event_id: str | None = None,
     ) -> dict:
         if role not in ROLES:
             raise InvalidInput(f"role must be one of {ROLES}")
         if max_loops < 0:
             raise InvalidInput("max_loops must be >= 0")
         items = _validate_acceptance(acceptance)
-        with self.store.transaction() as conn:
+
+        def operation() -> dict:
+            conn = self.store.conn
             self._require_task(task_id)
             position = conn.execute(
                 "SELECT COALESCE(MAX(position), 0) + 1 FROM steps WHERE task_id = ?", (task_id,)
@@ -114,7 +117,9 @@ class Board:
                 (step_id, task_id, position, title.strip(), role, json.dumps(items), max_loops, utc_now()),
             )
             self._touch_task(task_id)
-        return {"step_id": step_id, "position": position, "role": role}
+            return {"step_id": step_id, "position": position, "role": role}
+
+        return self.store.run_idempotent(event_id, "step.add", operation)
 
     def bind_session(self, task_id: str, adapter: str, session_ref: str) -> dict:
         """Link a task to a session. Repeating the same binding returns the same row."""
