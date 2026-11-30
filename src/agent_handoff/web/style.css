@@ -804,12 +804,18 @@ th, td { padding: var(--space-1); border: 1px solid var(--border); text-align: l
 }
 
 @media (max-width: 520px) {
-  .board-controls { display: grid; grid-template-columns: auto minmax(0, 1fr) auto; }
+  .topbar { gap: var(--space-2); }
+  .board-controls {
+    --control-height: 44px;
+    display: grid;
+    grid-template-columns: minmax(max-content, 1fr) minmax(0, 1fr);
+  }
+  .segmented { height: auto; }
+  .segmented button { flex: 1 1 auto; justify-content: center; height: var(--control-height); }
   .repo-filter, .search-filter { width: 100%; }
-  .repo-filter { grid-column: 2 / -1; }
-  .search-filter { grid-column: 1; }
-  #sessions-open { justify-self: end; }
-  .board { scroll-margin-top: 152px; }
+  .search-filter { grid-column: 1 / -1; }
+  .search-icon { top: calc((var(--control-height) - 11px) / 2); }
+  .board { scroll-margin-top: 220px; }
   .detail-header, .detail-content { padding: var(--space-4); }
   .detail-header { flex-wrap: wrap; }
   .detail-heading { flex: 1 0 100%; }
