@@ -103,6 +103,7 @@ const next = () => panel.children[0];
 const failedStep = step(3, 'verifier', { state: 'failed', can_resend: true });
 failedStep.intent.intent_key = 'I-3';
 draw(step(1, 'implementer'), step(2, 'implementer'), failedStep, step(4, 'user'));
+assert.equal(next().children[0].children[0].textContent, 'Next');
 assert.match(next().textContent, /Step 3 failed/);
 assert.match(panel.children[1].textContent, /Needs your attention/);
 assert.ok(button(block(1), 'Send step 1'));
@@ -180,7 +181,6 @@ const read = () => '';
 const targets = [
   { kind: 'profile', session_ref: 'agy', label: 'Antigravity', tiers: true, paused: true, name: 'agy' },
   { kind: 'profile', session_ref: 'pool:antigravity', label: 'antigravity · best account', tiers: true, members: ['agy'] },
-  { kind: 'terminal', session_ref: 'term_1', label: 'Terminal', agent: 'codex', worktree_label: 'repo' },
   { kind: 'profile', session_ref: 'codex', label: 'Codex' },
 ];
 const data = {
@@ -222,15 +222,13 @@ choose('step', 'S-2');
 choose('target', '1');
 assert.match(summary(), /antigravity pool · edits your folder · model Auto · 2 files/);
 choose('target', '2');
-assert.match(summary(), /Terminal · 2 files$/);
+assert.match(summary(), /Codex · edits your folder · 2 files$/);
 const checkbox = (name) => find(options(), (node) => node.tagName === 'label' && node.textContent.includes(name)).children[0];
 for (const name of ['plan.md', 'changes.diff']) {
   const box = checkbox(name);
   box.checked = false;
   box.listeners.change();
 }
-assert.match(summary(), /Terminal · no files$/);
-choose('target', '3');
 assert.match(summary(), /Codex · edits your folder · no files$/);
 options().open = true;
 options().listeners.toggle();
@@ -243,6 +241,152 @@ options().open = false;
 options().listeners.toggle();
 decision = draw();
 assert.equal(options().open, false);
+""",
+        )
+
+    def test_target_groups_follow_the_step_and_keep_the_selected_profile(self):
+        self.run_node(
+            extract("function targetUnavailable(item)", "function renderComments(")
+            + extract("function syncSelectTitle", "$('repo').addEventListener"),
+            r"""
+const create = document.createElement;
+document.createElement = (tag) => {
+  const node = create(tag);
+  if (['select', 'textarea'].includes(tag)) node.value = '';
+  return node;
+};
+const drafts = new Map(), selections = new Map();
+const read = () => '';
+const targets = [
+  { adapter: 'orca-terminal', session_ref: 'term_1', label: 'Terminal', agent: 'codex', worktree_label: 'repo' },
+  ...['claude-ops', 'codex-sol', 'pool:antigravity', 'other'].map((name) =>
+    ({ kind: 'profile', session_ref: name, label: name })),
+];
+const data = { task: { task_id: 'T-1', repo_id: 'R-1', repo_name: 'repo' }, steps: [
+  { step_id: 'S-1', position: 1, role: 'implementer' },
+  { step_id: 'S-2', position: 2, role: 'verifier' },
+  { step_id: 'S-3', position: 3, role: 'researcher' },
+] };
+let shortcut;
+const draw = () => renderDecision(data, { available: true }, (select) => { shortcut = select; });
+let view = draw();
+const field = (name) => find(view, (node) => node.attrs?.id === 'decision-' + name);
+const groupOptions = () => field('target').children.filter((node) => node.tagName === 'optgroup')
+  .map((group) => [group.attrs.label, group.children.map((option) => [option.attrs.value, option.textContent])]);
+const terminals = [['Open terminals', [['0', 'Terminal · codex · repo']]]];
+const allProfiles = [['Agent profiles', [['1', 'claude-ops'], ['2', 'codex-sol'], ['3', 'pool:antigravity'], ['4', 'other']]], ...terminals];
+assert.deepEqual(groupOptions(), allProfiles);
+assert.deepEqual(field('isolation').children.map((option) => [option.attrs.value, option.textContent]), [
+  ['head', 'Own copy of the last commit'],
+  ['working_tree', 'Own copy including uncommitted edits'],
+  ['none', 'Edit my folder directly'],
+]);
+const choose = (name, value) => {
+  const node = field(name);
+  node.value = value;
+  node.listeners.change();
+};
+choose('step', 'S-1');
+assert.deepEqual(groupOptions(), [
+  ['Suggested for this step', [['3', 'pool:antigravity'], ['2', 'codex-sol']]],
+  ['Agent profiles', [['1', 'claude-ops'], ['4', 'other']]],
+  ...terminals,
+]);
+choose('target', '2');
+shortcut('S-2');
+assert.deepEqual(groupOptions(), [
+  ['Suggested for this step', [['1', 'claude-ops']]],
+  ['Agent profiles', [['2', 'codex-sol'], ['3', 'pool:antigravity'], ['4', 'other']]],
+  ...terminals,
+]);
+assert.equal(field('target').value, '2');
+targets.unshift(targets.pop());
+view = draw();
+assert.equal(field('target').value, '3');
+assert.equal(field('target').title, 'codex-sol');
+choose('step', 'S-3');
+assert.deepEqual(groupOptions(), [['Agent profiles', [['0', 'other'], ['2', 'claude-ops'], ['3', 'codex-sol'], ['4', 'pool:antigravity']]],
+  ['Open terminals', [['1', 'Terminal · codex · repo']]]]);
+// A terminal that names another repository is left out; one that names this repository stays.
+targets[1].repo_id = 'R-2';
+view = draw();
+assert.equal(find(field('target'), (node) => node.textContent === 'Terminal · codex · repo'), undefined);
+targets[1].repo_id = 'R-1';
+view = draw();
+assert.ok(find(field('target'), (node) => node.textContent === 'Terminal · codex · repo'));
+// A chosen terminal stays chosen when the step changes and when the form is drawn again.
+choose('target', '1');
+choose('step', 'S-1');
+assert.equal(field('target').value, '1');
+view = draw();
+assert.equal(field('target').value, '1');
+""",
+        )
+
+    def test_step_results_use_attempt_links_and_finished_steps_remember_open_state_per_card(self):
+        self.run_node(
+            extract("function renderDetail", "function renderStalled")
+            + extract("function renderArtifact", "// A target is a live terminal"),
+            r"""
+const create = document.createElement;
+document.createElement = (tag) => {
+  const node = create(tag);
+  if (tag === 'details') node.open = false;
+  return node;
+};
+const panel = $('detail-content');
+panel.contains = () => false;
+document.activeElement = $('detail-close');
+const renderDecision = () => null, renderComments = () => null, renderAddStep = () => null;
+const reasonList = () => null, taskStatus = () => ['done', 'Done'], repoChip = () => null;
+const statusIcon = () => null, statusLabel = (status) => status[1];
+const attemptStatus = (attempt) => attempt?.state === 'succeeded' ? ['done', 'Done'] : ['waiting', 'Waiting'];
+const renderWorktree = () => null, renderMessages = () => null, modelChoiceText = () => null;
+const step = (position, state, extra = {}) => ({ step_id: 'S-' + position, position, title: 'Step ' + position,
+  role: 'implementer', intent: { attempts: state ? [{ attempt_id: 'AT-' + position, state, ...extra }] : [] } });
+const steps = [
+  step(1, 'succeeded'), step(2, 'running'), step(3, 'failed'), step(4),
+  step(5, 'succeeded', { messages: [{ type: 'question', message_id: 'M-1' }] }),
+  step(6, 'succeeded', { checks: [{ status: 'pending' }] }),
+  { step_id: 'S-7', position: 7, title: 'User decision', role: 'user' },
+];
+steps[0].intent.attempts.unshift({ attempt_id: 'AT-0', state: 'failed', worktree: { diff_artifact_id: 'A-1' } });
+steps[1].intent.attempts[0].worktree = { diff_artifact_id: 'A-2' };
+const artifact = (id, name, created_by) => ({ artifact_id: id, name, created_by, kind: 'diff',
+  latest_version: 1, actions: ['open_text', 'download'] });
+const artifacts = [artifact('A-1', 'saved.diff', 'board'), artifact('A-2', 'running.diff', 'board'),
+  artifact('A-3', 'notes.md', 'user'), artifact('A-4', 'unlinked.diff', 'AT-1')];
+const draw = (id = 'T-1') => renderDetail({ task: { task_id: id }, steps, artifacts, comments: [] }, {}, '');
+const block = (n) => find(panel, (node) => node.attrs?.id === 'step-S-' + n);
+const disclosure = (n) => find(block(n), (node) => node.tagName === 'details');
+const displayedFiles = (node) => {
+  const files = [];
+  find(node, (item) => { if (byClass(item, 'artifact')) files.push(item.children[0].textContent); return false; });
+  return files;
+};
+draw();
+assert.equal(disclosure(1).open, false);
+assert.match(disclosure(1).children[0].textContent, /1\..*Step 1.*Done/);
+for (const n of [2, 3, 4, 5, 6, 7]) assert.equal(disclosure(n), undefined, 'open step ' + n);
+assert.deepEqual(displayedFiles(block(1)), ['saved.diff']);
+assert.deepEqual(displayedFiles(block(2)), ['running.diff']);
+for (const text of ['Preview', 'Download']) {
+  assert.ok(find(block(1), (node) => node.tagName === 'button' && node.textContent === text));
+}
+const globalArtifacts = find(panel, (node) => node.tagName === 'section' && node.children[0].textContent === 'Artifacts');
+assert.deepEqual(displayedFiles(globalArtifacts), ['notes.md', 'unlinked.diff']);
+disclosure(1).open = true;
+disclosure(1).listeners.toggle();
+draw();
+assert.equal(disclosure(1).open, true);
+draw('T-2');
+assert.equal(disclosure(1).open, false);
+draw();
+assert.equal(disclosure(1).open, true);
+disclosure(1).open = false;
+disclosure(1).listeners.toggle();
+draw();
+assert.equal(disclosure(1).open, false);
 """,
         )
 
@@ -280,13 +424,14 @@ let card = {
   revision: 1, updated_at: '2026-12-01T00:00:00Z',
 };
 let pause = null;
+let needsCount = 0;
 let hiddenByFilter = false;
 let onDetailStart;
 const response = (result) => ({ ok: true, json: async () => ({ ok: true, result }) });
 const fetch = async (path) => {
   if (path.startsWith('/api/board')) {
     const visible = !hiddenByFilter || path === '/api/board';
-    return response({ counts: { ready: Number(visible), needs_user: 0 }, repos: [],
+    return response({ counts: { ready: Number(visible), needs_user: needsCount }, repos: [],
       columns: { ready: visible ? [card] : [] } });
   }
   if (path === '/api/targets') return response({ targets: [] });
@@ -305,7 +450,13 @@ const fetch = async (path) => {
 async function test() {
   await openDetail('T-1', 'Task');
   await refreshBoard();
+  assert.equal(document.title, 'agent-handoff');
+  needsCount = 3;
   await refreshBoard();
+  assert.equal(document.title, '(3) agent-handoff');
+  needsCount = 0;
+  await refreshBoard();
+  assert.equal(document.title, 'agent-handoff');
   assert.equal(detailLoads, 1);
   for (const patch of [
     { active_label: 'Sending' }, { reasons: ['agent question'] }, { step_states: ['attention'] },

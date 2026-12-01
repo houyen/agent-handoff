@@ -117,7 +117,7 @@ const findAll = (node, predicate, out = []) => {
     def test_decision_composer_disables_send_for_user_step_and_passes_step_id_on_save_only(self):
         self.run_node(r"""
 (async () => {
-  targets = [{ adapter: 'fake', session_ref: 'agent-1', label: 'agent-1', agent: 'codex', worktree_label: 'repo', expect: { agent: 'codex' } }];
+  targets = [{ kind: 'profile', adapter: 'orca-orchestration', session_ref: 'agent-1', label: 'agent-1' }];
   const data = {
     task: { task_id: 'T-9', revision: 4 },
     steps: [

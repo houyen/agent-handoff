@@ -170,6 +170,7 @@ async function refreshBoard() {
     repo.value = filters.repo;
     syncSelectTitle(repo);
     $('needs-count').textContent = data.counts.needs_user;
+    document.title = data.counts.needs_user > 0 ? `(${data.counts.needs_user}) agent-handoff` : 'agent-handoff';
     const nodes = columns.map(([key, title, tone]) => {
       const cards = data.columns[key] || [];
       const heading = h('h2', { className: 'column-heading' },
@@ -411,11 +412,18 @@ function renderDetail(data, targetData, banner) {
     focusDrawerField('decision-text', 'decision');
   };
   const next = renderNextAction(nextAction(data), steps, chooseStep);
-  const due = steps.map(stepProgress).find(({ done }) => !done);
+  const progress = steps.map(stepProgress);
+  const due = progress.find(({ done }) => !done);
+  const { resultsByStep, unlinked } = stepResults(steps, artifacts);
+  const openSteps = openFinishedSteps.get(task.task_id) || new Set();
+  openFinishedSteps.set(task.task_id, openSteps);
   const stepSection = h('section', {}, h('h3', { text: 'Steps' }), steps.length
-    ? h('ol', { className: 'timeline', role: 'list' }, steps.map((step) => {
+    ? h('ol', { className: 'timeline', role: 'list' }, progress.map(({ step, attempt, done }) => {
       const label = renderStepSendLabel(step, due);
-      return renderStep(step, label ? () => chooseStep(step.step_id) : null, label);
+      const fold = done && attempt?.state === 'succeeded' && !attempt.messages?.length
+        && !attempt.stalled && attempt.primary_action !== 'reconcile';
+      return renderStep(step, label ? () => chooseStep(step.step_id) : null, label,
+        resultsByStep.get(step.step_id), fold ? openSteps : null);
     })) : h('p', { className: 'empty', text: 'No steps yet' }),
     renderAddStep(task.task_id));
   const historyGroups = steps.filter((step) => step.intent?.attempts?.length).map((step) =>
@@ -426,7 +434,7 @@ function renderDetail(data, targetData, banner) {
   const history = h('section', {}, h('h3', { text: 'Attempt history' }),
     historyGroups.length ? historyGroups : h('p', { className: 'empty', text: 'No attempts yet' }));
   const artifactSection = h('section', {}, h('h3', { text: 'Artifacts' }),
-    artifacts.length ? artifacts.map(renderArtifact) : h('p', { className: 'empty', text: 'No artifacts yet' }));
+    unlinked.length ? unlinked.map(renderArtifact) : h('p', { className: 'empty', text: 'No artifacts yet' }));
   const commentSection = renderComments(task.task_id, comments);
   const restoreFocus = panel.contains(active);
   panel.replaceChildren(...[next, banner ? h('p', { className: 'alert', role: 'alert', text: banner }) : null,
@@ -478,6 +486,31 @@ function nextAction(data) {
 }
 // End Next action derivation
 
+// Step results and finished step disclosures
+const openFinishedSteps = new Map();
+function stepResults(steps, artifacts) {
+  const stepByArtifact = new Map();
+  for (const step of steps) {
+    for (const attempt of step.intent?.attempts || []) {
+      const id = attempt.worktree?.diff_artifact_id;
+      if (id) stepByArtifact.set(id, step.step_id);
+    }
+  }
+  // The task payload only identifies the producing attempt for captured worktree diffs.
+  const resultsByStep = new Map();
+  const unlinked = [];
+  for (const artifact of artifacts) {
+    const stepId = stepByArtifact.get(artifact.artifact_id);
+    if (!stepId) unlinked.push(artifact);
+    else {
+      if (!resultsByStep.has(stepId)) resultsByStep.set(stepId, []);
+      resultsByStep.get(stepId).push(artifact);
+    }
+  }
+  return { resultsByStep, unlinked };
+}
+// End step results and finished step disclosures
+
 // Drawer action shortcuts
 function focusDrawerField(fieldId, sectionId = fieldId) {
   $(sectionId)?.scrollIntoView({ block: 'start' });
@@ -504,7 +537,8 @@ function renderNextAction(action, steps, chooseStep) {
   };
   const button = action.kind ? h('button', { id: 'drawer-next-action', type: 'button', className: 'secondary',
     text: labels[action.kind], onclick: handlers[action.kind] }) : null;
-  return h('div', { className: 'drawer-next' }, h('p', { text: action.text }), button);
+  return h('div', { className: 'drawer-next' }, h('div', {},
+    h('span', { className: 'drawer-next-label', text: 'Next' }), h('p', { text: action.text })), button);
 }
 
 function renderStepSendLabel(step, due) {
@@ -518,14 +552,14 @@ function renderStepSendLabel(step, due) {
 // End Drawer action shortcuts
 
 function nullNode() { return document.createTextNode(''); }
-function renderStep(step, chooseStep, sendLabel) {
+function renderStep(step, chooseStep, sendLabel, results = [], openSteps = null) {
   const attempts = step.intent?.attempts || [];
   const latest = attempts[attempts.length - 1];
   const status = step.role === 'user' ? (step.done ? ['done', 'Done'] : ['attention', 'Waiting for you']) : attemptStatus(latest);
-  const children = [
-    h('h4', { className: 'step-heading' }, h('span', { className: 'step-number', text: `${step.position}.` }), step.title),
-    h('div', { className: 'step-meta' }, h('span', { className: 'badge', text: step.role }), statusLabel(status, 'status-badge')),
-  ];
+  const number = h('span', { className: 'step-number', text: `${step.position}.` });
+  const heading = openSteps ? null : h('h4', { className: 'step-heading' }, number, step.title);
+  const children = [heading, h('div', { className: 'step-meta' }, h('span', { className: 'badge', text: step.role }),
+    openSteps ? null : statusLabel(status, 'status-badge'))];
   if (step.acceptance?.length) children.push(h('ul', { className: 'acceptance' },
     step.acceptance.map((item, index) => {
       const check = latest?.checks?.[index];
@@ -580,8 +614,18 @@ function renderStep(step, chooseStep, sendLabel) {
     : null;
   if (resendButton || sendLabel) children.push(h('div', { className: 'actions' }, resendButton,
     sendLabel ? h('button', { type: 'button', className: 'secondary', text: sendLabel, onclick: chooseStep }) : null));
-  return h('li', { id: `step-${step.step_id}`, className: 'step' }, statusIcon(status[0], 'timeline-node'),
-    h('div', { className: 'step-content' }, children));
+  const content = h('div', { className: 'step-content' }, children, results.map((artifact) => renderArtifact(artifact)));
+  const body = openSteps ? h('details', { className: 'step-disclosure' },
+    h('summary', { id: `step-summary-${step.step_id}` }, number, ' ', step.title, ' ', statusLabel(['done', 'Done'], 'status-badge')),
+    content) : content;
+  if (openSteps) {
+    body.open = openSteps.has(step.step_id);
+    body.addEventListener('toggle', () => {
+      if (body.open) openSteps.add(step.step_id);
+      else openSteps.delete(step.step_id);
+    });
+  }
+  return h('li', { id: `step-${step.step_id}`, className: 'step' }, statusIcon(status[0], 'timeline-node'), body);
 }
 async function completeUserStep(stepId, button) {
   if (button.disabled) return;
@@ -906,9 +950,9 @@ function targetOptionText(item) {
 function pausedTargets(items) { return items.filter((item) => item.kind === 'profile' && item.paused); }
 // The browser names a worktree mode, never a path: the server picks the checkout and builds the target string.
 const ISOLATION_MODES = [
-  ['head', 'Own worktree from HEAD (committed code only)'],
-  ['working_tree', 'Own worktree from the working tree (includes uncommitted edits)'],
-  ['none', 'Shared checkout (the agent edits your files directly)'],
+  ['head', 'Own copy of the last commit'],
+  ['working_tree', 'Own copy including uncommitted edits'],
+  ['none', 'Edit my folder directly'],
 ];
 // What the user can ask of a profile that lists models by tier. Auto follows the step's role and the quota left.
 const TIER_CHOICES = [
@@ -979,12 +1023,38 @@ function decisionOptionsText(chosen, isolation, tier, inputCount) {
 }
 // End Decision options summary
 
+// Decision target groups
+// A terminal that names its repository is listed only on that repository's cards; one that does not stays listed.
+function targetListed(item, repoId) {
+  if (!item) return false;
+  return item.kind === 'profile' || !item.repo_id || !repoId || item.repo_id === repoId;
+}
+
+function decisionTargetGroups(items, role, repoId) {
+  const suggestions = {
+    implementer: ['pool:antigravity', 'codex-sol'],
+    verifier: ['claude-ops'],
+  }[role] || [];
+  const entries = items.map((item, index) => ({ item, index }));
+  const profiles = entries.filter(({ item }) => item.kind === 'profile');
+  const terminals = entries.filter(({ item }) => item.kind !== 'profile' && targetListed(item, repoId));
+  const suggested = suggestions.map((ref) => profiles.find(({ item }) => item.session_ref === ref)).filter(Boolean);
+  const group = (label, list) => list.length ? h('optgroup', { label }, list.map(({ item, index }) =>
+    h('option', { value: String(index), text: targetOptionText(item), disabled: targetUnavailable(item) }))) : null;
+  return [
+    group('Suggested for this step', suggested),
+    group('Agent profiles', profiles.filter((entry) => !suggested.includes(entry))),
+    group('Open terminals', terminals),
+  ].filter(Boolean);
+}
+// End Decision target groups
+
 function renderDecision(data, targetData, registerStepSelection = () => {}) {
   const id = data.task.task_id;
   const draftKey = `agent-handoff-draft:${id}`;
   const textarea = h('textarea', { id: 'decision-text', value: drafts.get(id) ?? read('sessionStorage', draftKey) });
   const step = h('select', { id: 'decision-step' }, h('option', { value: '', text: 'Choose a step' }), data.steps.map((item) => h('option', { value: item.step_id, text: `${item.position}. ${item.title}` })));
-  const target = h('select', { id: 'decision-target' }, h('option', { value: '', text: 'Choose a target' }), targets.map((item, index) => h('option', { value: String(index), text: targetOptionText(item), disabled: targetUnavailable(item) })));
+  const target = h('select', { id: 'decision-target' });
   const selectedTarget = () => target.value === '' ? undefined : targets[Number(target.value)];
   const isolation = h('select', { id: 'decision-isolation' }, ISOLATION_MODES.map(([value, text]) => h('option', { value, text })));
   const isolationRow = h('div', { hidden: true }, h('label', { htmlFor: 'decision-isolation', text: 'Worktree' }), isolation);
@@ -1037,6 +1107,11 @@ function renderDecision(data, targetData, registerStepSelection = () => {}) {
   const send = h('button', { type: 'button', className: 'primary', text: 'Save and send', disabled: true });
   const userStepNote = h('p', { className: 'note', hidden: true, text: 'Save only records this decision and marks the user step done.' });
   const selectedRole = () => data.steps.find((item) => item.step_id === step.value)?.role;
+  const syncTargets = (value) => {
+    target.replaceChildren(h('option', { value: '', text: 'Choose a target' }), ...decisionTargetGroups(targets, selectedRole(), data.task.repo_id));
+    target.value = value !== '' && targetListed(targets[Number(value)], data.task.repo_id) ? value : '';
+    syncSelectTitle(target);
+  };
   const update = () => {
     const isUserStep = selectedRole() === 'user';
     userStepNote.hidden = !isUserStep;
@@ -1047,7 +1122,7 @@ function renderDecision(data, targetData, registerStepSelection = () => {}) {
   const saved = selections.get(id) || {};
   if (saved.step) step.value = saved.step;
   const savedTarget = targets.findIndex((item) => item.session_ref === saved.target);
-  if (savedTarget >= 0) target.value = String(savedTarget);
+  syncTargets(savedTarget >= 0 ? String(savedTarget) : '');
   const defaultFor = () => defaultIsolation(selectedRole());
   isolation.value = ISOLATION_MODES.some(([value]) => value === saved.isolation) ? saved.isolation : defaultFor();
   tier.value = TIER_CHOICES.some(([value]) => value === saved.tier) ? saved.tier : 'auto';
@@ -1064,6 +1139,7 @@ function renderDecision(data, targetData, registerStepSelection = () => {}) {
   const syncStep = () => {
     isolation.value = defaultFor();
     remember({ step: step.value, isolation: isolation.value });
+    syncTargets(target.value);
     syncSelectTitle(step);
     syncSelectTitle(isolation);
     syncInputs();

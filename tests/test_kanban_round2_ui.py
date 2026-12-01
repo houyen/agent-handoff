@@ -34,7 +34,10 @@ class Element extends Node {
   }
   get textContent() { return this.children.map((node) => node.textContent).join(''); }
   set textContent(text) { this.children = [{ textContent: String(text) }]; }
-  get selectedOptions() { return this.children.filter((node) => node.attrs.value === this.value); }
+  get selectedOptions() {
+    const options = this.children.flatMap((node) => node.tagName === 'optgroup' ? node.children : [node]);
+    return options.filter((node) => node.tagName === 'option' && node.attrs.value === this.value);
+  }
   append(...nodes) { this.children.push(...nodes); }
   replaceChildren(...nodes) { this.children = nodes; }
   addEventListener(name, fn) { this.listeners[name] = fn; }
