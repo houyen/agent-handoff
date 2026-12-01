@@ -76,7 +76,7 @@ elements.get = function (id) {
 const drafts = new Map();
 const selections = new Map();
 const targets = [{ kind: 'profile', session_ref: 'codex', label: 'Codex' }];
-const read = () => '';
+const read = () => '', write = () => {};
 const calls = [];
 const api = (...args) => calls.push(args);
 const resends = [];
@@ -177,7 +177,7 @@ document.createElement = (tag) => {
   return element;
 };
 const drafts = new Map(), selections = new Map();
-const read = () => '';
+const read = () => '', write = () => {};
 const targets = [
   { kind: 'profile', session_ref: 'agy', label: 'Antigravity', tiers: true, paused: true, name: 'agy' },
   { kind: 'profile', session_ref: 'pool:antigravity', label: 'antigravity · best account', tiers: true, members: ['agy'] },
@@ -256,7 +256,7 @@ document.createElement = (tag) => {
   return node;
 };
 const drafts = new Map(), selections = new Map();
-const read = () => '';
+const read = () => '', write = () => {};
 const targets = [
   { adapter: 'orca-terminal', session_ref: 'term_1', label: 'Terminal', agent: 'codex', worktree_label: 'repo' },
   ...['claude-ops', 'codex-sol', 'pool:antigravity', 'other'].map((name) =>
@@ -279,6 +279,7 @@ assert.deepEqual(groupOptions(), allProfiles);
 assert.deepEqual(field('isolation').children.map((option) => [option.attrs.value, option.textContent]), [
   ['head', 'Own copy of the last commit'],
   ['working_tree', 'Own copy including uncommitted edits'],
+  ['head_with_diffs', 'Own copy of the last commit plus the checked diffs'],
   ['none', 'Edit my folder directly'],
 ]);
 const choose = (name, value) => {

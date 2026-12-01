@@ -19,6 +19,11 @@
       <label class="repo-filter"><span class="sr-only">Repository</span>
         <select id="repo"><option value="">All repos</option></select>
       </label>
+      <form id="quick-send" class="quick-send">
+        <label class="sr-only" for="quick-send-text">Quick send</label>
+        <input id="quick-send-text" type="text" placeholder="Quick send: describe a small job" required>
+        <button id="quick-send-submit" class="secondary" type="submit">Send</button>
+      </form>
       <label class="search-filter"><span class="sr-only">Search cards</span>
         <span class="search-icon" aria-hidden="true"></span>
         <input id="search" type="search" placeholder="Search cards">
@@ -75,6 +80,14 @@
           <label for="new-card-folder">Or a folder on this machine</label>
           <input id="new-card-folder" aria-describedby="new-card-folder-error">
           <p id="new-card-folder-error" class="field-error" role="alert"></p>
+        </div>
+        <div class="field">
+          <label for="new-card-template">Template</label>
+          <select id="new-card-template">
+            <option value="empty">Empty</option>
+            <option value="build-verify">Build + verify</option>
+            <option value="research-build-verify">Research → build → verify</option>
+          </select>
         </div>
         <p id="new-card-error" class="field-error" role="alert"></p>
         <div class="actions">

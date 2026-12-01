@@ -251,6 +251,14 @@ button, input, select, textarea {
 .repo-filter, .search-filter { min-width: 0; }
 .repo-filter { width: clamp(140px, 14vw, 224px); }
 .search-filter { position: relative; width: clamp(156px, 20vw, 256px); }
+.quick-send {
+  display: flex;
+  gap: var(--space-1);
+  min-width: 0;
+  width: clamp(232px, 26vw, 340px);
+}
+.quick-send input { min-width: 0; }
+.quick-send button { flex: 0 0 auto; }
 
 .board-controls input, .board-controls select {
   width: 100%;
@@ -891,14 +899,19 @@ button, input, select, textarea {
   margin: 0;
   padding: 0;
 }
+.approved-checks { display: grid; gap: var(--space-1); }
+.approved-checks input { flex: 0 0 auto; width: auto; height: auto; margin: 0; padding: 0; }
 .table-wrap { overflow-x: auto; }
 table { width: 100%; border-collapse: collapse; font-size: 13px; }
 th, td { padding: var(--space-1); border: 1px solid var(--border); text-align: left; }
 
-@media (max-width: 760px) {
+@media (max-width: 960px) {
   .topbar { flex-wrap: wrap; padding-inline: var(--space-4); }
   .board-controls { width: 100%; }
-  .repo-filter, .search-filter { flex: 1; }
+  .repo-filter, .search-filter, .quick-send { flex: 1; }
+}
+
+@media (max-width: 760px) {
   .workspace { padding-inline: var(--space-2); }
   .board { gap: var(--space-3); padding-block-start: var(--space-4); scroll-margin-top: 112px; }
 }
@@ -912,10 +925,10 @@ th, td { padding: var(--space-1); border: 1px solid var(--border); text-align: l
   }
   .segmented { height: auto; }
   .segmented button { flex: 1 1 auto; justify-content: center; height: var(--control-height); }
-  .repo-filter, .search-filter { width: 100%; }
-  .search-filter { grid-column: 1 / -1; }
+  .repo-filter, .search-filter, .quick-send { width: 100%; }
+  .search-filter, .quick-send { grid-column: 1 / -1; }
   .search-icon { top: calc((var(--control-height) - 11px) / 2); }
-  .board { scroll-margin-top: 220px; }
+  .board { scroll-margin-top: 264px; }
   .detail-header, .detail-content { padding: var(--space-4); }
   .detail-header { flex-wrap: wrap; }
   .detail-heading { flex: 1 0 100%; }

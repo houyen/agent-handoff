@@ -423,9 +423,9 @@ function renderDetail(data, targetData, banner) {
       const fold = done && attempt?.state === 'succeeded' && !attempt.messages?.length
         && !attempt.stalled && attempt.primary_action !== 'reconcile';
       return renderStep(step, label ? () => chooseStep(step.step_id) : null, label,
-        resultsByStep.get(step.step_id), fold ? openSteps : null);
+        resultsByStep.get(step.step_id), fold ? openSteps : null, data);
     })) : h('p', { className: 'empty', text: 'No steps yet' }),
-    renderAddStep(task.task_id));
+    renderAddStep(task.task_id, data.checks));
   const historyGroups = steps.filter((step) => step.intent?.attempts?.length).map((step) =>
     h('div', { className: 'history-group' }, h('h4', { text: step.title }),
       step.intent.attempts.map((attempt) => h('p', { className: 'history-row' },
@@ -434,7 +434,7 @@ function renderDetail(data, targetData, banner) {
   const history = h('section', {}, h('h3', { text: 'Attempt history' }),
     historyGroups.length ? historyGroups : h('p', { className: 'empty', text: 'No attempts yet' }));
   const artifactSection = h('section', {}, h('h3', { text: 'Artifacts' }),
-    unlinked.length ? unlinked.map(renderArtifact) : h('p', { className: 'empty', text: 'No artifacts yet' }));
+    unlinked.length ? unlinked.map((artifact) => renderArtifact(artifact, data)) : h('p', { className: 'empty', text: 'No artifacts yet' }));
   const commentSection = renderComments(task.task_id, comments);
   const restoreFocus = panel.contains(active);
   panel.replaceChildren(...[next, banner ? h('p', { className: 'alert', role: 'alert', text: banner }) : null,
@@ -552,7 +552,7 @@ function renderStepSendLabel(step, due) {
 // End Drawer action shortcuts
 
 function nullNode() { return document.createTextNode(''); }
-function renderStep(step, chooseStep, sendLabel, results = [], openSteps = null) {
+function renderStep(step, chooseStep, sendLabel, results = [], openSteps = null, cardData) {
   const attempts = step.intent?.attempts || [];
   const latest = attempts[attempts.length - 1];
   const status = step.role === 'user' ? (step.done ? ['done', 'Done'] : ['attention', 'Waiting for you']) : attemptStatus(latest);
@@ -614,7 +614,7 @@ function renderStep(step, chooseStep, sendLabel, results = [], openSteps = null)
     : null;
   if (resendButton || sendLabel) children.push(h('div', { className: 'actions' }, resendButton,
     sendLabel ? h('button', { type: 'button', className: 'secondary', text: sendLabel, onclick: chooseStep }) : null));
-  const content = h('div', { className: 'step-content' }, children, results.map((artifact) => renderArtifact(artifact)));
+  const content = h('div', { className: 'step-content' }, children, results.map((artifact) => renderArtifact(artifact, cardData)));
   const body = openSteps ? h('details', { className: 'step-disclosure' },
     h('summary', { id: `step-summary-${step.step_id}` }, number, ' ', step.title, ' ', statusLabel(['done', 'Done'], 'status-badge')),
     content) : content;
@@ -871,7 +871,7 @@ async function resend(intent, confirmUnknown, button) {
     pending.delete(key); live('Sent'); await loadDetail(currentId); refreshBoard();
   } catch { button.disabled = false; }
 }
-function renderArtifact(artifact) {
+function renderArtifact(artifact, cardData) {
   const artifactId = encodeURIComponent(artifact.artifact_id);
   const base = `/api/artifacts/${artifactId}/versions/${encodeURIComponent(artifact.latest_version)}`;
   const result = h('div', { className: 'artifact' }, h('h4', { text: artifact.name }), h('p', { className: 'meta', text: `${artifact.kind} · v${artifact.latest_version}` }));
@@ -895,9 +895,39 @@ function renderArtifact(artifact) {
     } catch { /* The request reports its own error. */ }
   } }));
   if (artifact.actions.includes('view_cells')) actions.append(h('button', { type: 'button', text: 'View cells', onclick: () => live('Cell viewing is not available in this interface.') }));
+  if (canApplyArtifact(artifact, cardData)) actions.append(applyArtifactButton(base));
   result.append(actions, preview);
   return result;
 }
+// Apply a board diff after a newer verdict
+function artifactVersionTime(artifact) {
+  return Date.parse(artifact.versions?.find((version) => version.version === artifact.latest_version)?.created_at);
+}
+function canApplyArtifact(artifact, cardData) {
+  if (artifact.kind !== 'diff' || artifact.created_by !== 'board' || !cardData) return false;
+  if (cardData.task.reasons?.some((reason) => reason.includes('not pass'))) return false;
+  const diffTime = artifactVersionTime(artifact);
+  return cardData.artifacts.some((item) => item.kind === 'verdict' && artifactVersionTime(item) > diffTime);
+}
+function applyArtifactButton(base) {
+  const path = `${base}/apply`;
+  const key = `apply:${base}`;
+  const button = h('button', { type: 'button', text: 'Apply to my checkout', onclick: async () => {
+    if (button.disabled) return;
+    button.disabled = true;
+    try {
+      const { files } = await api(path, { method: 'POST', quiet: true, body: JSON.stringify({ event_id: actionId(key, {}) }) });
+      pending.delete(key);
+      live(`Applied: ${files.length} files`);
+    } catch (error) {
+      live(error.code === 'checkout_not_clean'
+        ? 'Your folder has uncommitted changes; commit or stash them first.' : error.message, { persistent: true });
+      button.disabled = false;
+    }
+  } });
+  return button;
+}
+// End Apply a board diff after a newer verdict
 // Text preview size
 function textPreviewSize(shownBytes, sizeBytes) {
   return `Showing the first ${Math.round(shownBytes / 1024)} KB of ${Math.round(sizeBytes / 1024)} KB. Download to read the rest.`;
@@ -952,6 +982,7 @@ function pausedTargets(items) { return items.filter((item) => item.kind === 'pro
 const ISOLATION_MODES = [
   ['head', 'Own copy of the last commit'],
   ['working_tree', 'Own copy including uncommitted edits'],
+  ['head_with_diffs', 'Own copy of the last commit plus the checked diffs'],
   ['none', 'Edit my folder directly'],
 ];
 // What the user can ask of a profile that lists models by tier. Auto follows the step's role and the quota left.
@@ -979,7 +1010,10 @@ function acceptanceLine(item, check) {
   return { status, detail };
 }
 function modelChoiceText(attempt) { return attempt.model_choice ? `Model: ${attempt.model_choice.reason}` : null; }
-function defaultIsolation(role) { return role === 'implementer' ? 'head' : 'none'; }
+function defaultIsolation(role, hasBoardDiff) {
+  if (role === 'verifier' && hasBoardDiff) return 'head_with_diffs';
+  return role === 'implementer' ? 'head' : 'none';
+}
 function dispatchTarget(selected, isolation, tier) {
   if (selected.kind === 'profile') {
     const target = { adapter: selected.adapter, session_ref: selected.session_ref, isolation };
@@ -1010,6 +1044,7 @@ function decisionOptionsText(chosen, isolation, tier, inputCount) {
   const worktrees = {
     head: 'own copy of last commit',
     working_tree: 'own copy with uncommitted edits',
+    head_with_diffs: 'own copy plus diffs',
     none: 'edits your folder',
   };
   const models = { auto: 'Auto', strong: 'Strongest', balanced: 'Balanced', fast: 'Fastest' };
@@ -1049,6 +1084,21 @@ function decisionTargetGroups(items, role, repoId) {
 }
 // End Decision target groups
 
+// Step instruction templates
+function instructionTemplate(step) {
+  if (!step) return '';
+  const { role, title } = step;
+  const instructions = {
+    implementer: `Do: ${title}.\nOnly change: <files or folders>.\nCheck: run the tests before you finish.\nFinish this turn with a short note; do not ask questions.`,
+    verifier: `Verify: ${title} against the attached diff.\nCheck scope, behaviour and tests; do not edit files.\nWrite a verdict table (criterion | pass/fail/inconclusive | evidence) and attach it as kind verdict.`,
+    researcher: `Research: ${title}. Attach your findings and sources as a research note.`,
+    planner: `Plan: ${title}. Attach the implementation steps and their checks as a plan.`,
+    recorder: `Record: ${title}. Attach the outcome and the evidence for it.`,
+  };
+  return instructions[role] || '';
+}
+// End Step instruction templates
+
 function renderDecision(data, targetData, registerStepSelection = () => {}) {
   const id = data.task.task_id;
   const draftKey = `agent-handoff-draft:${id}`;
@@ -1086,6 +1136,7 @@ function renderDecision(data, targetData, registerStepSelection = () => {}) {
           const current = selections.get(id) || {};
           selections.set(id, { ...current, inputs: { ...(current.inputs || {}), [artifact.artifact_id]: box.checked } });
           syncOptions();
+          update();
         });
         inputBoxes.push({ artifact, box });
         return h('label', { className: 'checkbox decision-input-item' }, box,
@@ -1106,24 +1157,33 @@ function renderDecision(data, targetData, registerStepSelection = () => {}) {
   const save = h('button', { type: 'button', text: 'Save only' });
   const send = h('button', { type: 'button', className: 'primary', text: 'Save and send', disabled: true });
   const userStepNote = h('p', { className: 'note', hidden: true, text: 'Save only records this decision and marks the user step done.' });
-  const selectedRole = () => data.steps.find((item) => item.step_id === step.value)?.role;
+  const diffNote = h('p', { className: 'note', role: 'status', hidden: true, text: 'Check at least one diff under Options' });
+  const selectedStep = () => data.steps.find((item) => item.step_id === step.value);
+  const selectedRole = () => selectedStep()?.role;
   const syncTargets = (value) => {
     target.replaceChildren(h('option', { value: '', text: 'Choose a target' }), ...decisionTargetGroups(targets, selectedRole(), data.task.repo_id));
     target.value = value !== '' && targetListed(targets[Number(value)], data.task.repo_id) ? value : '';
     syncSelectTitle(target);
   };
+  let submitting = false;
   const update = () => {
     const isUserStep = selectedRole() === 'user';
+    const chosen = selectedTarget();
+    const diffRequired = (!chosen || chosen.kind === 'profile') && isolation.value === 'head_with_diffs'
+      && !inputBoxes.some(({ artifact, box }) => artifact.kind === 'diff' && box.checked);
     userStepNote.hidden = !isUserStep;
-    send.disabled = isUserStep || !textarea.value.trim() || !step.value || target.value === '' || !targetData.available;
-    save.disabled = !textarea.value.trim();
+    diffNote.hidden = !diffRequired;
+    send.disabled = submitting || isUserStep || diffRequired || !textarea.value.trim() || !step.value ||
+      !chosen || targetUnavailable(chosen) || !targetData.available;
+    save.disabled = submitting || !textarea.value.trim();
   };
-  textarea.addEventListener('input', () => { drafts.set(id, textarea.value); write('sessionStorage', draftKey, textarea.value); update(); });
+  const storeDraft = () => { drafts.set(id, textarea.value); write('sessionStorage', draftKey, textarea.value); };
+  textarea.addEventListener('input', () => { storeDraft(); update(); });
   const saved = selections.get(id) || {};
   if (saved.step) step.value = saved.step;
   const savedTarget = targets.findIndex((item) => item.session_ref === saved.target);
   syncTargets(savedTarget >= 0 ? String(savedTarget) : '');
-  const defaultFor = () => defaultIsolation(selectedRole());
+  const defaultFor = () => defaultIsolation(selectedRole(), hasBoardDiff);
   isolation.value = ISOLATION_MODES.some(([value]) => value === saved.isolation) ? saved.isolation : defaultFor();
   tier.value = TIER_CHOICES.some(([value]) => value === saved.tier) ? saved.tier : 'auto';
   const syncInputs = () => {
@@ -1137,6 +1197,10 @@ function renderDecision(data, targetData, registerStepSelection = () => {}) {
   };
   // Apply the same defaults for the step picker and the drawer shortcuts.
   const syncStep = () => {
+    if (!textarea.value && step.value !== (selections.get(id)?.step || '')) {
+      textarea.value = instructionTemplate(selectedStep());
+      if (textarea.value) storeDraft();
+    }
     isolation.value = defaultFor();
     remember({ step: step.value, isolation: isolation.value });
     syncTargets(target.value);
@@ -1163,6 +1227,7 @@ function renderDecision(data, targetData, registerStepSelection = () => {}) {
     remember({ isolation: isolation.value });
     syncSelectTitle(isolation);
     syncOptions();
+    update();
   });
   tier.addEventListener('change', () => {
     remember({ tier: tier.value });
@@ -1175,19 +1240,30 @@ function renderDecision(data, targetData, registerStepSelection = () => {}) {
   syncOptions();
   selects.forEach(syncSelectTitle);
   update();
-  save.addEventListener('click', () => submitDecision(false, data, textarea, step, target, isolation, tier, save, send, inputBoxes));
-  send.addEventListener('click', () => submitDecision(true, data, textarea, step, target, isolation, tier, save, send, inputBoxes));
+  const submit = async (dispatch) => {
+    if ((dispatch ? send : save).disabled) return;
+    submitting = true;
+    update();
+    try {
+      await submitDecision(dispatch, data, textarea, step, target, isolation, tier, inputBoxes);
+    } finally {
+      submitting = false;
+      update();
+    }
+  };
+  save.addEventListener('click', () => submit(false));
+  send.addEventListener('click', () => submit(true));
   return h('section', { id: 'decision', className: 'decision' }, h('h3', { text: 'Decision' }),
     h('div', { className: 'composer' },
       h('div', { className: 'field' }, h('label', { htmlFor: 'decision-text', text: 'Decision text' }), textarea),
       h('div', { className: 'decision-fields' },
         h('div', { className: 'field' }, h('label', { htmlFor: 'decision-step', text: 'Step' }), step),
         h('div', { className: 'field' }, h('label', { htmlFor: 'decision-target', text: 'Target' }), target)),
-      options, userStepNote, !targetData.available ? h('p', { className: 'note', text: targetData.note }) : null,
+      options, diffNote, userStepNote, !targetData.available ? h('p', { className: 'note', text: targetData.note }) : null,
       h('div', { className: 'composer-footer' }, h('p', { className: 'note', text: 'Only Save and send starts an agent.' }),
         h('div', { className: 'actions' }, save, send))));
 }
-async function submitDecision(dispatch, data, textarea, step, target, isolation, tier, save, send, inputBoxes = []) {
+async function submitDecision(dispatch, data, textarea, step, target, isolation, tier, inputBoxes = []) {
   const isUserStep = data.steps.find((item) => item.step_id === step.value)?.role === 'user';
   if (dispatch && isUserStep) return;
   const payload = { text: textarea.value, expected_revision: data.task.revision, viewed_artifacts: data.artifacts.map((item) => ({ artifact_id: item.artifact_id, version: item.latest_version })) };
@@ -1200,7 +1276,6 @@ async function submitDecision(dispatch, data, textarea, step, target, isolation,
     payload.step_id = step.value;
   }
   const key = `decision:${data.task.task_id}:${dispatch}`;
-  save.disabled = send.disabled = true;
   try {
     await api(`/api/tasks/${encodeURIComponent(data.task.task_id)}/${dispatch ? 'dispatch' : 'decisions'}`, { method: 'POST', body: JSON.stringify({ ...payload, event_id: actionId(key, payload) }) });
     pending.delete(key); drafts.set(data.task.task_id, ''); write('sessionStorage', `agent-handoff-draft:${data.task.task_id}`, '');
@@ -1214,7 +1289,7 @@ async function submitDecision(dispatch, data, textarea, step, target, isolation,
         message = `An artifact changed while you were editing: ${name} v${change?.viewed_version} -> v${change?.current_version}`;
       }
       await loadDetail(data.task.task_id, message);
-    } else { save.disabled = false; send.disabled = isUserStep || !textarea.value.trim() || !step.value || target.value === ''; }
+    }
   }
 }
 function defaultInputChecked(artifact, role, hasBoardDiff) {
@@ -1342,9 +1417,31 @@ function formErrorField(error, rules, fallback) {
   const hint = error.data?.field || error.message;
   return rules.find(([pattern]) => pattern.test(hint))?.[1] || fallback;
 }
+function machineAcceptance({ key, label }) {
+  return { text: label, check: 'machine', command: key };
+}
+function postStep(taskPath, key, payload) {
+  return api(`${taskPath}/steps`, { method: 'POST', quiet: true,
+    body: JSON.stringify({ ...payload, event_id: actionId(key, payload) }) });
+}
 // End card form helpers
 
 // New card drawer
+const CARD_TEMPLATES = {
+  'build-verify': ['implementer', 'verifier'],
+  'research-build-verify': ['researcher', 'implementer', 'verifier'],
+};
+async function addTemplateSteps(id, roles) {
+  const path = `/api/tasks/${encodeURIComponent(id)}`;
+  const { checks = [] } = await api(path, { quiet: true });
+  const steps = {
+    researcher: { title: 'Research', acceptance: [] },
+    implementer: { title: 'Build', acceptance: checks.map(machineAcceptance) },
+    verifier: { title: 'Verify', acceptance: [{ text: 'Verdict attached', check: 'human' }] },
+  };
+  for (const role of roles) await postStep(path, `template-step:${id}:${role}`, { ...steps[role], role });
+  for (const role of roles) pending.delete(`template-step:${id}:${role}`);
+}
 let newCardOpener;
 let newCardSequence = 0;
 function openNewCard(event) {
@@ -1385,14 +1482,19 @@ async function submitNewCard(event) {
   }
   const repositoryField = path ? folderField : repoField;
   const payload = path ? { title: name, repo_path: path } : { title: name, repo_id: repo.value };
+  const template = $('new-card-template');
+  const roles = CARD_TEMPLATES[template.value];
   const key = 'new-card';
   const sequence = newCardSequence;
-  button.disabled = true;
+  let card;
+  button.disabled = template.disabled = title.disabled = repo.disabled = folder.disabled = true;
   try {
-    const card = await api('/api/tasks', { method: 'POST', quiet: true,
+    card = await api('/api/tasks', { method: 'POST', quiet: true,
       body: JSON.stringify({ ...payload, event_id: actionId(key, payload) }) });
+    if (roles) await addTemplateSteps(card.task_id, roles);
     pending.delete(key);
     title.value = folder.value = '';
+    template.value = 'empty';
     const stillOpen = sequence === newCardSequence;
     if (stillOpen) closeNewCard();
     const closedSequence = newCardSequence;
@@ -1401,7 +1503,11 @@ async function submitNewCard(event) {
       await openDetail(card.task_id, card.title, findCard(card.task_id) ? null : $('new-card-open'));
     }
   } catch (error) {
-    if (error.code === 'invalid_input') {
+    title.disabled = repo.disabled = folder.disabled = false;
+    if (card) {
+      formError.textContent = `Card ${card.task_id} was created. Could not add the template steps: ${error.message}`;
+      refreshBoard();
+    } else if (error.code === 'invalid_input') {
       const field = formErrorField(error, [[/title/i, titleField]], repositoryField);
       if (sequence === newCardSequence) setFieldError(field, error.message);
       else field[1].textContent = error.message;
@@ -1409,7 +1515,7 @@ async function submitNewCard(event) {
       formError.textContent = error.message;
     }
   } finally {
-    button.disabled = false;
+    button.disabled = template.disabled = title.disabled = repo.disabled = folder.disabled = false;
   }
 }
 $('new-card-open').addEventListener('click', openNewCard);
@@ -1425,12 +1531,13 @@ $('new-card').addEventListener('click', (event) => {
 // End New card drawer
 
 // Add step form
-function renderAddStep(id) {
+function renderAddStep(id, checks = []) {
   const title = h('input', { id: 'add-step-title', required: true, 'aria-describedby': 'add-step-title-error' });
   const role = h('select', { id: 'add-step-role', 'aria-describedby': 'add-step-role-error' },
     ['planner', 'researcher', 'implementer', 'verifier', 'recorder', 'user'].map((value) =>
       h('option', { value, text: value })));
   const criteria = h('textarea', { id: 'add-step-acceptance', 'aria-describedby': 'add-step-acceptance-error' });
+  const checkboxes = checks.map((check) => ({ check, box: h('input', { type: 'checkbox' }) }));
   const errorMessage = (id) => h('p', { id, className: 'field-error', role: 'alert' });
   const titleError = errorMessage('add-step-title-error');
   const roleError = errorMessage('add-step-role-error');
@@ -1448,7 +1555,10 @@ function renderAddStep(id) {
       setFieldError(titleField, 'Enter a step title.');
       return;
     }
-    const acceptance = acceptanceCriteria(criteria.value);
+    const acceptance = [
+      ...acceptanceCriteria(criteria.value),
+      ...checkboxes.filter(({ box }) => box.checked).map(({ check }) => machineAcceptance(check)),
+    ];
     if (acceptance.length > 10) {
       setFieldError(criteriaField, 'Enter at most 10 acceptance criteria.');
       return;
@@ -1457,10 +1567,10 @@ function renderAddStep(id) {
     const key = `add-step:${id}`;
     button.disabled = true;
     try {
-      await api(`/api/tasks/${encodeURIComponent(id)}/steps`, { method: 'POST', quiet: true,
-        body: JSON.stringify({ ...payload, event_id: actionId(key, payload) }) });
+      await postStep(`/api/tasks/${encodeURIComponent(id)}`, key, payload);
       pending.delete(key);
       title.value = criteria.value = '';
+      for (const { box } of checkboxes) box.checked = false;
       if (currentId === id) await loadDetail(id);
       await refreshBoard();
     } catch (error) {
@@ -1477,11 +1587,65 @@ function renderAddStep(id) {
   h('div', { className: 'field' }, h('label', { htmlFor: 'add-step-title', text: 'Title' }), title, titleError),
   h('div', { className: 'field' }, h('label', { htmlFor: 'add-step-role', text: 'Role' }), role, roleError),
   h('div', { className: 'field' }, h('label', { htmlFor: 'add-step-acceptance', text: 'Acceptance criteria, one per line' }),
-    criteria, criteriaError),
+    criteria, checkboxes.length ? h('div', { className: 'approved-checks' },
+      checkboxes.map(({ check, box }) => h('label', { className: 'checkbox' }, box, `Run: ${check.label}`))) : null,
+    criteriaError),
   formError, h('p', { className: 'note', text: 'Adding a step does not start an agent.' }),
   h('div', { className: 'actions' }, button));
 }
 // End Add step form
+
+// Quick send from the board toolbar
+async function submitQuickSend(event) {
+  event.preventDefault();
+  const input = $('quick-send-text');
+  const button = $('quick-send-submit');
+  if (button.disabled || !input.value.trim()) return;
+  const repo = $('repo');
+  const repoId = repo.value;
+  if (!repoId) {
+    repo.focus();
+    live('Pick a repository first');
+    return;
+  }
+  const text = input.value;
+  const title = Array.from(text.trim()).slice(0, 80).join('');
+  const key = 'quick-send';
+  let card;
+  input.disabled = button.disabled = true;
+  try {
+    const targetData = await api('/api/targets', { quiet: true });
+    const pool = targetData.targets?.find((item) => item.session_ref === 'pool:antigravity');
+    if (!targetData.available || !pool || pool.usable === false) {
+      const reason = !targetData.available ? targetData.note : pool?.note;
+      live(`The antigravity pool is unavailable${reason ? `: ${reason}` : '.'}`, { persistent: true });
+      return;
+    }
+    card = await api('/api/tasks', { method: 'POST', quiet: true,
+      body: JSON.stringify({ title, repo_id: repoId, event_id: actionId(key, { repoId, text }) }) });
+    const path = `/api/tasks/${encodeURIComponent(card.task_id)}`;
+    const { checks = [] } = await api(path, { quiet: true });
+    const stepKey = `${key}:step:${card.task_id}`;
+    const sendKey = `${key}:dispatch:${card.task_id}`;
+    const step = await postStep(path, stepKey, { title: 'Do it', role: 'implementer', acceptance: checks.map(machineAcceptance) });
+    const payload = { step_id: step.step_id, text, target: dispatchTarget(pool, 'head', 'auto') };
+    await api(`${path}/dispatch`, { method: 'POST', quiet: true,
+      body: JSON.stringify({ ...payload, event_id: actionId(sendKey, payload) }) });
+    for (const used of [key, stepKey, sendKey]) pending.delete(used);
+    input.value = '';
+    await refreshBoard();
+    await openDetail(card.task_id, card.title || title, findCard(card.task_id) ? null : input);
+    live(`Sent to ${card.task_id}`);
+  } catch (error) {
+    live(card ? `Card ${card.task_id} was created. Could not send: ${error.message}`
+      : `Could not send: ${error.message}`, { persistent: true });
+    if (card) refreshBoard();
+  } finally {
+    input.disabled = button.disabled = false;
+  }
+}
+$('quick-send').addEventListener('submit', submitQuickSend);
+// End Quick send from the board toolbar
 
 document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible') refreshBoard(); });
 refreshBoard();
