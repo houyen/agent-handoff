@@ -10,11 +10,19 @@ import secrets
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-from . import intents, repos
+from . import apply_diff, intents, repos
 from .roles import RoleBriefs
 from .attempts import ACTIVE_STATES
 from .blobs import list_blob_hashes, store_blob, verify_blob
-from .errors import ArtifactMissing, ChecksumMismatch, InputChanged, InvalidInput, NotFound, RevisionConflict
+from .errors import (
+    ArtifactMissing,
+    ChecksumMismatch,
+    EventConflict,
+    InputChanged,
+    InvalidInput,
+    NotFound,
+    RevisionConflict,
+)
 from .store import Store, utc_now
 
 ROLES = ("planner", "researcher", "implementer", "verifier", "recorder", "user")
@@ -309,6 +317,47 @@ class Board:
     def artifact_name(self, artifact_id: str) -> str | None:
         row = self.store.conn.execute("SELECT name FROM artifacts WHERE artifact_id = ?", (artifact_id,)).fetchone()
         return row["name"] if row else None
+
+    def apply_diff_artifact(self, artifact_id: str, version: int, event_id: str | None = None) -> dict:
+        """Apply a verified `diff` artifact version to the card's checkout and record a system comment."""
+        if event_id is not None:
+            seen = self.store.conn.execute(
+                "SELECT kind, result_json FROM events WHERE event_id = ?", (event_id,)
+            ).fetchone()
+            if seen is not None:
+                if seen["kind"] != "artifact.apply":
+                    raise EventConflict(
+                        f"event id {event_id!r} was already used for {seen['kind']!r}, not 'artifact.apply'"
+                    )
+                return json.loads(seen["result_json"])
+
+        artifact = self.store.conn.execute(
+            "SELECT artifact_id, task_id, name, kind FROM artifacts WHERE artifact_id = ?",
+            (artifact_id,),
+        ).fetchone()
+        if artifact is None:
+            raise NotFound(f"artifact {artifact_id} not found")
+        if artifact["kind"] != "diff":
+            raise InvalidInput(f"artifact {artifact_id} has kind {artifact['kind']!r}; only 'diff' artifacts can be applied")
+
+        opened = self.open_artifact(artifact_id, version=version)
+        checkout = self.repo_checkout_path(artifact["task_id"])
+        if checkout is None:
+            raise InvalidInput("no checkout of this repository exists on this machine")
+
+        patch_bytes = Path(opened["path"]).read_bytes()
+        files = apply_diff.apply_patch(checkout, patch_bytes)
+        result = {"applied": True, "files": files}
+        comment_body = f"Applied {artifact['name']} v{opened['version']} to the checkout."
+
+        def record() -> dict:
+            self.store.conn.execute(
+                "INSERT INTO comments (task_id, author, author_kind, body, created_at) VALUES (?, ?, ?, ?, ?)",
+                (artifact["task_id"], "system", "system", comment_body, utc_now()),
+            )
+            return result
+
+        return self.store.run_idempotent(event_id, "artifact.apply", record)
 
     def unreferenced_blobs(self) -> set[str]:
         """Blob files no artifact version points to (left by a crash between copy and commit)."""

@@ -115,6 +115,7 @@ agent-handoff board wait --attempt AT-1
 agent-handoff board reply --attempt AT-1 --message MSG-1 --text "Use UTF-8."
 agent-handoff board step done --task T-1 --step T-1.S2 --note "Approved"
 agent-handoff board worktree remove --attempt AT-1
+agent-handoff board artifact apply --artifact A-1 --version 1
 ```
 
 Every write sends a deterministic `event_id` (overridable with `--event-id`) so retrying the same command is harmless. `board wait` exits `0` when the attempt finishes or has an open agent message, and `3` on timeout. Machine acceptance criteria with commands (`--accept-run`) remain CLI-only via `agent-handoff step add --accept-run`.

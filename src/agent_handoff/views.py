@@ -23,11 +23,63 @@ HEALTH_HASH_LIMIT_BYTES = 50 * 1024 * 1024  # larger files are only size-checked
 # `<criterion>: pass - <evidence>`; also accepts dash-separated lines such as `<criterion> - fail - <evidence>`
 # (agents vary). The verdict word must sit between separators, so a word inside the evidence text never counts.
 _VERDICT_LINE = re.compile(r"(?:[:\u2014\u2013-])\s*(pass|fail|inconclusive)\s*(?=[:\u2014\u2013-]|$)", re.IGNORECASE)
+_TABLE_SEP_CELL = re.compile(r"^:?-+:?$")
+_TABLE_VERDICT_CELL = re.compile(
+    r"^(?:\*\*(pass|fail|inconclusive)\*\*|`(pass|fail|inconclusive)`|(pass|fail|inconclusive))(?:$|[ (])",
+    re.IGNORECASE,
+)
 VERDICT_READ_LIMIT_BYTES = 64 * 1024
 
 
+def _table_cells(line: str) -> list[str] | None:
+    stripped = line.strip()
+    if len(stripped) < 2 or not stripped.startswith("|") or not stripped.endswith("|"):
+        return None
+    return [cell.strip() for cell in stripped[1:-1].split("|")]
+
+
+def _is_table_separator(cells: list[str] | None) -> bool:
+    return bool(cells) and all(_TABLE_SEP_CELL.fullmatch(cell) for cell in cells)
+
+
+def _cell_verdict(cell: str) -> str | None:
+    text = cell.strip()
+    while True:
+        match = _TABLE_VERDICT_CELL.match(text)
+        if match is not None:
+            return (match.group(1) or match.group(2) or match.group(3)).lower()
+        if len(text) > 4 and text.startswith("**") and text.endswith("**"):
+            text = text[2:-2].strip()
+        elif len(text) > 2 and text.startswith("`") and text.endswith("`"):
+            text = text[1:-1].strip()
+        else:
+            return None
+
+
+def _extract_verdicts(text: str) -> list[str]:
+    lines = text.splitlines()
+    parsed = [_table_cells(line) for line in lines]
+    verdicts: list[str] = []
+    for index, (line, cells) in enumerate(zip(lines, parsed)):
+        if cells is not None:
+            if _is_table_separator(cells):
+                continue
+            if index + 1 < len(parsed) and _is_table_separator(parsed[index + 1]):
+                continue  # table header row
+            for cell in cells[1:]:
+                verdict = _cell_verdict(cell)
+                if verdict is not None:
+                    verdicts.append(verdict)
+                    break
+            continue
+        match = _VERDICT_LINE.search(line)
+        if match is not None:
+            verdicts.append(match.group(1).lower())
+    return verdicts
+
+
 def _verdict_reasons(board: Board, conn: sqlite3.Connection, task_id: str) -> list[str]:
-    """A verdict is one line per criterion. Anything other than `pass` (or a verdict with no lines) needs a person.
+    """A verdict is one line or table row per criterion. Anything other than `pass` (or none) needs a person.
 
     The agent finishing its work is not the same as the work passing: an attempt can be `succeeded` while the
     verdict says `inconclusive`, and the card must not look done then.
@@ -44,7 +96,7 @@ def _verdict_reasons(board: Board, conn: sqlite3.Connection, task_id: str) -> li
         except (ArtifactMissing, ChecksumMismatch):
             continue  # reported by the artifact health check
         text = path.read_bytes()[:VERDICT_READ_LIMIT_BYTES].decode("utf-8", errors="replace")
-        verdicts = [m.group(1).lower() for line in text.splitlines() if (m := _VERDICT_LINE.search(line))]
+        verdicts = _extract_verdicts(text)
         if not verdicts:
             reasons.append(f"verdict {row['name']} has no per-criterion lines")
         elif any(v != "pass" for v in verdicts):

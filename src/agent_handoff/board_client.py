@@ -207,3 +207,17 @@ def remove_worktree(
 ) -> dict:
     path = f"/api/attempts/{quote(attempt_id, safe='')}/worktree/remove"
     return _post(url, home, "worktree-remove", path, {}, event_id=event_id)
+
+
+def apply_artifact(
+    url: str | None,
+    home: Path | str,
+    artifact_id: str,
+    version: int,
+    *,
+    event_id: str | None = None,
+) -> dict:
+    if isinstance(version, bool) or not isinstance(version, int) or version < 1:
+        raise InvalidInput("--version must be a positive integer")
+    path = f"/api/artifacts/{quote(artifact_id, safe='')}/versions/{version}/apply"
+    return _post(url, home, "artifact-apply", path, {}, event_id=event_id)

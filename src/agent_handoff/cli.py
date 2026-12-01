@@ -288,6 +288,12 @@ def _add_board_parser(groups: argparse._SubParsersAction) -> None:
     wt_remove.add_argument("--attempt", required=True)
     _add_board_common_args(wt_remove, write=True)
 
+    art = board_groups.add_parser("artifact").add_subparsers(dest="action", required=True)
+    art_apply = art.add_parser("apply", help="apply a diff artifact to the card's repository checkout")
+    art_apply.add_argument("--artifact", required=True)
+    art_apply.add_argument("--version", type=int, required=True)
+    _add_board_common_args(art_apply, write=True)
+
 
 def _read_text_arg(text: str | None, text_file: str | None) -> str:
     if text is not None and text_file is not None:
@@ -335,6 +341,8 @@ def _run_board(args: argparse.Namespace) -> dict:
         )
     if args.board_group == "worktree" and args.action == "remove":
         return board_client.remove_worktree(args.url, args.home, args.attempt, event_id=args.event_id)
+    if args.board_group == "artifact" and args.action == "apply":
+        return board_client.apply_artifact(args.url, args.home, args.artifact, args.version, event_id=args.event_id)
     raise BoardError(f"unknown command: board {args.board_group}")
 
 

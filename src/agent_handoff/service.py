@@ -28,6 +28,7 @@ from typing import Callable
 from urllib.parse import parse_qs, urlparse
 
 from . import views
+from .apply_diff import CheckoutNotClean, DiffDoesNotApply
 from .intents import AlreadyReplied
 from .blobs import verify_blob
 from .board import ACCEPTANCE_CHECKS, ROLES, Board
@@ -228,6 +229,7 @@ class AgentHandoffService:
             ("POST", r"^/api/tasks/([^/]+)/steps/([^/]+)/done$", self._post_step_done),
             ("GET", r"^/api/artifacts/([^/]+)/versions/(\d+)/preview$", self._get_preview),
             ("GET", r"^/api/artifacts/([^/]+)/versions/(\d+)/content$", self._get_content),
+            ("POST", r"^/api/artifacts/([^/]+)/versions/(\d+)/apply$", self._post_artifact_apply),
             ("POST", r"^/api/tasks/([^/]+)/comments$", self._post_comment),
             ("POST", r"^/api/tasks/([^/]+)/decisions$", self._post_decision),
             ("POST", r"^/api/tasks/([^/]+)/dispatch$", self._post_dispatch),
@@ -346,6 +348,12 @@ class AgentHandoffService:
     def _get_content(self, who, _query, _body, artifact_id, version):
         opened, path = self._artifact_blob(who, artifact_id, int(version))
         return _Raw(path.read_bytes(), "application/octet-stream", f'attachment; filename="{artifact_id}-v{version}.bin"')
+
+    def _post_artifact_apply(self, who, _query, body, artifact_id, version):
+        who.require_user()
+        event_id = _require_event_id(body)
+        with self.lock:
+            return self.board.apply_diff_artifact(artifact_id, int(version), event_id=event_id)
 
     # ---- write handlers -------------------------------------------------------------------
 
@@ -747,7 +755,7 @@ class AgentHandoffService:
                             if task_id:
                                 detail["task"] = views.card_detail(service.board, task_id.group(1))["task"]
                     self._fail(409, error.code, error.message, detail)
-                except (ArtifactMissing, ChecksumMismatch, AlreadyReplied) as error:
+                except (ArtifactMissing, ChecksumMismatch, AlreadyReplied, CheckoutNotClean, DiffDoesNotApply) as error:
                     self._fail(409, error.code, error.message)
                 except BoardError as error:
                     self._fail(400, error.code, error.message)
