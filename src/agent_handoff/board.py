@@ -10,7 +10,7 @@ import secrets
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-from . import apply_diff, intents, repos
+from . import apply_diff, intents, repos, views
 from .roles import RoleBriefs
 from .attempts import ACTIVE_STATES
 from .blobs import list_blob_hashes, store_blob, verify_blob
@@ -330,6 +330,48 @@ class Board:
     def artifact_name(self, artifact_id: str) -> str | None:
         row = self.store.conn.execute("SELECT name FROM artifacts WHERE artifact_id = ?", (artifact_id,)).fetchone()
         return row["name"] if row else None
+
+    def verdict_accepted(self, artifact_id: str, version: int) -> dict | None:
+        row = self.store.conn.execute(
+            "SELECT value FROM settings WHERE key = ?", (f"verdict_accepted:{artifact_id}:{version}",)
+        ).fetchone()
+        return json.loads(row["value"]) if row else None
+
+    def accept_verdict(self, artifact_id: str, version: int, note: str = "", event_id: str | None = None) -> dict:
+        if not isinstance(note, str):
+            raise InvalidInput("note must be text")
+        note = note.strip()
+
+        def operation() -> dict:
+            conn = self.store.conn
+            artifact = conn.execute(
+                "SELECT task_id, name, kind FROM artifacts WHERE artifact_id = ?", (artifact_id,)
+            ).fetchone()
+            if artifact is None:
+                raise NotFound(f"artifact {artifact_id} not found")
+            if artifact["kind"] != "verdict":
+                raise InvalidInput("only verdict artifacts can be accepted")
+            accepted = self.verdict_accepted(artifact_id, version)
+            if accepted is None:
+                opened = self.open_artifact(artifact_id, version)
+                failing, total = views.verdict_counts(Path(opened["path"]))
+                now = utc_now()
+                accepted = {"by": "user", "at": now, "note": note}
+                conn.execute(
+                    "INSERT INTO settings (key, value, updated_at) VALUES (?, ?, ?)",
+                    (f"verdict_accepted:{artifact_id}:{version}", json.dumps(accepted), now),
+                )
+                body = f"Accepted {artifact['name']} v{version} ({failing} of {total} criteria not pass)"
+                if note:
+                    body += f"\n\n{note}"
+                conn.execute(
+                    "INSERT INTO comments (task_id, author, author_kind, body, created_at) VALUES (?, ?, ?, ?, ?)",
+                    (artifact["task_id"], "user", "user", body, now),
+                )
+                self._touch_task(artifact["task_id"])
+            return {"artifact_id": artifact_id, "version": version, "accepted": accepted}
+
+        return self.store.run_idempotent(event_id, "artifact.accept", operation)
 
     def apply_diff_artifact(self, artifact_id: str, version: int, event_id: str | None = None) -> dict:
         """Apply a verified `diff` artifact version to the card's checkout and record a system comment."""

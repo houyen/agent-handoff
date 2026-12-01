@@ -281,6 +281,40 @@ assert.ok(calls[0][2]);
 assert.deepEqual(calls[2], calls[0]);
 """)
 
+    def test_verdict_acceptance_renders_only_for_review_and_sends_optional_note(self):
+        self.run_node(
+            extract("// Relative time", "// End relative time")
+            + extract("function renderArtifact", "// A target is a live terminal"), r"""
+const textPreviewButton = () => h('button', { text: 'Preview' });
+const verdict = { artifact_id: 'A-7', name: 'visual.md', kind: 'verdict', latest_version: 2,
+  actions: ['open_text'], verdict_reason: 'verdict visual.md: 1 of 2 criteria are not pass', accepted: null };
+const accepted = { ...verdict, accepted: { by: 'user', at: '2026-12-01T00:00:00Z', note: 'Reviewed' } };
+assert.equal(button(renderArtifact({ ...verdict, verdict_reason: null }), 'Accept verdict'), undefined);
+assert.equal(button(renderArtifact({ ...verdict, kind: 'plan' }), 'Accept verdict'), undefined);
+const acceptedView = renderArtifact(accepted);
+assert.equal(button(acceptedView, 'Accept verdict'), undefined);
+assert.match(acceptedView.textContent, /Accepted by you · .+/);
+
+const view = renderArtifact(verdict);
+assert.ok(button(view, 'Preview'));
+const control = button(view, 'Accept verdict');
+control.listeners.click();
+let form = find(view, (node) => node.tagName === 'form');
+assert.ok(form);
+button(form, 'Cancel').listeners.click();
+assert.equal(find(view, (node) => node.tagName === 'form'), undefined);
+control.listeners.click();
+form = find(view, (node) => node.tagName === 'form');
+find(form, (node) => node.tagName === 'textarea').value = ' Reviewed light and dark ';
+currentId = 'T-1';
+apiHandler = async (path, options) => { calls.push([path, options.method, JSON.parse(options.body)]); };
+await Promise.all([submit(form), submit(form)]);
+assert.equal(calls.length, 1);
+assert.deepEqual(calls[0].slice(0, 2), ['/api/artifacts/A-7/versions/2/accept', 'POST']);
+assert.equal(calls[0][2].note, 'Reviewed light and dark');
+assert.ok(calls[0][2].event_id);
+""")
+
     def test_toolbar_and_card_markup_offer_the_requested_controls(self):
         markup = (WEB / "index.html").read_text(encoding="utf-8")
         self.assertLess(markup.index('placeholder="Quick send: describe a small job"'), markup.index('id="search"'))

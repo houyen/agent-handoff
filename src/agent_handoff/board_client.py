@@ -221,3 +221,18 @@ def apply_artifact(
         raise InvalidInput("--version must be a positive integer")
     path = f"/api/artifacts/{quote(artifact_id, safe='')}/versions/{version}/apply"
     return _post(url, home, "artifact-apply", path, {}, event_id=event_id)
+
+
+def accept_artifact(
+    url: str | None,
+    home: Path | str,
+    artifact_id: str,
+    version: int,
+    note: str = "",
+    *,
+    event_id: str | None = None,
+) -> dict:
+    if isinstance(version, bool) or not isinstance(version, int) or version < 1:
+        raise InvalidInput("--version must be a positive integer")
+    path = f"/api/artifacts/{quote(artifact_id, safe='')}/versions/{version}/accept"
+    return _post(url, home, "artifact-accept", path, {"note": note}, event_id=event_id)

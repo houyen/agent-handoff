@@ -9,11 +9,15 @@ from __future__ import annotations
 import json
 import re
 import sqlite3
+from pathlib import Path
+from typing import TYPE_CHECKING
 
 from . import intents
 from .blobs import quick_check, verify_blob
-from .board import Board
 from .errors import ArtifactMissing, ChecksumMismatch
+
+if TYPE_CHECKING:
+    from .board import Board
 
 COLUMNS = ("ready", "in_progress", "needs_user", "done")
 ACTIVE = frozenset({"queued", "claimed", "accepted", "running"})
@@ -78,30 +82,39 @@ def _extract_verdicts(text: str) -> list[str]:
     return verdicts
 
 
-def _verdict_reasons(board: Board, conn: sqlite3.Connection, task_id: str) -> list[str]:
+def verdict_counts(path: Path) -> tuple[int, int]:
+    with path.open("rb") as stream:
+        text = stream.read(VERDICT_READ_LIMIT_BYTES).decode("utf-8", errors="replace")
+    verdicts = _extract_verdicts(text)
+    return sum(verdict != "pass" for verdict in verdicts), len(verdicts)
+
+
+def _verdict_reasons(board: Board, conn: sqlite3.Connection, task_id: str) -> dict[str, tuple[str, int]]:
     """A verdict is one line or table row per criterion. Anything other than `pass` (or none) needs a person.
 
     The agent finishing its work is not the same as the work passing: an attempt can be `succeeded` while the
     verdict says `inconclusive`, and the card must not look done then.
     """
-    reasons = []
+    reasons = {}
     for row in conn.execute(
-        "SELECT a.name, v.sha256 FROM artifacts a JOIN artifact_versions v ON v.artifact_id = a.artifact_id"
+        "SELECT a.artifact_id, a.name, v.version, v.sha256 FROM artifacts a"
+        " JOIN artifact_versions v ON v.artifact_id = a.artifact_id"
         " WHERE a.task_id = ? AND a.kind = 'verdict' AND v.version ="
         " (SELECT MAX(version) FROM artifact_versions WHERE artifact_id = a.artifact_id)",
         (task_id,),
     ):
+        artifact_id, name = row["artifact_id"], row["name"]
+        if board.verdict_accepted(artifact_id, row["version"]) is not None:
+            continue
         try:
             path = verify_blob(board.store, row["sha256"])
         except (ArtifactMissing, ChecksumMismatch):
             continue  # reported by the artifact health check
-        text = path.read_bytes()[:VERDICT_READ_LIMIT_BYTES].decode("utf-8", errors="replace")
-        verdicts = _extract_verdicts(text)
-        if not verdicts:
-            reasons.append(f"verdict {row['name']} has no per-criterion lines")
-        elif any(v != "pass" for v in verdicts):
-            failing = sum(1 for v in verdicts if v != "pass")
-            reasons.append(f"verdict {row['name']}: {failing} of {len(verdicts)} criteria are not pass")
+        failing, total = verdict_counts(path)
+        if not total:
+            reasons[artifact_id] = (f"verdict {name} has no per-criterion lines", 0)
+        elif failing:
+            reasons[artifact_id] = (f"verdict {name}: {failing} of {total} criteria are not pass", failing)
     return reasons
 
 
@@ -231,9 +244,11 @@ def derive_status(conn: sqlite3.Connection, task_id: str, board: Board | None = 
         if latest["intent_status"] in ("stale", "blocked") and state not in ACTIVE and state != "succeeded":
             reasons.append(f"step {position}: input is {latest['intent_status']}")
 
+    verdict_reviews = {}
     if board is not None:
         reasons += _unhealthy_artifacts(board, conn, task_id)
-        reasons += _verdict_reasons(board, conn, task_id)
+        verdict_reviews = _verdict_reasons(board, conn, task_id)
+        reasons += [reason for reason, _ in verdict_reviews.values()]
 
     if reasons:
         status = "needs_user"
@@ -246,6 +261,7 @@ def derive_status(conn: sqlite3.Connection, task_id: str, board: Board | None = 
     return {
         "status": status,
         "reasons": reasons,
+        "verdict_reviews": verdict_reviews,
         "steps_total": len(steps),
         "steps_done": done_steps,
         "active_label": active_label,
@@ -341,6 +357,9 @@ def card_detail(board: Board, task_id: str) -> dict:
 
     artifacts = []
     for artifact in task["artifacts"]:
+        artifact_id = artifact["artifact_id"]
+        version = artifact["latest_version"]
+        verdict_reason, reason_count = derived["verdict_reviews"].get(artifact_id, (None, 0))
         versions = [
             {
                 "version": v["version"],
@@ -374,6 +393,9 @@ def card_detail(board: Board, task_id: str) -> dict:
                 "health": health,
                 "versions": versions,
                 "actions": _artifact_actions(artifact["name"], artifact["kind"], newest),
+                "accepted": board.verdict_accepted(artifact_id, version) if artifact["kind"] == "verdict" else None,
+                "verdict_reason": verdict_reason,
+                "verdict_reason_count": reason_count,
             }
         )
 

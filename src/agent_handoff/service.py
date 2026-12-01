@@ -230,6 +230,7 @@ class AgentHandoffService:
             ("GET", r"^/api/artifacts/([^/]+)/versions/(\d+)/preview$", self._get_preview),
             ("GET", r"^/api/artifacts/([^/]+)/versions/(\d+)/content$", self._get_content),
             ("POST", r"^/api/artifacts/([^/]+)/versions/(\d+)/apply$", self._post_artifact_apply),
+            ("POST", r"^/api/artifacts/([^/]+)/versions/(\d+)/accept$", self._post_artifact_accept),
             ("POST", r"^/api/tasks/([^/]+)/comments$", self._post_comment),
             ("POST", r"^/api/tasks/([^/]+)/decisions$", self._post_decision),
             ("POST", r"^/api/tasks/([^/]+)/dispatch$", self._post_dispatch),
@@ -359,6 +360,12 @@ class AgentHandoffService:
         event_id = _require_event_id(body)
         with self.lock:
             return self.board.apply_diff_artifact(artifact_id, int(version), event_id=event_id)
+
+    def _post_artifact_accept(self, who, _query, body, artifact_id, version):
+        who.require_user()
+        event_id = _require_event_id(body)
+        with self.lock:
+            return self.board.accept_verdict(artifact_id, int(version), note=body.get("note", ""), event_id=event_id)
 
     # ---- write handlers -------------------------------------------------------------------
 

@@ -15,6 +15,28 @@ class NextActionUiTest(unittest.TestCase):
         )
         self.assertEqual(result.returncode, 0, result.stderr)
 
+    def test_verdict_review_is_next_only_when_all_reasons_are_verdicts(self):
+        self.run_node(extract("function renderDetail", "function nullNode"), r"""
+const first = { artifact_id: 'A-7', name: 'visual.md', kind: 'verdict',
+  accepted: null, verdict_reason: 'verdict visual.md: 1 of 2 criteria are not pass' };
+const second = { ...first, artifact_id: 'A-8', name: 'layout.md',
+  verdict_reason: 'verdict layout.md has no per-criterion lines' };
+const reasons = [first.verdict_reason, second.verdict_reason];
+const data = { task: { reasons }, artifacts: [first, second], steps: [] };
+const next = nextAction(data);
+assert.equal(next.text, 'Verdict visual.md needs your review');
+assert.equal(next.kind, 'review');
+const artifact = $('artifact-A-7');
+artifact.scrollIntoView = () => { artifact.scrolled = true; };
+const review = renderNextAction(next, [], () => {});
+const button = find(review, (node) => node.tagName === 'button');
+assert.equal(button.textContent, 'Review');
+button.listeners.click();
+assert.equal(artifact.scrolled, true);
+assert.equal(document.activeElement, $('accept-verdict-A-7'));
+assert.equal(nextAction({ ...data, task: { reasons: [...reasons, 'step 1: failed'] } }).kind, 'add');
+""")
+
     def test_next_action_uses_latest_attempt_and_first_matching_priority(self):
         source = extract("function renderDetail", "function nullNode")
         self.run_node(source, r"""

@@ -464,6 +464,13 @@ function failedAttempt(attempt) {
 function nextAction(data) {
   const result = (text, kind = null, step = null, messageId = null) =>
     ({ text, kind, stepId: step?.step_id ?? null, messageId });
+  const reasons = data.task?.reasons || [];
+  const verdicts = data.artifacts?.filter((artifact) =>
+    artifact.kind === 'verdict' && !artifact.accepted && reasons.includes(artifact.verdict_reason)) || [];
+  if (verdicts.length && reasons.every((reason) => verdicts.some((artifact) => artifact.verdict_reason === reason))) {
+    const artifact = verdicts[0];
+    return { ...result(`Verdict ${artifact.name} needs your review`, 'review'), artifactId: artifact.artifact_id };
+  }
   const steps = data.steps.map(stepProgress);
   if (!steps.length) return result('Add a step to start', 'add');
   const asking = steps.find(({ message }) => message);
@@ -520,6 +527,7 @@ function focusDrawerField(fieldId, sectionId = fieldId) {
 function renderNextAction(action, steps, chooseStep) {
   const labels = {
     answer: 'Answer', show: 'Show', retry: 'Send again', done: 'Mark done', add: 'Add step',
+    review: 'Review',
     send: `Send step ${steps.find((step) => step.step_id === action.stepId)?.position}`,
   };
   const handlers = {
@@ -534,6 +542,7 @@ function renderNextAction(action, steps, chooseStep) {
     done: () => completeUserStep(action.stepId, $(`mark-done-${action.stepId}`)),
     send: () => chooseStep(action.stepId),
     add: () => focusDrawerField('add-step-title'),
+    review: () => focusDrawerField(`accept-verdict-${action.artifactId}`, `artifact-${action.artifactId}`),
   };
   const button = action.kind ? h('button', { id: 'drawer-next-action', type: 'button', className: 'secondary',
     text: labels[action.kind], onclick: handlers[action.kind] }) : null;
@@ -874,7 +883,7 @@ async function resend(intent, confirmUnknown, button) {
 function renderArtifact(artifact, cardData) {
   const artifactId = encodeURIComponent(artifact.artifact_id);
   const base = `/api/artifacts/${artifactId}/versions/${encodeURIComponent(artifact.latest_version)}`;
-  const result = h('div', { className: 'artifact' }, h('h4', { text: artifact.name }), h('p', { className: 'meta', text: `${artifact.kind} · v${artifact.latest_version}` }));
+  const result = h('div', { id: `artifact-${artifact.artifact_id}`, className: 'artifact' }, h('h4', { text: artifact.name }), h('p', { className: 'meta', text: `${artifact.kind} · v${artifact.latest_version}` }));
   const actions = h('div', { className: 'actions' });
   const preview = h('div');
   if (artifact.actions.includes('open_csv')) actions.append(h('button', { type: 'button', text: 'Open CSV', onclick: async () => {
@@ -886,6 +895,7 @@ function renderArtifact(artifact, cardData) {
     } catch { /* The request reports its own error. */ }
   } }));
   else if (artifact.actions.includes('open_text')) actions.append(textPreviewButton(artifactId, base, preview));
+  const acceptance = artifact.kind === 'verdict' ? renderVerdictAcceptance(artifact, base, actions) : null;
   if (artifact.actions.includes('download')) actions.append(h('button', { type: 'button', text: 'Download', onclick: async () => {
     try {
       const blob = await api(`${base}/content`, { download: true });
@@ -896,8 +906,55 @@ function renderArtifact(artifact, cardData) {
   } }));
   if (artifact.actions.includes('view_cells')) actions.append(h('button', { type: 'button', text: 'View cells', onclick: () => live('Cell viewing is not available in this interface.') }));
   if (canApplyArtifact(artifact, cardData)) actions.append(applyArtifactButton(base));
-  result.append(actions, preview);
+  result.append(actions);
+  if (acceptance) result.append(acceptance);
+  result.append(preview);
   return result;
+}
+function renderVerdictAcceptance(artifact, base, actions) {
+  if (artifact.accepted) {
+    const at = artifact.accepted.at;
+    actions.append(h('span', { className: 'meta' }, 'Accepted by you · ',
+      h('time', { dateTime: at, title: at, text: relativeTime(at, Date.now()) || at })));
+    return null;
+  }
+  if (!artifact.verdict_reason) return null;
+  const slot = h('div', { hidden: true });
+  const button = h('button', { id: `accept-verdict-${artifact.artifact_id}`, type: 'button', text: 'Accept verdict',
+    onclick: () => {
+      const note = h('textarea', { rows: 2, 'aria-label': 'Optional note', placeholder: 'Optional note' });
+      const accept = h('button', { type: 'submit', text: 'Accept' });
+      const cancel = h('button', { type: 'button', className: 'secondary', text: 'Cancel', onclick: () => {
+        slot.replaceChildren();
+        slot.hidden = true;
+        button.hidden = false;
+        button.focus();
+      } });
+      slot.replaceChildren(h('form', { className: 'verdict-accept-form', onsubmit: async (event) => {
+        event.preventDefault();
+        if (accept.disabled) return;
+        const taskId = currentId;
+        const payload = { note: note.value.trim() };
+        const key = `accept:${base}`;
+        accept.disabled = cancel.disabled = true;
+        try {
+          await api(`${base}/accept`, {
+            method: 'POST', body: JSON.stringify({ ...payload, event_id: actionId(key, payload) }),
+          });
+          pending.delete(key);
+          live('Verdict accepted');
+          if (currentId === taskId) await loadDetail(taskId);
+          refreshBoard();
+        } catch {
+          accept.disabled = cancel.disabled = false;
+        }
+      } }, note, h('div', { className: 'actions' }, accept, cancel)));
+      button.hidden = true;
+      slot.hidden = false;
+      note.focus();
+    } });
+  actions.append(button);
+  return slot;
 }
 // Apply a board diff after a newer verdict
 function artifactVersionTime(artifact) {

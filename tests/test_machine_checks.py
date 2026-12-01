@@ -31,6 +31,38 @@ class CheckRunnerTest(base.DispatchBase):
         self.assertIn("the reason", got["tail"])
         self.assertLessEqual(len(got["tail"]), 400)
 
+    def test_unittest_failure_excerpt_keeps_headers_and_exception_lines_in_order(self):
+        block = "FAIL: test_first (TestCase)\nTraceback (most recent call last):\nAssertionError: first\n"
+        output = (
+            block + block + "FAIL: test_second (TestCase)\nTraceback\nAssertionError: second\n"
+            "ERROR: test_third (TestCase)\nTraceback\nValueError: third\n"
+            + "x" * 800 + "\nFAILED (failures=2, errors=1)\n"
+        )
+        got = run_check([PY, "-c", f"import sys; print({output!r}); sys.exit(1)"], self.repo, 30)
+        self.assertEqual(
+            got["tail"].split("\n...\n")[0].splitlines(),
+            ["FAIL: test_first (TestCase)", "AssertionError: first", "FAIL: test_second (TestCase)",
+             "AssertionError: second", "ERROR: test_third (TestCase)", "ValueError: third"],
+        )
+        self.assertTrue(got["tail"].endswith("FAILED (failures=2, errors=1)"))
+
+    def test_pytest_failure_excerpt_and_tail_fit_in_storage_cap(self):
+        output = (
+            "FAILED tests/test_totals.py::test_tax - wrong total\n"
+            "FAILED tests/test_totals.py::test_rounding - " + "x" * 3000
+            + "\n" + "y" * 800 + "\nFAILED tests/test_totals.py::test_tax - wrong total\n2 failed, 13 passed\n"
+        )
+        got = run_check([PY, "-c", f"import sys; print({output!r}); sys.exit(1)"], self.repo, 30)
+        self.assertEqual(got["tail"].count("FAILED tests/test_totals.py::test_tax - wrong total"), 1)
+        self.assertIn("FAILED tests/test_totals.py::test_rounding", got["tail"])
+        self.assertTrue(got["tail"].endswith("2 failed, 13 passed"))
+        self.assertLessEqual(len(got["tail"]), 2000)
+
+    def test_a_passing_run_keeps_only_the_original_tail(self):
+        output = "FAILED is a word in this passing command's log\n" + "x" * 800
+        got = run_check([PY, "-c", f"print({output!r})"], self.repo, 30)
+        self.assertEqual(got["tail"], "x" * 400)
+
     def test_a_command_that_runs_too_long_is_stopped_and_marked(self):
         got = run_check([PY, "-c", "import time; time.sleep(30)"], self.repo, 1)
         self.assertTrue(got["timed_out"])

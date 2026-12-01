@@ -791,7 +791,7 @@ button, input, select, textarea {
   white-space: pre-wrap;
   overflow-wrap: anywhere;
 }
-.message-reply {
+.message-reply, .verdict-accept-form {
   display: grid;
   gap: var(--space-2);
   margin-top: var(--space-2);

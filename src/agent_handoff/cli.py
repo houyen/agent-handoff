@@ -300,6 +300,11 @@ def _add_board_parser(groups: argparse._SubParsersAction) -> None:
     art_apply.add_argument("--artifact", required=True)
     art_apply.add_argument("--version", type=int, required=True)
     _add_board_common_args(art_apply, write=True)
+    art_accept = art.add_parser("accept", help="accept a verdict artifact version")
+    art_accept.add_argument("--artifact", required=True)
+    art_accept.add_argument("--version", type=int, required=True)
+    art_accept.add_argument("--note", default="")
+    _add_board_common_args(art_accept, write=True)
 
 
 def _read_text_arg(text: str | None, text_file: str | None) -> str:
@@ -351,6 +356,10 @@ def _run_board(args: argparse.Namespace) -> dict:
         return board_client.remove_worktree(args.url, args.home, args.attempt, event_id=args.event_id)
     if args.board_group == "artifact" and args.action == "apply":
         return board_client.apply_artifact(args.url, args.home, args.artifact, args.version, event_id=args.event_id)
+    if args.board_group == "artifact" and args.action == "accept":
+        return board_client.accept_artifact(
+            args.url, args.home, args.artifact, args.version, note=args.note, event_id=args.event_id
+        )
     raise BoardError(f"unknown command: board {args.board_group}")
 
 
