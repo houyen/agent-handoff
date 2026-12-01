@@ -112,6 +112,68 @@ assert(items.slice(1).every((item) => !find(item, (child) => child.tagName === '
 """,
         )
 
+    def test_failed_and_unknown_attempts_render_fallback_reason_and_collapsed_terminal_output(self):
+        self.run_node(
+            extract("function failedCheckOutput", "function closeSessionControls")
+            + extract("function renderStep", "function renderStalled")
+            + extract("function acceptanceLine", "function modelChoiceText"),
+            r"""
+const attemptStatus = () => ['failed', 'Failed'];
+const statusLabel = () => null;
+const statusIcon = () => null;
+const modelChoiceText = () => null;
+
+// Empty code and reason falls back to non-empty message, with no Terminal output disclosure.
+const emptyFailed = renderStep({
+  position: 1, title: 'Build', role: 'implementer',
+  intent: { attempts: [{ state: 'failed', events: [{ to: 'failed', evidence: { via: 'orca_worker_status' } }] }] },
+});
+const emptyP = find(emptyFailed, (node) => node.tagName === 'p');
+assert.ok(emptyP && emptyP.textContent.trim().length > 0, 'expected non-empty fallback text');
+assert.equal(emptyP.textContent, 'Failed without an agent report');
+assert.equal(find(emptyFailed, (node) => node.tagName === 'details'), undefined);
+
+// Note fallback when code and reason are empty.
+const noteFailed = renderStep({
+  position: 1, title: 'Build', role: 'implementer',
+  intent: { attempts: [{ state: 'failed', events: [{ to: 'failed', evidence: { note: 'Exited with status 1' } }] }] },
+});
+assert.equal(find(noteFailed, (node) => node.tagName === 'p').textContent, 'Exited with status 1');
+
+// Failed attempt with terminal_tail renders collapsed <details> "Terminal output" using textContent only.
+const hostileTail = '<script>alert(1)</script><img src=x onerror=alert(2)>\nError: boom';
+const withTail = renderStep({
+  position: 1, title: 'Build', role: 'implementer',
+  intent: { attempts: [{ state: 'failed', events: [{ to: 'failed', evidence: {
+    via: 'orca_worker_status', reason: 'worker failed on host without reporting', terminal_tail: hostileTail,
+  } }] }] },
+});
+assert.equal(find(withTail, (node) => node.tagName === 'p').textContent, 'worker failed on host without reporting');
+const details = find(withTail, (node) => node.tagName === 'details');
+assert.ok(details, 'expected Terminal output disclosure');
+assert.equal('open' in details.attrs, false);
+assert.equal(details.children[0].tagName, 'summary');
+assert.equal(details.children[0].textContent, 'Terminal output');
+assert.equal(details.children[1].tagName, 'pre');
+assert.equal(details.children[1].textContent, hostileTail);
+assert.equal(find(withTail, (node) => node.tagName === 'script'), undefined);
+assert.equal(find(withTail, (node) => node.tagName === 'img'), undefined);
+
+// unknown_sent attempt with terminal_tail also renders collapsed Terminal output disclosure.
+const unknown = renderStep({
+  position: 1, title: 'Build', role: 'implementer',
+  intent: { intent_key: 'I-1', attempts: [{ state: 'unknown_sent', primary_action: 'reconcile', events: [{
+    to: 'unknown_sent', evidence: { delivery: 'unknown', terminal_tail: 'esc to dismiss' },
+  }] }] },
+});
+const unknownDetails = find(unknown, (node) => node.tagName === 'details');
+assert.ok(unknownDetails, 'expected Terminal output disclosure on unknown_sent');
+assert.equal('open' in unknownDetails.attrs, false);
+assert.equal(unknownDetails.children[0].textContent, 'Terminal output');
+assert.equal(unknownDetails.children[1].textContent, 'esc to dismiss');
+""",
+        )
+
     def test_sessions_drawer_groups_rows_creates_once_and_restores_focus(self):
         self.run_node(
             extract("function onBackdrop", "let backdropPress")

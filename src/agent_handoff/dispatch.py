@@ -165,10 +165,13 @@ class Dispatcher:
         try:
             receipt = (transport.send(send_ref, text, view["request_id"], hints=hints) if hints is not None
                        else transport.send(send_ref, text, view["request_id"]))
-        except AmbiguousSend:
-            return self.board.transition_attempt(
-                attempt_id, "unknown_sent", {"delivery": "unknown", "request_id": view["request_id"]}
-            )
+        except AmbiguousSend as error:
+            evidence: dict = {"delivery": "unknown", "request_id": view["request_id"]}
+            if error.ref:
+                evidence["ref"] = error.ref
+            if error.detail:
+                evidence["terminal_tail"] = error.detail
+            return self.board.transition_attempt(attempt_id, "unknown_sent", evidence)
         except TransportError as error:
             return self._fail(attempt_id, error.code, error.message)
 

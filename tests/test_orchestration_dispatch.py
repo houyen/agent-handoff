@@ -104,6 +104,37 @@ class OrchestrationDispatchTest(OrchestrationBase):
         self.assertEqual(self.attempt(attempt["attempt_id"])["state"], "succeeded")
         self.assertEqual(len(self.orca.start_calls()), 1)
 
+    def test_unknown_sent_from_outcome_unknown_persists_ref_and_tail_and_upgrades_without_scanning_runs(self):
+        self.orca.start_state = "outcome_unknown"
+        self.orca.initial_dispatch_tail = ["\x1b[33mAuto mode\x1b[0m", "esc to dismiss"]
+        attempt = self.submit_and_send()
+        self.assertEqual(attempt["state"], "unknown_sent")
+        evidence = attempt["events"][-1]["evidence"]
+        self.assertEqual(evidence["terminal_tail"], "Auto mode\nesc to dismiss")
+        self.assertEqual(set(evidence["ref"]), {"run_id", "task_id", "dispatch_id", "profile", "model"})
+        dispatch_id = evidence["ref"]["dispatch_id"]
+        self.orca.set_state(dispatch_id, "succeeded")
+        calls_before = len(self.orca.calls)
+        moved = self.dispatcher.collect_completions()
+        self.assertEqual([v["state"] for v in moved], ["succeeded"])
+        new_commands = [c[1:3] for c in self.orca.calls[calls_before:]]
+        self.assertNotIn(["orchestration", "run-list"], new_commands)
+        self.assertNotIn(["orchestration", "task-list"], new_commands)
+        self.assertNotIn(["orchestration", "dispatch-show"], new_commands)
+
+    def test_collect_completions_on_failed_records_tail_and_pauses_quota_model(self):
+        attempt = self.submit_and_send()
+        dispatch_id = next(iter(self.orca.dispatches))
+        self.orca.set_state(dispatch_id, "failed")
+        self.orca.set_tail(dispatch_id, ["working", "Error: usage limit reached"])
+        moved = self.dispatcher.collect_completions()
+        self.assertEqual([v["state"] for v in moved], ["failed"])
+        evidence = self.attempt(attempt["attempt_id"])["events"][-1]["evidence"]
+        self.assertEqual(evidence["cause"], "quota")
+        self.assertEqual(evidence["reason"], "Error: usage limit reached")
+        self.assertIn("usage limit reached", evidence["terminal_tail"])
+        self.assertIn("gpt-6-luna", self.registry.get("codex-main").blocks)
+
 
 class SessionLifecycleTest(OrchestrationBase):
     """The board starts every worker kept open and releases it itself, only after the result is stored."""

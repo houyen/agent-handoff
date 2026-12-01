@@ -65,9 +65,11 @@ class Receipt:
 class AmbiguousSend(TransportError):
     code = "ambiguous_send"
 
-    def __init__(self, message: str, request_id: str):
+    def __init__(self, message: str, request_id: str, ref: dict | None = None, detail: str = ""):
         super().__init__(message)
         self.request_id = request_id
+        self.ref = dict(ref) if ref is not None else None
+        self.detail = detail
 
 
 class Presence(str, Enum):

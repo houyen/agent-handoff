@@ -1,6 +1,6 @@
 import unittest
 
-from agent_handoff.stop_cause import classify_stop
+from agent_handoff.stop_cause import classify_stop, format_tail
 
 
 class ClassifyStopTest(unittest.TestCase):
@@ -47,6 +47,36 @@ class ClassifyStopTest(unittest.TestCase):
 
     def test_quota_wins_over_auth_when_both_appear_in_the_tail(self):
         self.assertEqual(classify_stop(["not logged in", "quota reached"])["cause"], "quota")
+
+
+class FormatTailTest(unittest.TestCase):
+    def test_strips_ansi_skips_blank_and_unknown_rows_and_keeps_last_20_lines(self):
+        rows = [
+            None,
+            42,
+            "",
+            "   ",
+            "\x1b[31m   \x1b[0m",
+            *[f"\x1b[32m line {i} \x1b[0m" for i in range(1, 26)],
+            {"text": "dict line"},
+            {"other": "ignored"},
+        ]
+        got = format_tail(rows)
+        lines = got.splitlines()
+        self.assertEqual(len(lines), 20)
+        self.assertEqual(lines[0], "line 7")
+        self.assertEqual(lines[-1], "dict line")
+        self.assertNotIn("\x1b", got)
+
+    def test_caps_output_at_2000_chars_keeping_the_end(self):
+        rows = [f"line-{i:02d}-" + ("x" * 200) for i in range(15)]
+        got = format_tail(rows)
+        self.assertLessEqual(len(got), 2000)
+        self.assertTrue(got.endswith("line-14-" + ("x" * 200)))
+
+    def test_empty_or_blank_rows_return_empty_string(self):
+        self.assertEqual(format_tail([]), "")
+        self.assertEqual(format_tail(["   ", "\x1b[0m", None]), "")
 
 
 if __name__ == "__main__":

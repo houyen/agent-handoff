@@ -9,6 +9,8 @@ from __future__ import annotations
 import re
 
 EXCERPT_CHARS = 160
+TAIL_LINES = 20
+TAIL_CHARS = 2000
 _ANSI = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")
 _QUOTA = re.compile(
     r"quota (?:reached|exceeded|exhausted)|usage limit|rate limit|limit (?:reached|exceeded)"
@@ -60,3 +62,23 @@ def classify_stop(rows: list) -> dict | None:
         if _AUTH.search(line):
             return {"cause": "auth", "excerpt": line[:EXCERPT_CHARS]}
     return None
+
+
+def format_tail(rows: list, max_lines: int = TAIL_LINES, max_chars: int = TAIL_CHARS) -> str:
+    """Return the last `max_lines` non-empty ANSI-stripped lines from host rows, capped at `max_chars`."""
+    if max_lines <= 0 or max_chars <= 0:
+        return ""
+    cleaned: list[str] = []
+    for row in rows or []:
+        line = _line_of(row)
+        if line is None:
+            continue
+        text = _ANSI.sub("", line).strip()
+        if text:
+            cleaned.append(text)
+    if not cleaned:
+        return ""
+    joined = "\n".join(cleaned[-max_lines:])
+    if len(joined) > max_chars:
+        return joined[-max_chars:]
+    return joined

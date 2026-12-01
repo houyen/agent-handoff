@@ -171,6 +171,81 @@ class WorkerTransportTest(TempDirTestCase):
         self.assertEqual(self.transport.completion("codex-main", "r1", {})[0], "succeeded")
         self.assertIsNone(self.transport.completion("codex-main", "never-sent", {}))
 
+    def test_completion_on_failed_captures_clean_bounded_tail_and_plain_reason(self):
+        receipt = self.transport.send("codex-main", "do it", "r1")
+        dispatch_id = receipt.ref["dispatch_id"]
+        self.fake.set_state(dispatch_id, "failed")
+        self.fake.set_tail(dispatch_id, ["", "\x1b[31m   \x1b[0m", *[f"\x1b[32mline {i}\x1b[0m" for i in range(1, 26)]])
+        state, evidence = self.transport.completion("codex-main", "r1", receipt.ref)
+        self.assertEqual(state, "failed")
+        self.assertEqual(evidence["reason"], "worker failed on host without reporting")
+        self.assertNotIn("cause", evidence)
+        lines = evidence["terminal_tail"].splitlines()
+        self.assertEqual(len(lines), 20)
+        self.assertEqual(lines[0], "line 6")
+        self.assertEqual(lines[-1], "line 25")
+        self.assertNotIn("\x1b", evidence["terminal_tail"])
+
+    def test_completion_on_failed_classifies_quota_and_pauses_model(self):
+        receipt = self.transport.send("codex-main", "do it", "r1")
+        dispatch_id = receipt.ref["dispatch_id"]
+        self.fake.set_state(dispatch_id, "failed")
+        self.fake.set_tail(dispatch_id, ["starting", "\x1b[31mError: quota reached. Resets in 10m.\x1b[0m"])
+        state, evidence = self.transport.completion("codex-main", "r1", receipt.ref)
+        self.assertEqual(state, "failed")
+        self.assertEqual(evidence["cause"], "quota")
+        self.assertEqual(evidence["reason"], "Error: quota reached. Resets in 10m.")
+        self.assertIn("quota reached", evidence["terminal_tail"])
+        # The model that ran is paused in the registry.
+        blocks = self.registry.get("codex-main").blocks
+        self.assertIn("gpt-6-luna", blocks)
+
+    def test_completion_on_failed_classifies_auth_and_pauses_profile(self):
+        receipt = self.transport.send("codex-main", "do it", "r1")
+        dispatch_id = receipt.ref["dispatch_id"]
+        self.fake.set_state(dispatch_id, "failed")
+        self.fake.set_tail(dispatch_id, ["Error: not logged in"])
+        state, evidence = self.transport.completion("codex-main", "r1", receipt.ref)
+        self.assertEqual(state, "failed")
+        self.assertEqual(evidence["cause"], "auth")
+        self.assertEqual(evidence["reason"], "Error: not logged in")
+        self.assertEqual(evidence["terminal_tail"], "Error: not logged in")
+        blocks = self.registry.get("codex-main").blocks
+        self.assertIn("*", blocks)
+
+    def test_completion_on_failed_handles_empty_tail_and_read_error_gracefully(self):
+        receipt = self.transport.send("codex-main", "do it", "r1")
+        dispatch_id = receipt.ref["dispatch_id"]
+        self.fake.set_state(dispatch_id, "failed")
+        state, evidence = self.transport.completion("codex-main", "r1", receipt.ref)
+        self.assertEqual(state, "failed")
+        self.assertNotIn("terminal_tail", evidence)
+        self.assertEqual(evidence["reason"], "worker failed on host with no terminal output")
+
+        self.fake.fail_read = True
+        state, evidence = self.transport.completion("codex-main", "r1", receipt.ref)
+        self.assertEqual(state, "failed")
+        self.assertNotIn("terminal_tail", evidence)
+        self.assertEqual(evidence["reason"], "worker failed on host with no terminal output")
+
+    def test_ambiguous_send_carries_ref_and_tail_on_non_started_state_and_stays_backward_compatible(self):
+        plain = AmbiguousSend("lost reply", "r0")
+        self.assertEqual(plain.request_id, "r0")
+        self.assertIsNone(plain.ref)
+        self.assertEqual(plain.detail, "")
+
+        self.fake.start_state = "outcome_unknown"
+        self.fake.initial_dispatch_tail = ["\x1b[33mAuto mode\x1b[0m", "esc to dismiss"]
+        with self.assertRaises(AmbiguousSend) as raised:
+            self.transport.send("codex-main", "do it", "r1")
+        err = raised.exception
+        self.assertEqual(err.request_id, "r1")
+        self.assertIsInstance(err.ref, dict)
+        self.assertEqual(set(err.ref), {"run_id", "task_id", "dispatch_id", "profile", "model"})
+        self.assertEqual(err.ref["profile"], "codex-main")
+        self.assertEqual(err.ref["model"], "gpt-6-luna")
+        self.assertEqual(err.detail, "Auto mode\nesc to dismiss")
+
 
 class AutoTerminalTest(TempDirTestCase):
     """launch=terminal with a launch_command: the board creates the terminal, waits until it settles, then
@@ -178,9 +253,10 @@ class AutoTerminalTest(TempDirTestCase):
 
     def setUp(self) -> None:
         super().setUp()
+        self.clock = FakeClock()
         self.profile = AgentProfile(name="agy2", orca_agent="antigravity", launch="terminal",
                                     terminal_title="agy2", launch_command="agy2")
-        self.transport, self.fake, self.registry = build(self.tmp, [self.profile])
+        self.transport, self.fake, self.registry = build(self.tmp, [self.profile], clock=self.clock)
 
     def test_a_missing_terminal_is_created_in_the_chosen_worktree_then_given_the_work(self):
         self.fake.created_terminal_noise = 5  # the start-up spinner
@@ -246,6 +322,65 @@ class AutoTerminalTest(TempDirTestCase):
                                                    terminal_title="x", launch_command=bad), replace=True)
         with self.assertRaises(InvalidInput):  # only meaningful for a reused terminal
             self.registry.add(AgentProfile(name="y", orca_agent="codex", model="m", launch_command="codex"))
+
+    def test_new_terminal_waits_for_agent_identity_before_settling(self):
+        self.fake.created_terminal_identity_delay = 3
+        self.fake.created_terminal_noise = 2
+        self.transport.send("agy2", "do it", "r1")
+        # 3 identity-wait sleeps + 3 settle sleeps (2 noisy reads establish final cursor + 2 matching reads) = 6s.
+        self.assertEqual(self.clock.now, 6.0)
+        # First terminal read happens only after terminal list sees agentIdentity == "antigravity".
+        first_read = next(i for i, c in enumerate(self.fake.calls) if c[1:3] == ["terminal", "read"])
+        list_calls_before_read = [c for c in self.fake.calls[:first_read] if c[1:3] == ["terminal", "list"]]
+        # 1 from _find_terminal + 4 from waiting for identity (3 None + 1 antigravity).
+        self.assertEqual(len(list_calls_before_read), 5)
+        self.assertEqual(self.fake.terminal_sends, [])
+
+    def test_new_terminal_times_out_cleanly_when_agent_identity_never_appears(self):
+        self.fake.created_terminal_identity_delay = 10_000
+        with self.assertRaises(TransportError) as raised:
+            self.transport.send("agy2", "do it", "r1")
+        self.assertEqual(raised.exception.code, "target_not_ready")
+        self.assertEqual(self.clock.now, 60.0)
+        self.assertEqual(self.fake.start_calls(), [])
+        self.assertEqual(self.fake.terminal_sends, [])
+
+    def test_new_terminal_dismisses_esc_banner_verbatim_without_enter_then_resettles(self):
+        self.fake.created_terminal_tail = ["Auto is now the default agent mode", "\x1b[2mPress Esc to dismiss\x1b[0m"]
+        self.fake.dismiss_banner_noise = 2
+        self.transport.send("agy2", "do it", "r1")
+        self.assertEqual(self.fake.terminal_sends, [{"terminal": "term_new_1", "text": "\x1b", "enter": False}])
+        send_argv = next(c for c in self.fake.calls if c[1:3] == ["terminal", "send"])
+        self.assertNotIn("--enter", send_argv)
+        self.assertEqual(send_argv[send_argv.index("--terminal") + 1], "term_new_1")
+        self.assertEqual(send_argv[send_argv.index("--text") + 1], "\x1b")
+        # Initial settle (2s) + re-settle after Escape (2 noisy reads + 2 matching reads = 3s) = 5s.
+        self.assertEqual(self.clock.now, 5.0)
+        self.assertEqual(len(self.fake.start_calls()), 1)
+
+    def test_terminal_that_never_resettles_after_escape_fails_cleanly_and_sends_escape_once(self):
+        self.fake.add_terminal("t1", "agy2", "antigravity", tail=["esc to dismiss"])
+        self.fake.dismiss_banner_noise = 10_000
+        with self.assertRaises(TransportError) as raised:
+            self.transport.send("agy2", "do it", "r1")
+        self.assertEqual(raised.exception.code, "target_busy")
+        self.assertEqual(self.fake.terminal_sends, [{"terminal": "t1", "text": "\x1b", "enter": False}])
+        self.assertEqual(self.fake.start_calls(), [])
+
+    def test_reused_terminal_dismisses_banner_at_most_once_and_never_touches_other_terminals(self):
+        self.fake.add_terminal("t1", "agy2", "antigravity", worktree_path="/work/a",
+                               tail=["Auto mode", "esc to dismiss"])
+        self.fake.add_terminal("t2", "other", "antigravity", worktree_path="/work/b",
+                               tail=["Auto mode", "esc to dismiss"])
+        self.fake.keep_banner_after_escape = True
+        self.transport.send("agy2@path:/work/a", "do it", "r1")
+        self.assertEqual(self.fake.terminal_sends, [{"terminal": "t1", "text": "\x1b", "enter": False}])
+        self.assertEqual(len(self.fake.start_calls()), 1)
+
+    def test_terminal_without_banner_never_receives_escape(self):
+        self.fake.add_terminal("t1", "agy2", "antigravity", tail=["Ready for prompt"])
+        self.transport.send("agy2", "do it", "r1")
+        self.assertEqual(self.fake.terminal_sends, [])
 
 
 if __name__ == "__main__":

@@ -30,7 +30,7 @@ from .agents import AgentProfile, AgentRegistry, is_pool_ref, pick_listed_model,
 from .model_router import NoModelAvailable, RouterConfig, choose_model
 from .errors import BoardError, TransportError
 from .orca_cli import OrcaCli
-from .stop_cause import classify_stop
+from .stop_cause import classify_stop, format_tail
 from .json_map import JsonMap
 from .terminal_lanes import LaneStore
 from .orca_orchestration import (
@@ -63,6 +63,8 @@ SETTLE_READS = 3
 SETTLE_INTERVAL_S = 1.0
 NEW_TERMINAL_TIMEOUT_S = 60.0
 EXISTING_TERMINAL_TIMEOUT_S = 15.0
+BANNER_DISMISS_TEXT = "esc to dismiss"
+BANNER_TAIL_LINES = 20
 RUN_INDEX_LIMIT = 5000  # newest Runs remembered by request; the host keeps all of them and cannot delete any
 
 
@@ -168,7 +170,9 @@ class OrcaWorkerTransport:
 
     def _settled(self, handle: str, timeout_s: float) -> bool:
         """True once SETTLE_READS consecutive reads show no new output, within the timeout."""
-        deadline = self._monotonic() + timeout_s
+        return self._settled_until(handle, self._monotonic() + timeout_s)
+
+    def _settled_until(self, handle: str, deadline: float) -> bool:
         last, still = None, 0
         while True:
             cursor = self._cli.call("terminal", "read", "--terminal", handle).get("terminal", {}).get("latestCursor")
@@ -179,6 +183,26 @@ class OrcaWorkerTransport:
             if self._monotonic() >= deadline:
                 return False
             self._sleep(SETTLE_INTERVAL_S)
+
+    def _wait_for_agent_identity(self, handle: str, expected_agent: str, deadline: float) -> bool:
+        """Wait until `terminal list` reports `agentIdentity == expected_agent` for `handle`, up to `deadline`."""
+        while True:
+            rows = self._cli.call("terminal", "list").get("terminals") or []
+            row = next((r for r in rows if r.get("handle") == handle), None)
+            if row is not None and row.get("agentIdentity") == expected_agent:
+                return True
+            if self._monotonic() >= deadline:
+                return False
+            self._sleep(SETTLE_INTERVAL_S)
+
+    def _dismiss_banner(self, handle: str, timeout_s: float) -> bool:
+        """If the terminal tail shows 'esc to dismiss', send Escape once (verbatim, no Enter) and settle again."""
+        result = self._cli.call("terminal", "read", "--terminal", handle, "--limit", str(BANNER_TAIL_LINES))
+        rows = (result.get("terminal") or {}).get("tail") or []
+        if BANNER_DISMISS_TEXT not in format_tail(rows, max_lines=BANNER_TAIL_LINES).lower():
+            return True
+        self._cli.call("terminal", "send", "--terminal", handle, "--text", "\x1b")
+        return self._settled(handle, timeout_s)
 
     def _create_terminal(self, profile: AgentProfile, worktree: str) -> str:
         result = self._cli.call(
@@ -239,8 +263,19 @@ class OrcaWorkerTransport:
         )
         if started.state not in STARTED_STATES:
             # The input may or may not have reached the agent (for example the turn start was not observed).
+            ref = {"run_id": started.run_id, "task_id": started.task_id, "dispatch_id": started.dispatch_id}
+            if profile.name:
+                ref["profile"] = profile.name
+            if model:
+                ref["model"] = model
+            if profile.launch == "terminal":
+                ref["reused_terminal"] = True
+            tail = format_tail(self._read_worker_tail(started.dispatch_id, limit=30))
             raise AmbiguousSend(
-                f"worker-start ended in state {started.state!r}; reconcile before retrying", request_id=request_id
+                f"worker-start ended in state {started.state!r}; reconcile before retrying",
+                request_id=request_id,
+                ref=ref,
+                detail=tail,
             )
         found = FoundWorker(started.run_id, started.task_id, started.dispatch_id, started.terminal, model=model,
                             profile=profile.name)
@@ -403,14 +438,21 @@ class OrcaWorkerTransport:
         if handle is not None:
             if not self._settled(handle, EXISTING_TERMINAL_TIMEOUT_S):
                 raise TransportError("the agent terminal is still printing; try again when it is idle", code="target_busy")
+            if not self._dismiss_banner(handle, EXISTING_TERMINAL_TIMEOUT_S):
+                raise TransportError("the agent terminal is still printing; try again when it is idle", code="target_busy")
             return handle
         if not profile.launch_command:
             raise TransportError("the prepared terminal is not available", code="not_writable")
         handle = self._create_terminal(profile, worktree)
         if lane_key is not None:
             self._lanes.put(lane_key, handle)
-        if not self._settled(handle, NEW_TERMINAL_TIMEOUT_S):
+        deadline = self._monotonic() + NEW_TERMINAL_TIMEOUT_S
+        if not self._wait_for_agent_identity(handle, profile.orca_agent, deadline):
+            raise TransportError("the new agent terminal did not settle in time", code="target_not_ready")
+        if not self._settled_until(handle, deadline):
             # Nothing was typed. The terminal stays; the next attempt finds it and waits again.
+            raise TransportError("the new agent terminal did not settle in time", code="target_not_ready")
+        if not self._dismiss_banner(handle, EXISTING_TERMINAL_TIMEOUT_S):
             raise TransportError("the new agent terminal did not settle in time", code="target_not_ready")
         return handle
 
@@ -477,6 +519,23 @@ class OrcaWorkerTransport:
         idle = status.state != "running" and (status.activity == "idle" or status.liveness == "exited")
         return {"idle": idle, "state": status.state, "stage": status.stage}
 
+    def _read_worker_tail(self, dispatch_id: str, limit: int = 30) -> list:
+        try:
+            return self._orchestration.worker_tail(dispatch_id, limit=limit)
+        except TransportError:
+            return []
+
+    def _apply_stop_cause(self, session_ref: str, ref: dict, found: dict) -> None:
+        name = ref.get("profile") or split_ref(session_ref)[0]  # a pool send ran on one account of the pool
+        try:
+            if found["cause"] == "quota":
+                model = ref.get("model") or self._registry.get(name).model
+                self._registry.block(name, "quota", model=model, until=reset_time(found.get("reset_seconds")))
+            else:
+                self._registry.block(name, found["cause"])
+        except BoardError:
+            pass  # the profile was removed meanwhile: the stall still carries its cause
+
     def diagnose_stop(self, session_ref: str, ref: dict) -> dict | None:
         """Read the end of a stopped worker's terminal and say why it stopped, or None when nothing is recognised.
 
@@ -489,15 +548,7 @@ class OrcaWorkerTransport:
         found = classify_stop(self._orchestration.worker_tail(dispatch_id))
         if found is None:
             return None
-        name = ref.get("profile") or split_ref(session_ref)[0]  # a pool send ran on one account of the pool
-        try:
-            if found["cause"] == "quota":
-                model = ref.get("model") or self._registry.get(name).model
-                self._registry.block(name, "quota", model=model, until=reset_time(found.get("reset_seconds")))
-            else:
-                self._registry.block(name, found["cause"])
-        except BoardError:
-            pass  # the profile was removed meanwhile: the stall still carries its cause
+        self._apply_stop_cause(session_ref, ref, found)
         return found
 
     def idle(self, ref: dict) -> bool:
@@ -600,11 +651,32 @@ class OrcaWorkerTransport:
             if found is None:
                 return None
             ref = {"run_id": found.run_id, "task_id": found.task_id, "dispatch_id": found.dispatch_id}
+            if found.profile:
+                ref["profile"] = found.profile
+            if found.model:
+                ref["model"] = found.model
             dispatch_id = found.dispatch_id
         status = self._orchestration.worker_status(dispatch_id)
         evidence = {"via": "orca_worker_status", "ref": ref, "host_state": status.state, "stage": status.stage}
-        if status.state in ("succeeded", "failed"):
-            return status.state, evidence
+        if status.state == "succeeded":
+            return "succeeded", evidence
+        if status.state == "failed":
+            rows = self._read_worker_tail(dispatch_id, limit=30)
+            tail = format_tail(rows)
+            if tail:
+                evidence["terminal_tail"] = tail
+            cause = classify_stop(rows)
+            if cause is not None and cause.get("cause") in ("quota", "auth"):
+                evidence["cause"] = cause["cause"]
+                evidence["reason"] = cause["excerpt"]
+                self._apply_stop_cause(session_ref, ref, cause)
+            else:
+                evidence["reason"] = (
+                    "worker failed on host without reporting"
+                    if tail
+                    else "worker failed on host with no terminal output"
+                )
+            return "failed", evidence
         if status.state == "running":
             return "running", evidence
         return None

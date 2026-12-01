@@ -69,6 +69,17 @@ def worktree_name(namespace: str, attempt_id: str) -> str:
     return f"ah-{safe}"[:60]
 
 
+def _failed_without_agent_report(view: dict) -> bool:
+    """True when the attempt failed on the host without an agent report (for example, the worker died early)."""
+    if view.get("state") != "failed":
+        return False
+    for event in reversed(view.get("events") or []):
+        if event.get("to") == "failed":
+            evidence = event.get("evidence") or {}
+            return evidence.get("via") == "orca_worker_status" and evidence.get("delivered") != "no"
+    return False
+
+
 class OrcaWorktrees:
     """The three host operations the manager needs, over the orca CLI."""
 
@@ -322,8 +333,14 @@ class WorktreeManager:
                     if row["state"] != "captured":
                         continue
                 if view["state"] != "succeeded":
-                    # Evidence stays until the user removes it; only an untouched worktree has nothing to keep.
-                    if just_saved and row["diff_artifact_id"] is None and self._unchanged(row):
+                    # Evidence stays until the user removes it; only an untouched worktree has nothing to keep,
+                    # unless the worker failed on the host without reporting (kept for forensics).
+                    if (
+                        just_saved
+                        and row["diff_artifact_id"] is None
+                        and self._unchanged(row)
+                        and not _failed_without_agent_report(view)
+                    ):
                         if ready is None or ready(view):
                             removed.append(self.remove(attempt_id))
                     continue

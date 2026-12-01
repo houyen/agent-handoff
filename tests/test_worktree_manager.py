@@ -232,6 +232,38 @@ class SweepTest(ManagerBase):
         self.assertEqual([r["attempt_id"] for r in self.manager.sweep()], [self.attempt])
         self.assertEqual(self.orca.worktrees, [])
 
+    def test_a_host_failed_attempt_without_agent_report_keeps_its_untouched_worktree(self):
+        (Path(self.row(self.attempt)["path"]) / "out.txt").unlink()
+        self.board.complete_attempt(self.attempt, "failed", {"via": "orca_worker_status", "host_state": "failed"})
+        self.assertEqual(self.manager.sweep(), [])
+        self.assertEqual(self.manager.sweep(), [])
+        row = self.row(self.attempt)
+        self.assertEqual(row["state"], "captured")
+        self.assertIsNone(row["diff_artifact_id"])
+        self.assertTrue(Path(row["path"]).is_dir())
+        self.assertTrue(self.board.get_attempt(self.attempt)["worktree"]["can_remove"])
+        self.assertEqual(self.manager.remove(self.attempt)["state"], "removed")
+        self.assertEqual(self.orca.worktrees, [])
+
+    def test_agent_reported_and_pre_delivery_failures_with_no_changes_are_still_cleaned_up(self):
+        cases = [
+            {"via": "cli"},
+            {"via": "http"},
+            {"code": "target_not_ready", "reason": "not ready", "delivered": "no"},
+        ]
+        # Clean the setUp attempt first so we test each case cleanly.
+        (Path(self.row(self.attempt)["path"]) / "out.txt").unlink()
+        self.finish(self.attempt, "failed")
+        self.manager.sweep()
+        for index, evidence in enumerate(cases, start=2):
+            with self.subTest(evidence=evidence):
+                step = self.board.add_step(self.task, f"step {index}", "implementer")["step_id"]
+                attempt = self.new_attempt(step=step)
+                self.manager.prepare(attempt, str(self.repo))
+                self.board.complete_attempt(attempt, "failed", evidence)
+                self.assertEqual([r["attempt_id"] for r in self.manager.sweep()], [attempt])
+                self.assertEqual(self.orca.worktrees, [])
+
     def test_a_worktree_changed_after_the_save_is_never_swept_away(self):
         self.finish(self.attempt)
         self.manager.capture(self.attempt)

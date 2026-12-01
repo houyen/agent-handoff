@@ -33,6 +33,12 @@ class FakeOrchestration:
         self.start_state = "ready"  # what worker-start reports
         self.lose_start_reply = False  # record the worker, then time out
         self.created_terminal_noise = 0  # noisy reads a freshly created terminal produces before it settles
+        self.created_terminal_tail: list = []  # tail lines a freshly created terminal reports on `terminal read`
+        self.created_terminal_identity_delay = 0  # `terminal list` polls before a new terminal reports its agentIdentity
+        self.dismiss_banner_noise = 0  # noisy reads produced after Escape dismisses a startup banner
+        self.keep_banner_after_escape = False  # keep "esc to dismiss" in tail even after Escape is sent
+        self.terminal_sends: list[dict] = []  # recorded `terminal send` calls
+        self.initial_dispatch_tail: list = []  # optional initial tail on newly created dispatches
         self.workspaces: Path | None = None  # set to enable the `worktree` commands (real git worktrees)
         self.worktrees: list[dict] = []
         self.lose_worktree_create_reply = False  # create it, then time out
@@ -49,11 +55,18 @@ class FakeOrchestration:
         return f"{prefix}_{self._counter:04d}"
 
     def add_terminal(self, handle: str, title: str, identity: str, connected=True, writable=True,
-                     worktree_path: str = "/work/repo", noisy_reads: int = 0) -> None:
+                     worktree_path: str = "/work/repo", noisy_reads: int = 0,
+                     tail: list | None = None, identity_delay: int = 0) -> None:
         # noisy_reads: how many `terminal read` calls still see new output (a start-up spinner, a busy agent)
-        self.terminals.append({"handle": handle, "title": title, "agentIdentity": identity,
+        self.terminals.append({"handle": handle, "title": title,
+                               "agentIdentity": None if identity_delay > 0 else identity,
+                               "pending_identity": identity, "identity_delay": identity_delay,
                                "connected": connected, "writable": writable, "worktreePath": worktree_path,
-                               "noisy_reads": noisy_reads, "cursor": 10})
+                               "noisy_reads": noisy_reads, "cursor": 10, "tail": list(tail or [])})
+
+    def set_terminal_tail(self, handle: str, lines: list) -> None:
+        terminal = next(t for t in self.terminals if t["handle"] == handle)
+        terminal["tail"] = list(lines)
 
     def created_terminals(self) -> list[list[str]]:
         return [c for c in self.calls if c[1:3] == ["terminal", "create"]]
@@ -124,6 +137,7 @@ class FakeOrchestration:
             "terminal list": self._terminal_list,
             "terminal create": self._terminal_create,
             "terminal read": self._terminal_read,
+            "terminal send": self._terminal_send,
             "terminal close": self._terminal_close,
             "orchestration run-create": self._run_create,
             "orchestration run-list": self._run_list,
@@ -149,7 +163,7 @@ class FakeOrchestration:
     def _options(args: list[str]) -> dict:
         options = {}
         for index, token in enumerate(args):
-            if token in ("--keep-open", "--force", "--delete-branch", "--full"):
+            if token in ("--keep-open", "--force", "--delete-branch", "--full", "--enter"):
                 options[token[2:]] = "1"
             elif token.startswith("--") and index + 1 < len(args):
                 options[token[2:]] = args[index + 1]
@@ -162,8 +176,19 @@ class FakeOrchestration:
         return RunResult(1, json.dumps({"ok": False, "error": {"code": code, "message": message}}), "")
 
     def _terminal_list(self, _o: dict) -> RunResult:
-        return self._ok({"terminals": [{k: v for k, v in t.items() if k not in ("noisy_reads", "cursor")}
-                                       for t in self.terminals]})
+        rows = []
+        for t in self.terminals:
+            row = {
+                k: v for k, v in t.items()
+                if k not in ("noisy_reads", "cursor", "tail", "identity_delay", "pending_identity")
+            }
+            if t.get("identity_delay", 0) > 0:
+                row["agentIdentity"] = None
+                t["identity_delay"] -= 1
+                if t["identity_delay"] == 0:
+                    t["agentIdentity"] = t["pending_identity"]
+            rows.append(row)
+        return self._ok({"terminals": rows})
 
     def _terminal_create(self, o: dict) -> RunResult:
         handle = f"term_new_{len(self.terminals) + 1}"
@@ -172,7 +197,8 @@ class FakeOrchestration:
         selector = o.get("worktree", "current")
         path = selector[len("path:"):] if selector.startswith("path:") else "/work/repo"
         self.add_terminal(handle, o["title"], o.get("identity", "antigravity"), worktree_path=path,
-                          noisy_reads=self.created_terminal_noise)
+                          noisy_reads=self.created_terminal_noise, tail=self.created_terminal_tail,
+                          identity_delay=self.created_terminal_identity_delay)
         return self._ok({"terminal": {"handle": handle}})
 
     def _terminal_close(self, o: dict) -> RunResult:
@@ -190,8 +216,28 @@ class FakeOrchestration:
         if terminal["noisy_reads"] > 0:
             terminal["noisy_reads"] -= 1
             terminal["cursor"] += 1
-        return self._ok({"terminal": {"handle": terminal["handle"], "status": "running",
-                                      "latestCursor": str(terminal["cursor"])}})
+        result = {"handle": terminal["handle"], "status": "running",
+                  "latestCursor": str(terminal["cursor"])}
+        if "limit" in o or terminal.get("tail"):
+            limit = int(o.get("limit", 50))
+            result["tail"] = list(terminal.get("tail") or [])[-limit:]
+        return self._ok({"terminal": result})
+
+    def _terminal_send(self, o: dict) -> RunResult:
+        terminal = next((t for t in self.terminals if t["handle"] == o.get("terminal")), None)
+        if terminal is None:
+            return self._error("terminal_not_found", "no such terminal")
+        record = {"terminal": terminal["handle"], "text": o.get("text", ""), "enter": "enter" in o}
+        self.terminal_sends.append(record)
+        if record["text"] == "\x1b" and not record["enter"]:
+            if not self.keep_banner_after_escape:
+                terminal["tail"] = [
+                    line for line in terminal.get("tail") or []
+                    if "esc to dismiss" not in str(line).lower()
+                ]
+            if self.dismiss_banner_noise:
+                terminal["noisy_reads"] = max(terminal["noisy_reads"], self.dismiss_banner_noise)
+        return self._ok({"send": {"accepted": True}})
 
     def _run_create(self, o: dict) -> RunResult:
         run_id = self._next("run")
@@ -212,7 +258,8 @@ class FakeOrchestration:
         self.dispatches[dispatch_id] = {"id": dispatch_id, "task_id": task_id, "run_id": o["run"],
                                         "assignee_handle": o.get("terminal", f"term_{dispatch_id}"),
                                         "state": self.start_state, "keep_open": "keep-open" in o, "activity": "working", "liveness": "live",
-                                        "terminal_state": "retained" if "keep-open" in o else "active"}
+                                        "terminal_state": "retained" if "keep-open" in o else "active",
+                                        "tail": list(self.initial_dispatch_tail)}
         if self.lose_start_reply:
             raise TransportError("orca call timed out", code="timeout")
         return self._ok({"dispatchId": dispatch_id, "taskId": task_id, "runId": o["run"],

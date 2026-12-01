@@ -406,9 +406,16 @@ function renderStep(step) {
   }
   if (latest) {
     const event = latest.events?.[latest.events.length - 1];
-    if (latest.state === 'failed' && event?.evidence) {
-      const evidence = event.evidence;
-      children.push(h('p', { text: [evidence.code, evidence.reason].filter(Boolean).join(': ') }));
+    const evidence = event?.evidence || {};
+    if (latest.state === 'failed') {
+      const detail = [evidence.code, evidence.reason].filter(Boolean).join(': ')
+        || (evidence.note ? String(evidence.note) : 'Failed without an agent report');
+      children.push(h('p', { text: detail }));
+    }
+    if ((latest.state === 'failed' || latest.state === 'unknown_sent') && evidence.terminal_tail) {
+      children.push(h('details', { className: 'check-output' },
+        h('summary', { text: 'Terminal output' }),
+        h('pre', { className: 'note', text: String(evidence.terminal_tail) })));
     }
     if (latest.primary_action === 'reconcile') {
       const check = h('input', { type: 'checkbox' });
