@@ -103,6 +103,22 @@ agent-handoff remote artifact add --attempt AT-1 --file output.csv --kind data_f
 agent-handoff remote attempt complete --attempt AT-1 --outcome succeeded --note "Normalized 42 rows"
 ```
 
+### Coordinating Over HTTP (`board`)
+Coordinators drive the running board service over HTTP without opening SQLite or passing tokens on the command line. The client reads `user_token` from `<home>/service.json` (`--home` or `AGENT_HANDOFF_HOME`, default `~/.agent-handoff`) and targets `--url` / `AGENT_HANDOFF_URL` (default `http://127.0.0.1:8765`):
+
+```bash
+agent-handoff board card create --repo /path/to/repo --title "Add export command"
+agent-handoff board card show --task T-1
+agent-handoff board step add --task T-1 --title "Implement" --role implementer --accept "diff is clean:human"
+agent-handoff board send --task T-1 --step T-1.S1 --target pool:antigravity --isolation working_tree --text "Follow the spec."
+agent-handoff board wait --attempt AT-1
+agent-handoff board reply --attempt AT-1 --message MSG-1 --text "Use UTF-8."
+agent-handoff board step done --task T-1 --step T-1.S2 --note "Approved"
+agent-handoff board worktree remove --attempt AT-1
+```
+
+Every write sends a deterministic `event_id` (overridable with `--event-id`) so retrying the same command is harmless. `board wait` exits `0` when the attempt finishes or has an open agent message, and `3` on timeout. Machine acceptance criteria with commands (`--accept-run`) remain CLI-only via `agent-handoff step add --accept-run`.
+
 ### Model Usage Report
 View per-model attempts, outcomes, elapsed time, and quota usage:
 

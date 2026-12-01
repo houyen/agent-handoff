@@ -9,7 +9,7 @@ import sys
 from pathlib import Path
 
 from .board import ACCEPTANCE_CHECKS, ARTIFACT_KINDS, ROLES, Board
-from .errors import BoardError
+from .errors import BoardError, InvalidInput
 
 DEFAULT_HOME = "~/.agent-handoff"
 
@@ -172,6 +172,7 @@ def build_parser() -> argparse.ArgumentParser:
                 command.add_argument("--attempt", required=True)
                 command.add_argument("--outcome", required=True, choices=("succeeded", "failed"))
                 command.add_argument("--note", default="")
+    _add_board_parser(groups)
     session = groups.add_parser("session", help="agent terminals driven by hand in Orca, and their cards").add_subparsers(dest="action", required=True)
     session.add_parser("list", help="agent terminals, each with its card or none")
     make_card = session.add_parser("card", help="make a card for a terminal that has none")
@@ -208,6 +209,133 @@ def build_parser() -> argparse.ArgumentParser:
         if name == "unblock":
             command.add_argument("--model", help="lift the pause on this model only (default: every pause on the profile)")
     return parser
+
+
+def _add_board_common_args(command: argparse.ArgumentParser, *, write: bool = False) -> None:
+    command.add_argument("--url", default=argparse.SUPPRESS,
+                         help="the service address (or set AGENT_HANDOFF_URL; default http://127.0.0.1:8765)")
+    command.add_argument("--home", default=argparse.SUPPRESS,
+                         help="data directory holding service.json (or set AGENT_HANDOFF_HOME)")
+    if write:
+        command.add_argument("--event-id", help="override the deterministic idempotency event_id")
+
+
+def _add_board_parser(groups: argparse._SubParsersAction) -> None:
+    board = groups.add_parser("board", help="drive the running board service over HTTP (for coordinators)")
+    board.add_argument("--url", default=None,
+                       help="the service address (or set AGENT_HANDOFF_URL; default http://127.0.0.1:8765)")
+    board_groups = board.add_subparsers(dest="board_group", required=True)
+
+    card = board_groups.add_parser("card").add_subparsers(dest="action", required=True)
+    card_create = card.add_parser("create", help="create a card through the service")
+    card_create.add_argument("--repo", required=True, help="path inside the repo or folder (resolved to absolute)")
+    card_create.add_argument("--title", required=True)
+    _add_board_common_args(card_create, write=True)
+    card_show = card.add_parser("show", help="show a card detail view")
+    card_show.add_argument("--task", required=True)
+    _add_board_common_args(card_show)
+
+    step = board_groups.add_parser("step").add_subparsers(dest="action", required=True)
+    step_add = step.add_parser(
+        "add",
+        help="add a step to a card (machine criteria with commands stay CLI-only: use `step add --accept-run`)",
+    )
+    step_add.add_argument("--task", required=True)
+    step_add.add_argument("--title", required=True)
+    step_add.add_argument("--role", required=True, choices=ROLES)
+    step_add.add_argument(
+        "--accept",
+        action="append",
+        default=[],
+        help="TEXT:human (machine criteria with commands stay CLI-only: use `step add --accept-run`)",
+    )
+    _add_board_common_args(step_add, write=True)
+    step_done = step.add_parser("done", help="mark a user step done")
+    step_done.add_argument("--task", required=True)
+    step_done.add_argument("--step", required=True)
+    step_done.add_argument("--note", default="")
+    _add_board_common_args(step_done, write=True)
+
+    send = board_groups.add_parser("send", help="record a decision and dispatch a step over HTTP")
+    send.add_argument("--task", required=True)
+    send.add_argument("--step", required=True)
+    send.add_argument("--target", required=True, help="agent profile name or pool:<name>")
+    send.add_argument("--isolation", required=True, choices=("head", "working_tree", "none"))
+    send.add_argument("--tier", choices=("auto", "strong", "balanced", "fast"))
+    send_text = send.add_mutually_exclusive_group(required=True)
+    send_text.add_argument("--text", help="decision and instruction text")
+    send_text.add_argument("--text-file", help="path to a UTF-8 file with the decision text")
+    send.add_argument("--input", action="append", default=[], help="ARTIFACT_ID:VERSION (repeatable)")
+    send.add_argument("--no-inputs", action="store_true", help="send with no input artifacts instead of server defaults")
+    _add_board_common_args(send, write=True)
+
+    wait = board_groups.add_parser("wait", help="poll an attempt until finished, open message, or timeout")
+    wait.add_argument("--attempt", required=True)
+    wait.add_argument("--timeout", type=float, default=1800.0, help="seconds to wait before timing out (default: 1800)")
+    wait.add_argument("--interval", type=float, default=10.0, help="seconds between polls (default: 10)")
+    _add_board_common_args(wait)
+
+    reply = board_groups.add_parser("reply", help="reply to an open agent question or escalation")
+    reply.add_argument("--attempt", required=True)
+    reply.add_argument("--message", required=True)
+    reply_text = reply.add_mutually_exclusive_group(required=True)
+    reply_text.add_argument("--text", help="reply text")
+    reply_text.add_argument("--text-file", help="path to a UTF-8 file with the reply text")
+    _add_board_common_args(reply, write=True)
+
+    wt = board_groups.add_parser("worktree").add_subparsers(dest="action", required=True)
+    wt_remove = wt.add_parser("remove", help="remove a finished attempt's working copy")
+    wt_remove.add_argument("--attempt", required=True)
+    _add_board_common_args(wt_remove, write=True)
+
+
+def _read_text_arg(text: str | None, text_file: str | None) -> str:
+    if text is not None and text_file is not None:
+        raise InvalidInput("give either --text or --text-file, not both")
+    if text is not None:
+        return text
+    if text_file is None:
+        raise InvalidInput("give --text or --text-file")
+    path = Path(text_file).expanduser()
+    try:
+        return path.read_text(encoding="utf-8")
+    except OSError as error:
+        raise InvalidInput(f"cannot read --text-file {text_file!r}: {error.strerror or error}") from None
+
+
+def _run_board(args: argparse.Namespace) -> dict:
+    from . import board_client
+
+    if args.board_group == "card":
+        if args.action == "create":
+            return board_client.create_card(args.url, args.home, args.repo, args.title, event_id=args.event_id)
+        return board_client.show_card(args.url, args.home, args.task)
+    if args.board_group == "step":
+        if args.action == "add":
+            return board_client.add_step(
+                args.url, args.home, args.task, args.title, args.role,
+                _parse_acceptance(args.accept), event_id=args.event_id,
+            )
+        return board_client.done_step(args.url, args.home, args.task, args.step, note=args.note, event_id=args.event_id)
+    if args.board_group == "send":
+        if args.no_inputs and args.input:
+            raise InvalidInput("cannot combine --input with --no-inputs")
+        inputs = [] if args.no_inputs else (_parse_inputs(args.input) if args.input else None)
+        text = _read_text_arg(args.text, args.text_file)
+        return board_client.send_step(
+            args.url, args.home, args.task, args.step, args.target, args.isolation, text,
+            tier=args.tier, inputs=inputs, event_id=args.event_id,
+        )
+    if args.board_group == "wait":
+        return board_client.wait_attempt(args.url, args.home, args.attempt, timeout=args.timeout, interval=args.interval)
+    if args.board_group == "reply":
+        text = _read_text_arg(args.text, args.text_file)
+        return board_client.reply_attempt(
+            args.url, args.home, args.attempt, args.message, text, event_id=args.event_id
+        )
+    if args.board_group == "worktree" and args.action == "remove":
+        return board_client.remove_worktree(args.url, args.home, args.attempt, event_id=args.event_id)
+    raise BoardError(f"unknown command: board {args.board_group}")
 
 
 def _run_agent(args: argparse.Namespace) -> dict:
@@ -448,6 +576,8 @@ def _run_args(args: argparse.Namespace) -> dict:
         if (args.remote_group, args.action) == ("artifact", "get"):
             return remote_client.get_artifact(args.url, args.token, args.artifact, args.version, args.name, args.to)
         return remote_client.complete_attempt(args.url, args.token, args.attempt, args.outcome, args.note)
+    if args.group == "board":
+        return _run_board(args)
     if args.group == "restore":
         from .backup import restore_backup
 
@@ -570,6 +700,10 @@ def main(argv: list[str] | None = None) -> int:
         ok = not any(c.get("status") == "fail" for c in result["checks"])
         print(json.dumps({"ok": ok, "result": result}, sort_keys=True))
         return 0 if ok else 1
+    if args.group == "board" and args.board_group == "wait":
+        ok = result.get("reason") != "timeout"
+        print(json.dumps({"ok": ok, "result": result}, sort_keys=True))
+        return 0 if ok else 3
     print(json.dumps({"ok": True, "result": result}, sort_keys=True))
     return 0
 

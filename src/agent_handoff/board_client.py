@@ -1,0 +1,209 @@
+"""User-side HTTP client for driving the running board service (`agent-handoff board ...`).
+
+Reads the user token directly from `<home>/service.json` and sends requests to the local HTTP API,
+so coordinators never open the SQLite database directly or pass tokens on the command line.
+Standard library only.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import time
+from pathlib import Path
+from typing import Callable
+from urllib.parse import quote
+
+from . import board_signin
+from .errors import InvalidInput
+from .remote_client import RemoteError, _call, _result
+
+DEFAULT_URL = "http://127.0.0.1:8765"
+DEFAULT_WAIT_INTERVAL = 10.0
+DEFAULT_WAIT_TIMEOUT = 1800.0
+WAIT_TERMINAL_STATES = frozenset({"succeeded", "failed", "cancelled", "unknown_sent"})
+
+
+def _read_user_token(home: Path | str) -> str:
+    path = Path(home).expanduser() / board_signin.FILE_NAME
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        raise RemoteError(
+            "missing_token",
+            f"cannot read {board_signin.KEY} from {path}; start the board service first",
+        ) from None
+    token = data.get(board_signin.KEY) if isinstance(data, dict) else None
+    if not isinstance(token, str) or not token.strip():
+        raise RemoteError(
+            "missing_token",
+            f"no {board_signin.KEY} in {path}; start the board service first",
+        )
+    return token
+
+
+def _settings(url: str | None, home: Path | str) -> tuple[str, str]:
+    raw_url = (url or os.environ.get("AGENT_HANDOFF_URL") or DEFAULT_URL).strip()
+    base = (raw_url or DEFAULT_URL).rstrip("/")
+    token = _read_user_token(home)
+    return base, token
+
+
+def deterministic_event_id(action: str, path: str, body: dict, override: str | None = None) -> str:
+    """Build a stable event_id from the action, path, and canonical JSON body (unless overridden)."""
+    if override is not None:
+        if not override.strip():
+            raise InvalidInput("--event-id must not be empty")
+        return override
+    canonical = json.dumps({"path": path, "body": body}, sort_keys=True, separators=(",", ":"))
+    digest = hashlib.sha256(f"{action}\0{canonical}".encode("utf-8")).hexdigest()[:24]
+    return f"board-{action}-{digest}"
+
+
+def _post(
+    url: str | None,
+    home: Path | str,
+    action: str,
+    path: str,
+    body: dict,
+    *,
+    event_id: str | None = None,
+) -> dict:
+    base, token = _settings(url, home)
+    ev = deterministic_event_id(action, path, body, override=event_id)
+    payload = {**body, "event_id": ev}
+    return _result(_call("POST", base, token, path, payload)[0])
+
+
+def _get(url: str | None, home: Path | str, path: str) -> dict:
+    base, token = _settings(url, home)
+    return _result(_call("GET", base, token, path)[0])
+
+
+def create_card(
+    url: str | None,
+    home: Path | str,
+    repo: str,
+    title: str,
+    *,
+    event_id: str | None = None,
+) -> dict:
+    repo_path = str(Path(repo).expanduser().resolve())
+    return _post(url, home, "card-create", "/api/tasks", {"repo_path": repo_path, "title": title}, event_id=event_id)
+
+
+def show_card(url: str | None, home: Path | str, task_id: str) -> dict:
+    return _get(url, home, f"/api/tasks/{quote(task_id, safe='')}")
+
+
+def add_step(
+    url: str | None,
+    home: Path | str,
+    task_id: str,
+    title: str,
+    role: str,
+    acceptance: list[dict] | None = None,
+    *,
+    event_id: str | None = None,
+) -> dict:
+    path = f"/api/tasks/{quote(task_id, safe='')}/steps"
+    body = {"title": title, "role": role, "acceptance": list(acceptance or [])}
+    return _post(url, home, "step-add", path, body, event_id=event_id)
+
+
+def done_step(
+    url: str | None,
+    home: Path | str,
+    task_id: str,
+    step_id: str,
+    note: str = "",
+    *,
+    event_id: str | None = None,
+) -> dict:
+    path = f"/api/tasks/{quote(task_id, safe='')}/steps/{quote(step_id, safe='')}/done"
+    return _post(url, home, "step-done", path, {"note": note}, event_id=event_id)
+
+
+def send_step(
+    url: str | None,
+    home: Path | str,
+    task_id: str,
+    step_id: str,
+    target: str,
+    isolation: str,
+    text: str,
+    *,
+    tier: str | None = None,
+    inputs: list[dict] | None = None,
+    event_id: str | None = None,
+) -> dict:
+    path = f"/api/tasks/{quote(task_id, safe='')}/dispatch"
+    target_payload: dict[str, object] = {
+        "adapter": "orca-orchestration",
+        "session_ref": target,
+        "isolation": isolation,
+    }
+    if tier is not None:
+        target_payload["tier"] = tier
+    body: dict[str, object] = {
+        "step_id": step_id,
+        "text": text,
+        "target": target_payload,
+    }
+    if inputs is not None:
+        body["inputs"] = inputs
+    return _post(url, home, "send", path, body, event_id=event_id)
+
+
+def wait_attempt(
+    url: str | None,
+    home: Path | str,
+    attempt_id: str,
+    *,
+    timeout: float = DEFAULT_WAIT_TIMEOUT,
+    interval: float = DEFAULT_WAIT_INTERVAL,
+    clock: Callable[[], float] = time.monotonic,
+    sleep: Callable[[float], None] = time.sleep,
+) -> dict:
+    if timeout < 0:
+        raise InvalidInput("--timeout must be at least 0")
+    if interval <= 0:
+        raise InvalidInput("--interval must be greater than 0")
+    base, token = _settings(url, home)
+    path = f"/api/attempts/{quote(attempt_id, safe='')}"
+    deadline = clock() + timeout
+    while True:
+        view = _result(_call("GET", base, token, path)[0])
+        if view.get("state") in WAIT_TERMINAL_STATES:
+            return {**view, "reason": "finished"}
+        if view.get("messages"):
+            return {**view, "reason": "needs_reply"}
+        remaining = deadline - clock()
+        if remaining <= 0:
+            return {**view, "reason": "timeout"}
+        sleep(min(interval, remaining))
+
+
+def reply_attempt(
+    url: str | None,
+    home: Path | str,
+    attempt_id: str,
+    message_id: str,
+    text: str,
+    *,
+    event_id: str | None = None,
+) -> dict:
+    path = f"/api/attempts/{quote(attempt_id, safe='')}/reply"
+    return _post(url, home, "reply", path, {"message_id": message_id, "body": text}, event_id=event_id)
+
+
+def remove_worktree(
+    url: str | None,
+    home: Path | str,
+    attempt_id: str,
+    *,
+    event_id: str | None = None,
+) -> dict:
+    path = f"/api/attempts/{quote(attempt_id, safe='')}/worktree/remove"
+    return _post(url, home, "worktree-remove", path, {}, event_id=event_id)

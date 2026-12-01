@@ -354,3 +354,28 @@ def card_detail(board: Board, task_id: str) -> dict:
         "decisions": decisions,
         "comments": comments,
     }
+
+
+def attempt_detail(board: Board, attempt_id: str) -> dict:
+    """Compact view of one attempt for user-side polling, reusing `intents.attempt_view`."""
+    view = intents.attempt_view(board.store.conn, attempt_id)
+    last = view["events"][-1] if view["events"] else None
+    worktree = view["worktree"]
+    return {
+        "attempt_id": view["attempt_id"],
+        "task_id": view["task_id"],
+        "step_id": view["step_id"],
+        "state": view["state"],
+        "number": view["number"],
+        "last_event": None if last is None else {"to": last["to"], "evidence": last["evidence"], "at": last["at"]},
+        "messages": view["messages"],
+        "worktree": (
+            None
+            if worktree is None
+            else {
+                "state": worktree["state"],
+                "name": worktree["name"],
+                "diff_artifact_id": worktree["diff_artifact_id"],
+            }
+        ),
+    }

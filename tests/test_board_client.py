@@ -1,0 +1,538 @@
+"""Tests for GET /api/attempts/<id> and `agent-handoff board` HTTP client commands."""
+
+from __future__ import annotations
+
+import json
+import os
+import subprocess
+import sys
+import unittest
+from datetime import datetime, timezone
+from pathlib import Path
+from unittest import mock
+
+from orchestration_fake import FakeOrchestration
+from support import SRC, TempDirTestCase, make_git_repo
+from test_account_pool import ByCommand, POOL, USAGE_AGY, USAGE_AGY2
+from test_board_actions import ServiceCase
+from test_model_routing import ROLE_TIERS, TIERS
+
+from agent_handoff import attempt_worktrees as worktree_store
+from agent_handoff import board_signin, cli
+from agent_handoff.agent_quota import QuotaReader
+from agent_handoff.agents import AgentProfile, AgentRegistry
+from agent_handoff.board import Board
+from agent_handoff.dispatch import Dispatcher
+from agent_handoff.orca_cli import OrcaCli
+from agent_handoff.orca_worker_transport import OrcaWorkerTransport
+from agent_handoff.service import AgentHandoffService, profile_targets
+from agent_handoff.worktree_manager import WorktreeManager
+
+
+class FakeClock:
+    def __init__(self, start: float = 0.0):
+        self.now = start
+        self.sleeps: list[float] = []
+
+    def monotonic(self) -> float:
+        return self.now
+
+    def sleep(self, seconds: float) -> None:
+        self.sleeps.append(seconds)
+        self.now += seconds
+
+
+class AttemptEndpointTest(ServiceCase):
+    """Server route GET /api/attempts/<attempt_id>."""
+
+    def _create_attempt(self) -> tuple[str, str, str]:
+        task, (step,) = self.make_card()
+        submitted = self.seed.submit_intent(
+            task, step, {"adapter": "fake", "session_ref": "agent-1"}
+        )
+        attempt_id = submitted["attempt_ids"][0]
+        return task, step, attempt_id
+
+    def test_user_token_reads_attempt_view_with_last_event_messages_and_worktree(self):
+        task, step, attempt_id = self._create_attempt()
+        Dispatcher(self.seed, {"fake": self.fake}).run_once()
+        # Attach an open agent question via the same inbox setting that card_detail reads.
+        inbox_payload = {
+            "messages": [
+                {
+                    "message_id": "msg-q1",
+                    "type": "question",
+                    "subject": "Clarify format",
+                    "body": "Should headers be lowercase?",
+                }
+            ],
+            "replied_ids": [],
+        }
+        diff_file = self.tmp / "patch.diff"
+        diff_file.write_text("--- a/f\n+++ b/f\n", encoding="utf-8")
+        diff_art = self.seed.add_artifact(task, diff_file, "diff", name="patch.diff")
+        with self.seed.store.transaction() as conn:
+            conn.execute(
+                "INSERT INTO settings (key, value, updated_at) VALUES (?, ?, '2026-12-01T00:00:00Z')",
+                (f"inbox:{attempt_id}", json.dumps(inbox_payload)),
+            )
+            worktree_store.register(
+                conn, attempt_id, "wt-1", str(self.tmp / "wt-1"), "refs/heads/ah/wt-1",
+                str(self.repo_a), "0" * 40, "head",
+            )
+            worktree_store.mark_captured(conn, attempt_id, "1" * 40, diff_artifact_id=diff_art["artifact_id"])
+
+        view = self.result("GET", f"/api/attempts/{attempt_id}")
+        self.assertEqual(view["attempt_id"], attempt_id)
+        self.assertEqual(view["task_id"], task)
+        self.assertEqual(view["step_id"], step)
+        self.assertEqual(view["state"], "running")
+        self.assertEqual(view["number"], 1)
+        self.assertEqual(set(view["last_event"].keys()), {"to", "evidence", "at"})
+        self.assertEqual(view["last_event"]["to"], "running")
+        self.assertEqual(len(view["messages"]), 1)
+        self.assertEqual(view["messages"][0]["message_id"], "msg-q1")
+        self.assertEqual(
+            view["worktree"],
+            {"state": "captured", "name": "wt-1", "diff_artifact_id": diff_art["artifact_id"]},
+        )
+
+    def test_attempt_without_worktree_returns_none_worktree(self):
+        _, _, attempt_id = self._create_attempt()
+        view = self.result("GET", f"/api/attempts/{attempt_id}")
+        self.assertIsNone(view["worktree"])
+        self.assertEqual(view["messages"], [])
+        self.assertEqual(view["last_event"]["to"], "queued")
+
+    def test_per_attempt_agent_token_is_refused(self):
+        task, _, attempt_id = self._create_attempt()
+        agent_token = self.seed.write_capability(task, attempt_id, "agent")
+        code = self.error_code("GET", f"/api/attempts/{attempt_id}", token=agent_token, status=403)
+        self.assertEqual(code, "forbidden")
+
+    def test_unknown_attempt_id_returns_404_not_found(self):
+        code = self.error_code("GET", "/api/attempts/AT-99999", status=404)
+        self.assertEqual(code, "not_found")
+
+
+class BoardClientCliTest(TempDirTestCase):
+    """End-to-end tests of `agent-handoff board ...` against a real AgentHandoffService."""
+
+    def setUp(self):
+        super().setUp()
+        self.registry = AgentRegistry(self.home / "agents.json")
+        self.registry.add(
+            AgentProfile(
+                name="agy",
+                orca_agent="antigravity",
+                model="gemini-3.8-flash-high",
+                pool="antigravity",
+                model_tiers=TIERS,
+                role_tiers=ROLE_TIERS,
+            )
+        )
+        self.registry.add(
+            AgentProfile(
+                name="agy2",
+                orca_agent="antigravity",
+                launch="terminal",
+                terminal_title="agy2",
+                launch_command="agy2",
+                pool="antigravity",
+                model_tiers=TIERS,
+                role_tiers=ROLE_TIERS,
+            )
+        )
+        self.orca = FakeOrchestration()
+        self.orca.rewrite_titles_to = "agy2"
+        self.orca.workspaces = self.tmp / "workspaces"
+        self.orca.workspaces.mkdir()
+        self.reader = QuotaReader(
+            ByCommand({"agy": USAGE_AGY, "agy2": USAGE_AGY2}),
+            clock=lambda: datetime(2026, 11, 30, 9, 0, tzinfo=timezone.utc),
+        )
+        orca_cli = OrcaCli(binary="/fake/orca", runner=self.orca)
+        self.transport = OrcaWorkerTransport(
+            orca_cli,
+            self.registry,
+            namespace="ns",
+            quota=self.reader,
+            clock=lambda: datetime(2026, 11, 30, 9, 0, tzinfo=timezone.utc),
+        )
+        self.service = AgentHandoffService(
+            self.home,
+            port=0,
+            dispatcher_factory=lambda board: Dispatcher(
+                board,
+                {"orca-orchestration": self.transport},
+                worker_id="svc",
+                worktrees=WorktreeManager(board, orca_cli, namespace="ns"),
+            ),
+            targets_provider=lambda: {
+                "available": True,
+                "note": "",
+                "targets": profile_targets(self.registry, quota=self.reader),
+            },
+            agent_registry=self.registry,
+            auto_dispatch=False,
+            persistent_token=True,
+            log=lambda _line: None,
+        )
+        self.service.start()
+        self.addCleanup(self.service.stop)
+        self.seed = Board(self.home)
+        self.addCleanup(self.seed.close)
+        self.repo = make_git_repo(self.tmp, "project-a")
+        self.token = board_signin.load_or_create(self.home)
+        self.assertEqual(self.token, self.service.user_token)
+
+    def run_cli(
+        self,
+        *args: str,
+        env_extra: dict[str, str] | None = None,
+        cwd: Path | None = None,
+        pass_home: bool = True,
+    ) -> subprocess.CompletedProcess:
+        env = {
+            k: v
+            for k, v in os.environ.items()
+            if k not in ("AGENT_HANDOFF_URL", "AGENT_HANDOFF_HOME", "AGENT_HANDOFF_TOKEN")
+        }
+        env["PYTHONPATH"] = str(SRC)
+        if env_extra:
+            env.update(env_extra)
+        cmd = [sys.executable, "-m", "agent_handoff"]
+        if pass_home:
+            cmd += ["--home", str(self.home)]
+        cmd += list(args)
+        completed = subprocess.run(cmd, capture_output=True, text=True, env=env, cwd=cwd)
+        # The user token must never appear in stdout or stderr.
+        self.assertNotIn(self.token, completed.stdout)
+        self.assertNotIn(self.token, completed.stderr)
+        return completed
+
+    def ok(self, *args: str, env_extra: dict[str, str] | None = None, cwd: Path | None = None, pass_home: bool = True) -> dict:
+        completed = self.run_cli(*args, env_extra=env_extra, cwd=cwd, pass_home=pass_home)
+        self.assertEqual(completed.returncode, 0, completed.stderr + completed.stdout)
+        payload = json.loads(completed.stdout)
+        self.assertTrue(payload["ok"])
+        return payload["result"]
+
+    def test_full_coordinator_flow_over_http(self):
+        url = self.service.origin
+
+        # 1. Create card using a relative path (resolved to absolute before sending).
+        created = self.ok(
+            "board", "card", "create",
+            "--url", url,
+            "--repo", "project-a",
+            "--title", "Build feature X",
+            cwd=self.tmp,
+        )
+        task_id = created["task_id"]
+
+        # 2. Show card.
+        shown = self.ok("board", "card", "show", "--url", url, "--task", task_id)
+        self.assertEqual(shown["task"]["title"], "Build feature X")
+
+        # 3. Add implementer step with human acceptance criterion and a user step.
+        step1 = self.ok(
+            "board", "step", "add",
+            "--url", url,
+            "--task", task_id,
+            "--title", "Implement X",
+            "--role", "implementer",
+            "--accept", "diff is clean:human",
+        )
+        step1_id = step1["step_id"]
+
+        step2 = self.ok(
+            "board", "step", "add",
+            "--url", url,
+            "--task", task_id,
+            "--title", "Approve X",
+            "--role", "user",
+        )
+        step2_id = step2["step_id"]
+
+        # 4. Send step 1 to pool with --text-file, omitting inputs so server applies defaults.
+        prompt_file = self.tmp / "decision.txt"
+        prompt_file.write_text("Follow spec exactly.", encoding="utf-8")
+        sent = self.ok(
+            "board", "send",
+            "--url", url,
+            "--task", task_id,
+            "--step", step1_id,
+            "--target", POOL,
+            "--isolation", "none",
+            "--tier", "auto",
+            "--text-file", str(prompt_file),
+        )
+        self.assertIn("intent_key", sent)
+        self.assertEqual(len(sent["attempt_ids"]), 1)
+        attempt_id = sent["attempt_ids"][0]
+
+        # Run dispatcher and complete the attempt so wait returns immediately as finished.
+        self.service._run_dispatcher()
+        self.seed.complete_attempt(attempt_id, "succeeded", {"via": "test"})
+
+        # 5. Wait until finished (reads AGENT_HANDOFF_URL and AGENT_HANDOFF_HOME from env too).
+        waited = self.ok(
+            "board", "wait",
+            "--attempt", attempt_id,
+            "--interval", "0.01",
+            "--timeout", "5",
+            env_extra={"AGENT_HANDOFF_URL": url, "AGENT_HANDOFF_HOME": str(self.home)},
+            pass_home=False,
+        )
+        self.assertEqual(waited["reason"], "finished")
+        self.assertEqual(waited["state"], "succeeded")
+        self.assertEqual(waited["attempt_id"], attempt_id)
+
+        # 6. Reply error path (no open message / finished attempt).
+        reply_err = self.run_cli(
+            "board", "reply",
+            "--url", url,
+            "--attempt", attempt_id,
+            "--message", "msg-missing",
+            "--text", "Here is my answer",
+        )
+        self.assertNotEqual(reply_err.returncode, 0)
+        self.assertEqual(reply_err.stdout, "")
+        err_payload = json.loads(reply_err.stderr)
+        self.assertFalse(err_payload["ok"])
+        self.assertIn("code", err_payload["error"])
+
+        # 7. Mark user step done.
+        done = self.ok(
+            "board", "step", "done",
+            "--url", url,
+            "--task", task_id,
+            "--step", step2_id,
+            "--note", "Looks good",
+        )
+        self.assertEqual(done["step_id"], step2_id)
+        self.assertEqual(done["done"]["note"], "Looks good")
+
+        # 8. Worktree remove error path (attempt ran with isolation=none, so no worktree exists).
+        wt_err = self.run_cli(
+            "board", "worktree", "remove",
+            "--url", url,
+            "--attempt", attempt_id,
+        )
+        self.assertNotEqual(wt_err.returncode, 0)
+        self.assertEqual(wt_err.stdout, "")
+        wt_payload = json.loads(wt_err.stderr)
+        self.assertFalse(wt_payload["ok"])
+        self.assertEqual(wt_payload["error"]["code"], "not_found")
+
+    def test_send_inputs_omit_vs_no_inputs_vs_explicit(self):
+        url = self.service.origin
+        task_id = self.ok("board", "card", "create", "--url", url, "--repo", str(self.repo), "--title", "Inputs test")["task_id"]
+        art_file = self.tmp / "plan.md"
+        art_file.write_text("# Plan\n", encoding="utf-8")
+        art = self.seed.add_artifact(task_id, art_file, "plan", name="plan.md")
+        step1 = self.ok("board", "step", "add", "--url", url, "--task", task_id, "--title", "S1", "--role", "implementer")["step_id"]
+        step2 = self.ok("board", "step", "add", "--url", url, "--task", task_id, "--title", "S2", "--role", "implementer")["step_id"]
+        step3 = self.ok("board", "step", "add", "--url", url, "--task", task_id, "--title", "S3", "--role", "implementer")["step_id"]
+
+        # Default (omit inputs): server attaches default inputs (plan.md).
+        s1 = self.ok("board", "send", "--url", url, "--task", task_id, "--step", step1,
+                     "--target", "agy", "--isolation", "none", "--text", "default inputs")
+        # --no-inputs: sends empty list.
+        s2 = self.ok("board", "send", "--url", url, "--task", task_id, "--step", step2,
+                     "--target", "agy", "--isolation", "none", "--text", "no inputs", "--no-inputs")
+        # Explicit --input A-n:VERSION.
+        s3 = self.ok("board", "send", "--url", url, "--task", task_id, "--step", step3,
+                     "--target", "agy", "--isolation", "none", "--text", "explicit input",
+                     "--input", f"{art['artifact_id']}:{art['version']}")
+
+        a1 = self.seed.get_attempt(s1["attempt_ids"][0])
+        a2 = self.seed.get_attempt(s2["attempt_ids"][0])
+        a3 = self.seed.get_attempt(s3["attempt_ids"][0])
+        self.assertEqual(a1["resolved_inputs"], [{"artifact_id": art["artifact_id"], "version": 1}])
+        self.assertEqual(a2["resolved_inputs"], [])
+        self.assertEqual(a3["resolved_inputs"], [{"artifact_id": art["artifact_id"], "version": 1}])
+
+        # Combining --input and --no-inputs fails cleanly.
+        bad = self.run_cli("board", "send", "--url", url, "--task", task_id, "--step", step3,
+                           "--target", "agy", "--isolation", "none", "--text", "bad",
+                           "--no-inputs", "--input", f"{art['artifact_id']}:1")
+        self.assertEqual(bad.returncode, 2)
+
+    def test_running_same_write_twice_is_idempotent_and_event_id_overrides(self):
+        url = self.service.origin
+        t1 = self.ok("board", "card", "create", "--url", url, "--repo", str(self.repo), "--title", "Same Card")
+        t1_again = self.ok("board", "card", "create", "--url", url, "--repo", str(self.repo), "--title", "Same Card")
+        self.assertEqual(t1, t1_again)
+
+        # Adding the same step twice sends the same deterministic event_id and creates only one step.
+        s1 = self.ok("board", "step", "add", "--url", url, "--task", t1["task_id"], "--title", "Do work", "--role", "implementer")
+        s1_again = self.ok("board", "step", "add", "--url", url, "--task", t1["task_id"], "--title", "Do work", "--role", "implementer")
+        self.assertEqual(s1, s1_again)
+
+        card = self.ok("board", "card", "show", "--url", url, "--task", t1["task_id"])
+        self.assertEqual(len(card["steps"]), 1)
+
+        # Sending twice does not create a second intent or attempt.
+        d1 = self.ok("board", "send", "--url", url, "--task", t1["task_id"], "--step", s1["step_id"],
+                     "--target", "agy", "--isolation", "none", "--text", "Ship it")
+        d1_again = self.ok("board", "send", "--url", url, "--task", t1["task_id"], "--step", s1["step_id"],
+                           "--target", "agy", "--isolation", "none", "--text", "Ship it")
+        self.assertEqual(d1, d1_again)
+
+        # --event-id overrides the deterministic id so an intentional second step can be added.
+        s2 = self.ok("board", "step", "add", "--url", url, "--task", t1["task_id"],
+                     "--title", "Do work", "--role", "implementer", "--event-id", "custom-ev-2")
+        self.assertNotEqual(s2["step_id"], s1["step_id"])
+
+        # Same step title on a second card gets a distinct deterministic event_id (includes path/task).
+        t2 = self.ok("board", "card", "create", "--url", url, "--repo", str(self.repo), "--title", "Other Card")
+        s_other = self.ok("board", "step", "add", "--url", url, "--task", t2["task_id"], "--title", "Do work", "--role", "implementer")
+        self.assertTrue(s_other["step_id"].startswith(t2["task_id"]))
+
+    def test_token_is_never_accepted_on_cli_and_missing_service_json_is_clear_error(self):
+        # --token must be refused by argparse.
+        bad = self.run_cli("board", "card", "show", "--url", self.service.origin, "--task", "T-1", "--token", "abc")
+        self.assertNotEqual(bad.returncode, 0)
+
+        # Missing service.json in an empty home gives a clean JSON error and never creates the file.
+        empty_home = self.tmp / "empty-home"
+        completed = subprocess.run(
+            [sys.executable, "-m", "agent_handoff", "--home", str(empty_home),
+             "board", "card", "show", "--url", self.service.origin, "--task", "T-1"],
+            capture_output=True, text=True, env=dict(os.environ, PYTHONPATH=str(SRC)),
+        )
+        self.assertEqual(completed.returncode, 2)
+        err = json.loads(completed.stderr)["error"]
+        self.assertEqual(err["code"], "missing_token")
+        self.assertFalse((empty_home / "service.json").exists())
+
+    def test_step_add_help_mentions_machine_criteria_cli_only(self):
+        completed = self.run_cli("board", "step", "add", "--help")
+        self.assertEqual(completed.returncode, 0)
+        self.assertIn("--accept-run", completed.stdout)
+
+
+class BoardWaitClockTest(TempDirTestCase):
+    """Unit tests for board_client.wait_attempt with an injectable fake clock/sleep."""
+
+    def setUp(self):
+        super().setUp()
+        self.token = board_signin.load_or_create(self.home)
+
+    def _run_wait(self, responses: list[dict], *, timeout: float = 30.0, interval: float = 10.0):
+        from agent_handoff import board_client
+
+        clock = FakeClock()
+        it = iter(responses)
+        calls: list[tuple[str, str, str, str]] = []
+
+        def fake_call(method, url, token, path, body=None):
+            calls.append((method, url, token, path))
+            payload = {"ok": True, "result": next(it)}
+            return json.dumps(payload).encode("utf-8"), "application/json"
+
+        with mock.patch.object(board_client, "_call", side_effect=fake_call):
+            result = board_client.wait_attempt(
+                "http://127.0.0.1:8765",
+                self.home,
+                "AT-7",
+                timeout=timeout,
+                interval=interval,
+                clock=clock.monotonic,
+                sleep=clock.sleep,
+            )
+        return result, clock, calls
+
+    def test_wait_returns_finished_for_all_terminal_states(self):
+        for state in ("succeeded", "failed", "cancelled", "unknown_sent"):
+            result, clock, calls = self._run_wait(
+                [
+                    {"attempt_id": "AT-7", "state": "running", "messages": []},
+                    {"attempt_id": "AT-7", "state": state, "messages": []},
+                ],
+                timeout=100,
+                interval=10,
+            )
+            self.assertEqual(result["reason"], "finished")
+            self.assertEqual(result["state"], state)
+            self.assertEqual(clock.sleeps, [10])
+            self.assertEqual(len(calls), 2)
+
+    def test_wait_returns_needs_reply_on_open_question_or_escalation(self):
+        for msg_type in ("question", "escalation"):
+            msg = {"message_id": "m-1", "type": msg_type, "body": "Need input"}
+            result, clock, _ = self._run_wait(
+                [
+                    {"attempt_id": "AT-7", "state": "running", "messages": []},
+                    {"attempt_id": "AT-7", "state": "running", "messages": [msg]},
+                ],
+                timeout=100,
+                interval=10,
+            )
+            self.assertEqual(result["reason"], "needs_reply")
+            self.assertEqual(result["messages"], [msg])
+            self.assertEqual(clock.sleeps, [10])
+
+    def test_wait_returns_timeout_and_cli_exits_3(self):
+        running = {"attempt_id": "AT-7", "state": "running", "messages": []}
+        result, clock, calls = self._run_wait([running] * 4, timeout=25, interval=10)
+        self.assertEqual(result["reason"], "timeout")
+        self.assertEqual(result["state"], "running")
+        self.assertEqual(clock.sleeps, [10, 10, 5])
+        self.assertEqual(len(calls), 4)
+
+        # CLI main() exits 3 on timeout and prints the JSON result on stdout.
+        from agent_handoff import board_client
+
+        buf_out = []
+        with mock.patch.object(board_client, "wait_attempt", return_value=result):
+            with mock.patch("builtins.print", side_effect=lambda s, **kw: buf_out.append((s, kw))):
+                code = cli.main(["--home", str(self.home), "board", "wait", "--attempt", "AT-7"])
+        self.assertEqual(code, 3)
+        self.assertEqual(len(buf_out), 1)
+        payload = json.loads(buf_out[0][0])
+        self.assertFalse(payload["ok"])
+        self.assertEqual(payload["result"]["reason"], "timeout")
+
+    def test_url_precedence_and_deterministic_event_id(self):
+        from agent_handoff import board_client
+
+        # Default URL when neither --url nor AGENT_HANDOFF_URL is set.
+        with mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("AGENT_HANDOFF_URL", None)
+            base, tok = board_client._settings(None, self.home)
+            self.assertEqual(base, "http://127.0.0.1:8765")
+            self.assertEqual(tok, self.token)
+
+            os.environ["AGENT_HANDOFF_URL"] = "http://127.0.0.1:9999/"
+            base_env, _ = board_client._settings(None, self.home)
+            self.assertEqual(base_env, "http://127.0.0.1:9999")
+
+            base_flag, _ = board_client._settings("http://127.0.0.1:8888/", self.home)
+            self.assertEqual(base_flag, "http://127.0.0.1:8888")
+
+        ev1 = board_client.deterministic_event_id("step-add", "/api/tasks/T-1/steps", {"title": "A", "role": "implementer"})
+        ev2 = board_client.deterministic_event_id("step-add", "/api/tasks/T-1/steps", {"role": "implementer", "title": "A"})
+        ev_other_task = board_client.deterministic_event_id("step-add", "/api/tasks/T-2/steps", {"title": "A", "role": "implementer"})
+        self.assertEqual(ev1, ev2)
+        self.assertNotEqual(ev1, ev_other_task)
+        self.assertEqual(board_client.deterministic_event_id("step-add", "/api/tasks/T-1/steps", {}, override="my-id"), "my-id")
+
+    def test_corrupt_service_json_error_never_leaks_token_text(self):
+        from agent_handoff import board_client
+        from agent_handoff.remote_client import RemoteError
+
+        bad_home = self.tmp / "corrupt-home"
+        bad_home.mkdir()
+        sentinel = "super-sensitive-value-9876543210"
+        (bad_home / "service.json").write_text(f'{{"user_token": "{sentinel}"', encoding="utf-8")
+        with self.assertRaises(RemoteError) as raised:
+            board_client._read_user_token(bad_home)
+        self.assertEqual(raised.exception.code, "missing_token")
+        self.assertNotIn(sentinel, raised.exception.message)
+
+
+if __name__ == "__main__":
+    unittest.main()

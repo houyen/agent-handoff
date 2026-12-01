@@ -232,6 +232,7 @@ class AgentHandoffService:
             ("POST", r"^/api/tasks/([^/]+)/decisions$", self._post_decision),
             ("POST", r"^/api/tasks/([^/]+)/dispatch$", self._post_dispatch),
             ("POST", r"^/api/intents/([^/]+)/resend$", self._post_resend),
+            ("GET", r"^/api/attempts/([^/]+)$", self._get_attempt),
             ("POST", r"^/api/attempts/([^/]+)/artifacts$", self._post_attempt_artifact),
             ("POST", r"^/api/attempts/([^/]+)/complete$", self._post_attempt_complete),
             ("POST", r"^/api/agents/([^/]+)/unblock$", self._post_unblock),
@@ -292,6 +293,11 @@ class AgentHandoffService:
         who.require_task(task_id)
         with self.lock:
             return views.card_detail(self.board, task_id)
+
+    def _get_attempt(self, who, _query, _body, attempt_id):
+        who.require_user()
+        with self.lock:
+            return views.attempt_detail(self.board, attempt_id)
 
     def _artifact_blob(self, who, artifact_id: str, version: int) -> tuple[dict, Path]:
         with self.lock:
