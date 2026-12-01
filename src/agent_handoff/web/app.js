@@ -178,7 +178,7 @@ async function refreshBoard() {
       ? [h('div', { className: 'board-empty-message' },
         h('input', { id: 'new-card-empty', type: 'button', className: 'primary new-card-trigger', value: 'New card',
           'aria-haspopup': 'dialog', 'aria-controls': 'new-card', onclick: (event) => openNewCard(event) }),
-        h('p', { className: 'empty', text: 'No cards yet. Create a card with the CLI. Or open Sessions to make a card from a terminal.' }))]
+        h('p', { className: 'empty', text: 'No cards yet. Click New card to create one. Or open Sessions to make a card from a terminal.' }))]
       : nodes));
     board.scrollLeft = scrollLeft;
     if (focusedCard) findCard(focusedCard)?.focus({ preventScroll: true });
