@@ -105,7 +105,6 @@ def derive_status(conn: sqlite3.Connection, task_id: str, board: Board | None = 
     active_agent: str | None = None
     step_states: list[str] = []  # one per step, in order: waiting, running, stalled, attention, done, failed
     done_steps = 0
-    has_decision = conn.execute("SELECT 1 FROM decisions WHERE task_id = ?", (task_id,)).fetchone() is not None
 
     for step in steps:
         position = step["position"]
@@ -114,7 +113,7 @@ def derive_status(conn: sqlite3.Connection, task_id: str, board: Board | None = 
                 done_steps += 1
                 step_states.append("done")
                 continue
-            needs_decision = (not has_decision) or all(state == "done" for state in step_states)
+            needs_decision = all(state == "done" for state in step_states)
             if needs_decision:
                 reasons.append(f"step {position}: a decision is needed")
             step_states.append("attention" if needs_decision else "waiting")
@@ -319,6 +318,7 @@ def card_detail(board: Board, task_id: str) -> dict:
                 "name": artifact["name"],
                 "kind": artifact["kind"],
                 "latest_version": artifact["latest_version"],
+                "created_by": versions[-1]["created_by"] if versions else None,
                 "health": health,
                 "versions": versions,
                 "actions": _artifact_actions(artifact["name"], artifact["kind"], newest),

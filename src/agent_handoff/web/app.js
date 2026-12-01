@@ -48,7 +48,7 @@ let openerId = null;
 let boardSequence = 0;
 let detailSequence = 0;
 const drafts = new Map();
-const selections = new Map(); // step and target chosen per card, so a refresh after a conflict keeps them
+const selections = new Map(); // Decision form choices per card, preserved when the card is refreshed.
 const pending = new Map();
 const columns = [
   ['ready', 'Ready', 'waiting'],
@@ -803,8 +803,10 @@ async function unblockProfile(name, button) {
     live('Agent unblocked'); await loadDetail(currentId);
   } catch (error) { button.disabled = false; }
 }
-function renderPaused(items) {
-  const paused = pausedTargets(items);
+function renderPaused(items, chosen) {
+  if (chosen?.kind !== 'profile') return null;
+  const names = chosen.session_ref.startsWith('pool:') ? (chosen.members || []) : [chosen.session_ref];
+  const paused = pausedTargets(items).filter((item) => names.includes(item.session_ref));
   if (!paused.length) return null;
   return h('div', { className: 'worktree' }, paused.map((item) => {
     const button = h('button', { type: 'button', text: `Lift pause on ${item.name}`, onclick: () => unblockProfile(item.name, button) });
@@ -817,21 +819,28 @@ function renderDecision(data, targetData) {
   const textarea = h('textarea', { id: 'decision-text', value: drafts.get(id) ?? read('sessionStorage', draftKey) });
   const step = h('select', { id: 'decision-step' }, h('option', { value: '', text: 'Choose a step' }), data.steps.map((item) => h('option', { value: item.step_id, text: `${item.position}. ${item.title}` })));
   const target = h('select', { id: 'decision-target' }, h('option', { value: '', text: 'Choose a target' }), targets.map((item, index) => h('option', { value: String(index), text: targetOptionText(item), disabled: targetUnavailable(item) })));
+  const selectedTarget = () => target.value === '' ? undefined : targets[Number(target.value)];
   const isolation = h('select', { id: 'decision-isolation' }, ISOLATION_MODES.map(([value, text]) => h('option', { value, text })));
   const isolationRow = h('div', { hidden: true }, h('label', { htmlFor: 'decision-isolation', text: 'Worktree' }), isolation);
   const tier = h('select', { id: 'decision-tier' }, TIER_CHOICES.map(([value, text]) => h('option', { value, text })));
   const selects = [step, target, isolation, tier];
-  for (const select of selects) select.addEventListener('change', () => syncSelectTitle(select));
+  const remember = (fields) => selections.set(id, { ...selections.get(id), ...fields });
   const tierRow = h('div', { hidden: true }, h('label', { htmlFor: 'decision-tier', text: 'Model' }), tier);
+  const pauseBox = h('div');
   const quotaBox = h('div', {});
   const syncIsolation = () => {
-    const chosen = targets[Number(target.value)];
+    const chosen = selectedTarget();
     isolationRow.hidden = chosen?.kind !== 'profile';
     tierRow.hidden = !(chosen?.kind === 'profile' && chosen.tiers);
     quotaBox.replaceChildren(...quotaLines(chosen || {}).map((line) => h('p', { className: 'note', text: line })));
   };
+  const syncPaused = () => {
+    const paused = renderPaused(targets, selectedTarget());
+    pauseBox.replaceChildren(...(paused ? [paused] : []));
+  };
   const inputBoxes = [];
   const artifacts = data.artifacts || [];
+  const hasBoardDiff = artifacts.some((artifact) => artifact.kind === 'diff' && artifact.created_by === 'board');
   const inputsRow = artifacts.length
     ? h('fieldset', { className: 'decision-inputs' },
       h('legend', { text: 'Inputs for this send' }),
@@ -862,19 +871,42 @@ function renderDecision(data, targetData) {
   const savedTarget = targets.findIndex((item) => item.session_ref === saved.target);
   if (savedTarget >= 0) target.value = String(savedTarget);
   const defaultFor = () => defaultIsolation(selectedRole());
-  isolation.value = defaultFor();
+  isolation.value = ISOLATION_MODES.some(([value]) => value === saved.isolation) ? saved.isolation : defaultFor();
+  tier.value = TIER_CHOICES.some(([value]) => value === saved.tier) ? saved.tier : 'auto';
   const syncInputs = () => {
     const role = selectedRole();
     const overrides = selections.get(id)?.inputs || {};
     for (const entry of inputBoxes) {
       entry.box.checked = Object.prototype.hasOwnProperty.call(overrides, entry.artifact.artifact_id)
         ? Boolean(overrides[entry.artifact.artifact_id])
-        : defaultInputChecked(entry.artifact, role);
+        : defaultInputChecked(entry.artifact, role, hasBoardDiff);
     }
   };
-  step.addEventListener('change', () => { selections.set(id, { ...selections.get(id), step: step.value }); isolation.value = defaultFor(); syncSelectTitle(isolation); syncInputs(); update(); });
-  target.addEventListener('change', () => { selections.set(id, { ...selections.get(id), target: targets[Number(target.value)]?.session_ref }); syncIsolation(); update(); });
+  step.addEventListener('change', () => {
+    isolation.value = defaultFor();
+    remember({ step: step.value, isolation: isolation.value });
+    syncSelectTitle(step);
+    syncSelectTitle(isolation);
+    syncInputs();
+    update();
+  });
+  target.addEventListener('change', () => {
+    remember({ target: selectedTarget()?.session_ref });
+    syncSelectTitle(target);
+    syncIsolation();
+    syncPaused();
+    update();
+  });
+  isolation.addEventListener('change', () => {
+    remember({ isolation: isolation.value });
+    syncSelectTitle(isolation);
+  });
+  tier.addEventListener('change', () => {
+    remember({ tier: tier.value });
+    syncSelectTitle(tier);
+  });
   syncIsolation();
+  syncPaused();
   syncInputs();
   selects.forEach(syncSelectTitle);
   update();
@@ -886,7 +918,7 @@ function renderDecision(data, targetData) {
       h('div', { className: 'decision-fields' },
         h('div', { className: 'field' }, h('label', { htmlFor: 'decision-step', text: 'Step' }), step),
         h('div', { className: 'field' }, h('label', { htmlFor: 'decision-target', text: 'Target' }), target)),
-      inputsRow, renderPaused(targets), isolationRow, tierRow, quotaBox, userStepNote, !targetData.available ? h('p', { className: 'note', text: targetData.note }) : null,
+      inputsRow, pauseBox, isolationRow, tierRow, quotaBox, userStepNote, !targetData.available ? h('p', { className: 'note', text: targetData.note }) : null,
       h('div', { className: 'composer-footer' }, h('p', { className: 'note', text: 'Only Save and send starts an agent.' }),
         h('div', { className: 'actions' }, save, send))));
 }
@@ -920,8 +952,9 @@ async function submitDecision(dispatch, data, textarea, step, target, isolation,
     } else { save.disabled = false; send.disabled = isUserStep || !textarea.value.trim() || !step.value || target.value === ''; }
   }
 }
-function defaultInputChecked(artifact, role) {
-  return artifact.kind === 'plan' || artifact.kind === 'research_note' || artifact.kind === 'data_file' || (artifact.kind === 'diff' && role === 'verifier');
+function defaultInputChecked(artifact, role, hasBoardDiff) {
+  if (artifact.kind === 'diff') return role === 'verifier' && (!hasBoardDiff || artifact.created_by === 'board');
+  return artifact.kind === 'plan' || artifact.kind === 'research_note' || artifact.kind === 'data_file';
 }
 function renderComments(id, comments) {
   const textarea = h('textarea', { id: 'comment-text' });

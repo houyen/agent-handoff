@@ -176,6 +176,118 @@ assert.deepEqual(rerenderedBoxes.map((b) => b.checked), [false, true, true, true
 })().catch((err) => { console.error(err); process.exit(1); });
 """)
 
+    def test_worktree_and_model_survive_rerender_and_worktree_resets_on_step_change(self):
+        self.run_node(r"""
+targets = [{ kind: 'profile', session_ref: 'agy', label: 'agy', tiers: true }];
+const data = {
+  task: { task_id: 'T-3', revision: 1 },
+  steps: [
+    { step_id: 'T-3.S1', position: 1, title: 'Implement', role: 'implementer' },
+    { step_id: 'T-3.S2', position: 2, title: 'Verify', role: 'verifier' },
+  ],
+};
+let section;
+const render = () => { section = renderDecision(data, { available: true }); };
+const select = (id) => find(section, (node) => node.attrs?.id === 'decision-' + id);
+const choose = (id, value) => {
+  const node = select(id);
+  node.value = value;
+  node.listeners.change();
+};
+render();
+choose('step', 'T-3.S1');
+choose('target', '0');
+assert.equal(select('isolation').value, 'head');
+choose('isolation', 'working_tree');
+choose('tier', 'strong');
+render();
+assert.equal(select('isolation').value, 'working_tree');
+assert.equal(select('tier').value, 'strong');
+choose('step', 'T-3.S2');
+assert.equal(select('isolation').value, 'none');
+render();
+assert.equal(select('isolation').value, 'none');
+assert.equal(select('tier').value, 'strong');
+
+selections.set('T-3', { ...selections.get('T-3'), isolation: 'retired', tier: 'retired' });
+render();
+assert.equal(select('isolation').value, 'none');
+assert.equal(select('tier').value, 'auto');
+""")
+
+    def test_pause_actions_follow_the_selected_profile_or_pool(self):
+        self.run_node(r"""
+const profile = (name, paused) => ({ kind: 'profile', session_ref: name, name, label: name, paused });
+targets = [
+  profile('agy2', true),
+  profile('agy20', true),
+  profile('claude-ops', true),
+  profile('agy3', false),
+  { ...profile('pool:antigravity', false), label: 'antigravity · best account for the task', members: ['agy2', 'agy3'] },
+  { adapter: 'orca-terminal', session_ref: 'term_1', label: 'Terminal', agent: 'codex', worktree_label: 'repo' },
+];
+const data = { task: { task_id: 'T-4', revision: 1 }, steps: [] };
+let section = renderDecision(data, { available: true });
+const pauseActions = () => findAll(section, (node) =>
+  node.tagName === 'button' && node.textContent.startsWith('Lift pause on ')).map((node) => node.textContent);
+const choose = (value) => {
+  const target = find(section, (node) => node.attrs?.id === 'decision-target');
+  target.value = value;
+  target.listeners.change();
+};
+assert.deepEqual(pauseActions(), []);
+choose('2');
+assert.deepEqual(pauseActions(), ['Lift pause on claude-ops']);
+choose('4');
+assert.deepEqual(pauseActions(), ['Lift pause on agy2']);
+section = renderDecision(data, { available: true });
+assert.deepEqual(pauseActions(), ['Lift pause on agy2']);
+choose('5');
+assert.deepEqual(pauseActions(), []);
+choose('3');
+assert.deepEqual(pauseActions(), []);
+choose('0');
+assert.deepEqual(pauseActions(), ['Lift pause on agy2']);
+choose('');
+assert.deepEqual(pauseActions(), []);
+section = renderDecision(data, { available: true });
+assert.deepEqual(pauseActions(), []);
+""")
+
+    def test_verifier_prefers_board_diffs_and_keeps_manual_overrides(self):
+        self.run_node(r"""
+const data = {
+  task: { task_id: 'T-5', revision: 1 },
+  steps: [{ step_id: 'T-5.S1', position: 1, title: 'Verify', role: 'verifier' }],
+  artifacts: [
+    { artifact_id: 'A-1', name: 'plan.md', kind: 'plan', latest_version: 1, created_by: 'implementer' },
+    { artifact_id: 'A-2', name: 'AT-1.diff', kind: 'diff', latest_version: 2, created_by: 'implementer' },
+    { artifact_id: 'A-3', name: 'changes.diff', kind: 'diff', latest_version: 2, created_by: 'board' },
+    { artifact_id: 'A-4', name: 'AT-2.diff', kind: 'diff', latest_version: 1, created_by: 'board' },
+  ],
+};
+const checkboxes = (section) => findAll(section, (node) => node.attrs?.type === 'checkbox');
+const checked = (section) => checkboxes(section).map((box) => box.checked);
+const section = renderDecision(data, { available: true });
+const step = find(section, (node) => node.attrs?.id === 'decision-step');
+step.value = 'T-5.S1';
+step.listeners.change();
+assert.deepEqual(checked(section), [true, false, true, true]);
+const [, workerDiff, boardDiff] = checkboxes(section);
+workerDiff.checked = true;
+workerDiff.listeners.change();
+boardDiff.checked = false;
+boardDiff.listeners.change();
+assert.deepEqual(checked(renderDecision(data, { available: true })), [true, true, false, true]);
+
+selections.delete('T-5');
+const workerOnly = renderDecision({ ...data, artifacts: data.artifacts.slice(0, 2) }, { available: true });
+const workerOnlyStep = find(workerOnly, (node) => node.attrs?.id === 'decision-step');
+workerOnlyStep.value = 'T-5.S1';
+workerOnlyStep.listeners.change();
+assert.deepEqual(checked(workerOnly), [true, true]);
+""")
+
     def test_empty_artifact_list_omits_inputs_fieldset(self):
         self.run_node(r"""
 targets = [];

@@ -33,12 +33,34 @@ class CardProgressTest(base.DispatchBase):
         self.board.complete_attempt(second, "failed", {"via": "test"})
         self.assertEqual(self.card()["step_states"], ["done", "failed", "waiting"])
 
-    def test_a_stalled_agent_and_a_decision_nobody_made_need_attention(self):
+    def test_a_stalled_agent_needs_attention_while_the_later_user_step_waits(self):
         self.board.add_step(self.task, "choose", "user")
         attempt = self.send(self.step)
         self.board.set_stall_state(attempt, {"first_idle": "2026-11-30T09:00:00+00:00", "last_seen": "2026-11-30T09:10:00+00:00",
                                              "flagged": True, "host_state": "ready", "stage": None})
-        self.assertEqual(self.card()["step_states"], ["stalled", "waiting", "waiting", "attention"])
+        self.assertEqual(self.card()["step_states"], ["stalled", "waiting", "waiting", "waiting"])
+        self.assertEqual(self.card()["reasons"], ["step 1: the agent stopped without finishing"])
+
+    def test_a_new_card_stays_ready_until_its_later_user_step_is_due(self):
+        self.board.add_step(self.task, "approve release", "user")
+        card = self.card()
+        self.assertEqual(card["status"], "ready")
+        self.assertEqual(card["step_states"], ["waiting"] * 4)
+        self.assertEqual(card["reasons"], [])
+
+    def test_user_only_card_asks_for_each_decision_in_order(self):
+        task = self.board.create_task(self.repo, "two approvals")["task_id"]
+        first = self.board.add_step(task, "approve", "user")["step_id"]
+        self.board.add_step(task, "sign off", "user")
+
+        status = views.derive_status(self.board.store.conn, task, self.board)
+        self.assertEqual(status["status"], "needs_user")
+        self.assertEqual(status["step_states"], ["attention", "waiting"])
+        self.assertEqual(status["reasons"], ["step 1: a decision is needed"])
+        self.board.complete_user_step(task, first, event_id="first-approval")
+        status = views.derive_status(self.board.store.conn, task, self.board)
+        self.assertEqual(status["step_states"], ["done", "attention"])
+        self.assertEqual(status["reasons"], ["step 2: a decision is needed"])
 
     def test_the_card_names_the_agent_working_on_the_active_step_and_only_then(self):
         self.assertIsNone(self.card()["agent"])

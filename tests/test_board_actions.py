@@ -417,10 +417,10 @@ class SaveAndSendTest(ServiceCase):
         resent = self.result("POST", f"/api/intents/{sent['intent_key']}/resend", {"confirm_unknown": True})
         self.assertTrue(resent["attempt_id"])
 
-    def _add_file(self, task, name, kind, text):
+    def _add_file(self, task, name, kind, text, created_by="unknown"):
         path = self.tmp / f"{task}-{name}"
         path.write_text(text, encoding="utf-8")
-        return self.seed.add_artifact(task, path, kind, name=name)
+        return self.seed.add_artifact(task, path, kind, name=name, created_by=created_by)
 
     def test_dispatch_with_explicit_inputs_pins_versions_and_empty_list_attaches_none(self):
         task, (step,) = self.make_card()
@@ -506,6 +506,33 @@ class SaveAndSendTest(ServiceCase):
                 {"artifact_id": diff["artifact_id"], "version": 1},
             ], key=lambda item: json.dumps(item, sort_keys=True, separators=(",", ":"))),
         )
+
+
+    def test_verifier_defaults_to_board_diffs_using_the_latest_version_author(self):
+        task = self.seed.create_task(self.repo_a, "board diff defaults")["task_id"]
+        step = self.seed.add_step(task, "verify", "verifier")["step_id"]
+        plan = self._add_file(task, "plan.md", "plan", "plan\n")
+        self._add_file(task, "AT-1.diff", "diff", "board v1\n", created_by="board")
+        worker_diff = self._add_file(task, "AT-1.diff", "diff", "worker v2\n", created_by="implementer")
+        self._add_file(task, "changes.diff", "diff", "worker v1\n", created_by="implementer")
+        board_diff = self._add_file(task, "changes.diff", "diff", "board v2\n", created_by="board")
+        second_board_diff = self._add_file(task, "AT-2.diff", "diff", "board v1\n", created_by="board")
+
+        sent = self.result("POST", f"/api/tasks/{task}/dispatch", {
+            "step_id": step, "text": "check work", "event_id": "board-diff-verify",
+            "target": {"adapter": "fake", "session_ref": "verifier-1"},
+        })
+        attempt = self.seed.get_attempt(sent["attempt_ids"][0])
+        self.assertCountEqual(attempt["resolved_inputs"], [
+            {"artifact_id": plan["artifact_id"], "version": 1},
+            {"artifact_id": board_diff["artifact_id"], "version": 2},
+            {"artifact_id": second_board_diff["artifact_id"], "version": 1},
+        ])
+
+        detail = self.result("GET", f"/api/tasks/{task}")
+        authors = {artifact["artifact_id"]: artifact["created_by"] for artifact in detail["artifacts"]}
+        self.assertEqual(authors[worker_diff["artifact_id"]], "implementer")
+        self.assertEqual(authors[board_diff["artifact_id"]], "board")
 
 
 class AutoDispatchTest(ServiceCase):

@@ -612,13 +612,19 @@ class Board:
         kinds = DEFAULT_DISPATCH_INPUT_KINDS + (("diff",) if step_role == "verifier" else ())
         marks = ",".join("?" for _ in kinds)
         rows = self.store.conn.execute(
-            f"SELECT a.artifact_id, MAX(v.version) AS latest_version FROM artifacts a"
+            f"SELECT a.artifact_id, a.kind, v.version, v.created_by FROM artifacts a"
             f" JOIN artifact_versions v ON v.artifact_id = a.artifact_id"
             f" WHERE a.task_id = ? AND a.kind IN ({marks})"
-            f" GROUP BY a.artifact_id ORDER BY a.seq",
+            f" AND v.version = (SELECT MAX(version) FROM artifact_versions WHERE artifact_id = a.artifact_id)"
+            f" ORDER BY a.seq",
             (task_id, *kinds),
         ).fetchall()
-        return [{"artifact_id": r["artifact_id"], "version": r["latest_version"]} for r in rows]
+        has_board_diff = any(r["kind"] == "diff" and r["created_by"] == "board" for r in rows)
+        return [
+            {"artifact_id": r["artifact_id"], "version": r["version"]}
+            for r in rows
+            if not has_board_diff or r["kind"] != "diff" or r["created_by"] == "board"
+        ]
 
     def attempt_context(self, attempt_id: str) -> dict:
         """Everything a prompt for this attempt needs: task, step, decision text and pinned input versions."""

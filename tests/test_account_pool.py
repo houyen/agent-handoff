@@ -212,6 +212,7 @@ class PoolOnTheCardTest(ServiceCase):
         names = [g["name"] for g in pool["quota"]]
         self.assertIn("agy · Gemini Models", names)
         self.assertIn("agy2 · Claude and GPT models", names)
+        self.assertEqual(pool["members"], ["agy", "agy2"])  # the card filters pause actions by these names
 
     def test_choosing_the_pool_runs_on_the_best_account_and_the_card_says_which(self):
         attempt = self.dispatch(POOL, tier="auto")

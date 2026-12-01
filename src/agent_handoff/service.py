@@ -900,6 +900,7 @@ def _pool_target(registry, pool: str, reader) -> dict:
     return {
         "adapter": "orca-orchestration", "session_ref": ref, "kind": "profile", "name": ref, "tiers": True,
         "quota": quota, "label": f"{pool} · best account for the task ({', '.join(m.name for m in members)})",
+        "members": [m.name for m in members],
         "agent": members[0].orca_agent if members else "", "worktree_label": "new session", "model": None,
         "usable": bool(usable), "paused": False,
         "note": "" if usable else "no account of this pool can be used right now", "expect": {"agent": ref},
