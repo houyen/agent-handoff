@@ -8,6 +8,7 @@ terminal. The board stays the source of truth: Orca ids are stored as references
 from __future__ import annotations
 
 import hashlib
+import json
 import re
 from dataclasses import dataclass
 
@@ -82,6 +83,10 @@ class OrchestrationEvent:
     task_id: str | None
     dispatch_id: str | None
     handled: bool
+    to: str = ""
+    thread_id: str | None = None
+    sequence: int = 0
+    created_at: str | None = None
 
     @property
     def is_completion(self) -> bool:
@@ -256,6 +261,40 @@ class OrcaOrchestration:
         )
         return [_parse_event(message) for message in result.get("messages") or []]
 
+    def inbox(self, run_id: str, limit: int = 50) -> list[OrchestrationEvent]:
+        """List mail of this Run without consuming it. Read-only (`orchestration inbox`, never `check`)."""
+        if not run_id.strip():
+            raise TransportError("run_id must not be blank", code="invalid_request")
+        result = self._cli.call("orchestration", "inbox", "--run", run_id, "--full", "--limit", str(limit))
+        return [_parse_event(message) for message in result.get("messages") or []]
+
+    def reply(self, message_id: str, body: str, run_id: str | None = None) -> dict:
+        """Answer a worker question using `orchestration reply`."""
+        if not message_id.strip() or not body.strip():
+            raise TransportError("message_id and body must not be blank", code="invalid_request")
+        args = ["orchestration", "reply", "--id", message_id, "--body", body]
+        if run_id:
+            args += ["--run", run_id]
+        return self._cli.call(*args)
+
+    def send_message(
+        self,
+        to: str,
+        subject: str,
+        body: str,
+        run_id: str | None = None,
+        thread_id: str | None = None,
+    ) -> dict:
+        """Send coordinator guidance using `orchestration send` (for example to resume after an escalation)."""
+        if not to.strip() or not subject.strip() or not body.strip():
+            raise TransportError("to, subject and body must not be blank", code="invalid_request")
+        args = ["orchestration", "send", "--to", to, "--subject", subject, "--body", body]
+        if run_id:
+            args += ["--run", run_id]
+        if thread_id:
+            args += ["--thread-id", thread_id]
+        return self._cli.call(*args)
+
     def worker_status(self, dispatch_id: str) -> WorkerStatus:
         result = self._cli.call("orchestration", "worker-show", "--dispatch", dispatch_id)
         return WorkerStatus(
@@ -299,18 +338,43 @@ def _parse_event(message: object) -> OrchestrationEvent:
     """Never raise here: reading mail consumes it, so a bad message is surfaced as type 'malformed'."""
     if not isinstance(message, dict):
         return OrchestrationEvent("", MALFORMED_TYPE, "", "", "", None, None, handled=False)
-    payload = message.get("payload") if isinstance(message.get("payload"), dict) else {}
+    raw_payload = message.get("payload")
+    payload: dict = {}
+    if isinstance(raw_payload, dict):
+        payload = raw_payload
+    elif isinstance(raw_payload, str) and raw_payload.strip():
+        try:
+            decoded = json.loads(raw_payload)
+            if isinstance(decoded, dict):
+                payload = decoded
+        except json.JSONDecodeError:
+            payload = {}
     message_id = str(message.get("id") or "")
     message_type = str(message.get("type") or "")
     if not message_id or not message_type:
         message_type = MALFORMED_TYPE
+    sender = message.get("from")
+    if sender is None:
+        sender = message.get("from_handle")
+    recipient = message.get("to")
+    if recipient is None:
+        recipient = message.get("to_handle")
+    handled = bool(message["handled"]) if "handled" in message else bool(message.get("read", False))
+    raw_seq = message.get("sequence", 0)
+    sequence = raw_seq if isinstance(raw_seq, int) and not isinstance(raw_seq, bool) else 0
+    thread_id = message.get("thread_id") or message.get("threadId") or None
+    created_at = message.get("created_at") or message.get("createdAt") or None
     return OrchestrationEvent(
         message_id=message_id,
         type=message_type,
-        sender=str(message.get("from", "")),
-        subject=str(message.get("subject", "")),
-        body=str(message.get("body", "")),
-        task_id=payload.get("taskId"),
-        dispatch_id=payload.get("dispatchId"),
-        handled=bool(message.get("handled", False)),
+        sender=str(sender or ""),
+        subject=str(message.get("subject") or ""),
+        body=str(message.get("body") or ""),
+        task_id=payload.get("taskId") or payload.get("task_id"),
+        dispatch_id=payload.get("dispatchId") or payload.get("dispatch_id"),
+        handled=handled,
+        to=str(recipient or ""),
+        thread_id=str(thread_id) if thread_id else None,
+        sequence=sequence,
+        created_at=str(created_at) if created_at else None,
     )

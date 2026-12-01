@@ -63,7 +63,7 @@ def _stable_code(value: object) -> str:
 
 # Orchestration commands that act for a calling terminal (`--from`). Without one, Orca may pick whichever terminal
 # looks active, so a worker's messages land in a user's own session. Checked against `orca orchestration <cmd> --help`.
-SENDER_COMMANDS = frozenset({"run-create", "task-list", "worker-start", "dispatch", "dispatch-show"})
+SENDER_COMMANDS = frozenset({"run-create", "task-list", "worker-start", "dispatch", "dispatch-show", "reply", "send"})
 
 
 class OrcaCli:

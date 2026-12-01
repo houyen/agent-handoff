@@ -34,6 +34,10 @@ class NotSupervised(BoardError):
     code = "not_supervised"
 
 
+class AlreadyReplied(BoardError):
+    code = "already_replied"
+
+
 class IntentNotResendable(BoardError):
     code = "intent_not_resendable"
 
@@ -356,6 +360,7 @@ def attempt_view(conn: sqlite3.Connection, attempt_id: str) -> dict:
     session = session_info(conn, attempt_id, events, row["state"])
     worktree = worktree_info(conn, attempt_id, row["state"])
     stalled = stall_info(conn, attempt_id, row["state"])
+    messages = inbox_info(conn, attempt_id, row["state"])
     checks = check_info(conn, attempt_id, row["step_id"], row["state"])
     return {
         "attempt_id": row["attempt_id"],
@@ -379,6 +384,7 @@ def attempt_view(conn: sqlite3.Connection, attempt_id: str) -> dict:
         "session": session,
         "worktree": worktree,
         "stalled": stalled,
+        "messages": messages,
         "model_choice": _model_choice(events),
         "checks": checks,
     }
@@ -473,6 +479,21 @@ def stall_info(conn: sqlite3.Connection, attempt_id: str, attempt_state: str) ->
             "cause": mark.get("cause"), "excerpt": mark.get("excerpt")}
 
 
+def inbox_info(conn: sqlite3.Connection, attempt_id: str, attempt_state: str) -> list[dict]:
+    """Pending agent questions and escalations for this attempt. Empty once the attempt finishes."""
+    if attempt_state not in ACTIVE_STATES:
+        return []
+    row = conn.execute("SELECT value FROM settings WHERE key = ?", (f"inbox:{attempt_id}",)).fetchone()
+    if row is None:
+        return []
+    state = json.loads(row["value"])
+    replied = set(state.get("replied_ids") or [])
+    return [
+        msg for msg in (state.get("messages") or [])
+        if isinstance(msg, dict) and msg.get("message_id") and msg["message_id"] not in replied
+    ]
+
+
 def _left_out(conn: sqlite3.Connection, attempt_id: str) -> list[str]:
     """Untracked files the board kept out of the agent's copy because they looked like secrets (paths only)."""
     row = conn.execute("SELECT value FROM settings WHERE key = ?", (f"leftout:{attempt_id}",)).fetchone()
@@ -522,6 +543,7 @@ def mark_intent(conn: sqlite3.Connection, intent_key: str, status: str, reason: 
 
 
 __all__ = [
+    "AlreadyReplied",
     "AttemptActive",
     "IntentNotResendable",
     "InvalidTransition",

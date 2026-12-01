@@ -28,6 +28,7 @@ from typing import Callable
 from urllib.parse import parse_qs, urlparse
 
 from . import views
+from .intents import AlreadyReplied
 from .blobs import verify_blob
 from .board import ACCEPTANCE_CHECKS, ROLES, Board
 from .acceptance_checks import run_check
@@ -187,6 +188,7 @@ class AgentHandoffService:
             dispatcher.manage_sessions()  # releases finished read-only sessions whose result is stored
             dispatcher.manage_worktrees()  # saves finished attempts' changes, removes worktrees that are safe to remove
             dispatcher.watch_stalls()  # flags agents that stopped without finishing their attempt
+            dispatcher.watch_inbox()  # surfaces pending agent questions and escalations
             dispatcher.record_quota()  # what each finished attempt cost its account, for the model report
             dispatcher.manage_lanes()  # closes per-model terminals nobody has used for hours
             jobs = dispatcher.pending_checks()
@@ -240,6 +242,7 @@ class AgentHandoffService:
             ("POST", r"^/api/attempts/([^/]+)/worktree/unkeep$", self._post_worktree_unkeep),
             ("POST", r"^/api/attempts/([^/]+)/worktree/remove$", self._post_worktree_remove),
             ("POST", r"^/api/attempts/([^/]+)/abandon$", self._post_abandon),
+            ("POST", r"^/api/attempts/([^/]+)/reply$", self._post_attempt_reply),
             ("POST", r"^/api/dispatch/run$", self._post_dispatch_run),
         ]
 
@@ -598,6 +601,16 @@ class AgentHandoffService:
             done = self._dispatcher_factory(self.board).abandon_stalled(attempt_id)
             return {"attempt_id": done["attempt_id"], "state": done["state"]}
 
+    def _post_attempt_reply(self, who, _query, body, attempt_id):
+        who.require_user()
+        event_id = _require_event_id(body)
+        if self._dispatcher_factory is None:
+            raise ApiError(409, "no_dispatcher", "no transport is configured")
+        with self.lock:
+            return self._dispatcher_factory(self.board).reply_to_attempt(
+                attempt_id, body.get("message_id"), body.get("body"), event_id=event_id
+            )
+
     def _post_worktree_remove(self, who, _query, _body, attempt_id):
         who.require_user()
         if self._dispatcher_factory is None:
@@ -728,7 +741,7 @@ class AgentHandoffService:
                             if task_id:
                                 detail["task"] = views.card_detail(service.board, task_id.group(1))["task"]
                     self._fail(409, error.code, error.message, detail)
-                except (ArtifactMissing, ChecksumMismatch) as error:
+                except (ArtifactMissing, ChecksumMismatch, AlreadyReplied) as error:
                     self._fail(409, error.code, error.message)
                 except BoardError as error:
                     self._fail(400, error.code, error.message)

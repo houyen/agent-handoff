@@ -10,6 +10,7 @@ No step here calls a model: waiting and recovering are plain code.
 
 from __future__ import annotations
 
+import json
 import os
 import uuid
 from datetime import datetime, timezone
@@ -18,10 +19,11 @@ from typing import Callable, Mapping
 
 from . import attempt_worktrees
 from .acceptance_checks import run_check
-from .attempts import InvalidTransition
-from .intents import NotStalled, NotSupervised, SessionReleased
+from .attempts import ACTIVE_STATES, InvalidTransition
+from .intents import AlreadyReplied, NotStalled, NotSupervised, SessionReleased
 from .board import CHECK_DEFAULT_SECONDS, Board
-from .errors import BoardError, InvalidInput, TransportError
+from .errors import BoardError, EventConflict, InvalidInput, TransportError
+from .store import utc_now
 from .worktree_manager import WorktreeManager, parse_isolated
 from .lifecycle import Action, Opener, SessionFacts, decide
 from .transport import AGENT_KINDS, AmbiguousSend, Presence, Receipt, SessionTransport, Tri
@@ -272,6 +274,111 @@ class Dispatcher:
                 flagged.append(view)
             self.board.set_stall_state(attempt_id, mark)
         return flagged
+
+    def watch_inbox(self) -> list[dict]:
+        """Poll read-only inbox mail for active attempts and store unanswered questions/escalations.
+
+        A host error on one attempt never stops the pass. Returns attempts that received new messages.
+        """
+        active = self.board.attempts_in_states(("accepted", "running", "unknown_sent"))
+        live_ids = {v["attempt_id"] for v in active}
+        for attempt_id in self.board.inbox_attempt_ids():
+            if attempt_id not in live_ids:
+                self.board.set_inbox_state(attempt_id, None)
+        surfaced: list[dict] = []
+        for view in active:
+            transport = self.transports.get(view["target"]["adapter"])
+            ref = _latest_ref(view)
+            poll = getattr(transport, "pending_messages", None)
+            if not ref or not ref.get("run_id") or poll is None:
+                continue
+            try:
+                incoming = poll(ref)
+            except TransportError:
+                continue
+            attempt_id = view["attempt_id"]
+            existing = self.board.inbox_state(attempt_id) or {}
+            replied_ids = list(existing.get("replied_ids") or [])
+            replied_set = set(replied_ids)
+            pending = [
+                msg for msg in incoming
+                if isinstance(msg, dict) and msg.get("message_id") and msg["message_id"] not in replied_set
+            ]
+            previous_ids = {m.get("message_id") for m in (existing.get("messages") or []) if isinstance(m, dict)}
+            if pending or replied_ids:
+                new_state = {"messages": pending, "replied_ids": replied_ids}
+                if new_state != existing:
+                    self.board.set_inbox_state(attempt_id, new_state)
+            elif existing:
+                self.board.set_inbox_state(attempt_id, None)
+            if any(m["message_id"] not in previous_ids for m in pending):
+                surfaced.append(view)
+        return surfaced
+
+    def reply_to_attempt(
+        self, attempt_id: str, message_id: str, body: str, event_id: str | None = None
+    ) -> dict:
+        """Answer a pending agent question or escalation on an active attempt."""
+        if event_id is not None:
+            row = self.board.store.conn.execute(
+                "SELECT kind, result_json FROM events WHERE event_id = ?", (event_id,)
+            ).fetchone()
+            if row is not None:
+                if row["kind"] != "attempt.reply":
+                    raise EventConflict(
+                        f"event id {event_id!r} was already used for {row['kind']!r}, not 'attempt.reply'"
+                    )
+                return json.loads(row["result_json"])
+
+        view = self.board.get_attempt(attempt_id)
+        if view["state"] not in ACTIVE_STATES:
+            raise InvalidInput("can only reply to an active attempt")
+        if not isinstance(message_id, str) or not message_id.strip():
+            raise InvalidInput("message_id must not be empty")
+        if not isinstance(body, str):
+            raise InvalidInput("reply body must be text")
+        cleaned = body.strip()
+        if not cleaned or len(cleaned) > 4000:
+            raise InvalidInput("reply body must be 1 to 4000 characters")
+
+        state = self.board.inbox_state(attempt_id) or {}
+        replied_ids = list(state.get("replied_ids") or [])
+        messages = list(state.get("messages") or [])
+        if message_id in replied_ids:
+            raise AlreadyReplied("this message was already answered")
+        target_msg = next(
+            (m for m in messages if isinstance(m, dict) and m.get("message_id") == message_id), None
+        )
+        if target_msg is None:
+            raise InvalidInput(f"no pending message {message_id!r} on attempt {attempt_id}")
+
+        transport = self.transports.get(view["target"]["adapter"])
+        ref = _latest_ref(view)
+        reply_fn = getattr(transport, "reply_message", None)
+        if reply_fn is None or not ref:
+            raise InvalidInput("this attempt's transport does not support mailbox replies")
+
+        reply_fn(
+            ref,
+            message_id,
+            cleaned,
+            message_type=str(target_msg.get("type") or "question"),
+            subject=str(target_msg.get("subject") or ""),
+            thread_id=target_msg.get("thread_id"),
+        )
+
+        def record() -> dict:
+            replied_ids.append(message_id)
+            remaining = [m for m in messages if not (isinstance(m, dict) and m.get("message_id") == message_id)]
+            new_state = {"messages": remaining, "replied_ids": replied_ids}
+            self.board.store.conn.execute(
+                "INSERT INTO settings (key, value, updated_at) VALUES (?, ?, ?)"
+                " ON CONFLICT (key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
+                (f"inbox:{attempt_id}", json.dumps(new_state, sort_keys=True), utc_now()),
+            )
+            return {"attempt_id": attempt_id, "message_id": message_id, "replied": True, "messages": remaining}
+
+        return self.board.store.run_idempotent(event_id, "attempt.reply", record)
 
     @staticmethod
     def _diagnose(transport, view: dict, ref: dict) -> dict | None:

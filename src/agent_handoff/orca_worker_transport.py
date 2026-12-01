@@ -34,6 +34,7 @@ from .stop_cause import classify_stop
 from .json_map import JsonMap
 from .terminal_lanes import LaneStore
 from .orca_orchestration import (
+    ATTENTION_TYPES,
     FoundWorker,
     OrcaOrchestration,
     WorkerRequest,
@@ -515,6 +516,79 @@ class OrcaWorkerTransport:
         if not dispatch_id:
             raise TransportError("no dispatch reference to release", code="invalid_request")
         self._orchestration.release(dispatch_id)
+
+    # ---- mailbox -------------------------------------------------------------------------
+
+    def pending_messages(self, ref: dict) -> list[dict]:
+        """Unanswered questions and escalations addressed to the coordinator for this run/dispatch. Read-only."""
+        run_id = ref.get("run_id")
+        if not run_id:
+            return []
+        events = self._orchestration.inbox(str(run_id))
+        dispatch_id = ref.get("dispatch_id")
+        pending: list[dict] = []
+        for event in events:
+            if event.is_malformed or event.type not in ATTENTION_TYPES:
+                continue
+            if event.to and not event.to.startswith("run:"):
+                continue
+            if dispatch_id and event.dispatch_id and event.dispatch_id != dispatch_id:
+                continue
+            if event.type == "question" and event.handled:
+                continue
+            if event.thread_id and any(
+                other.thread_id == event.thread_id
+                and other.sequence > event.sequence
+                and not other.is_malformed
+                and other.type not in ATTENTION_TYPES
+                for other in events
+            ):
+                continue
+            pending.append({
+                "message_id": event.message_id,
+                "type": event.type,
+                "subject": event.subject[:200],
+                "body": event.body[:2000],
+                "thread_id": event.thread_id,
+                "created_at": event.created_at,
+                "_sequence": event.sequence,
+            })
+        pending.sort(key=lambda item: item["_sequence"])
+        for item in pending:
+            item.pop("_sequence", None)
+        return pending
+
+    def reply_message(
+        self,
+        ref: dict,
+        message_id: str,
+        body: str,
+        *,
+        message_type: str = "question",
+        subject: str = "",
+        thread_id: str | None = None,
+    ) -> dict:
+        """Answer a worker question (`orchestration reply`) or escalation (`orchestration send --to dispatch:<id>`)."""
+        run_id = ref.get("run_id")
+        if message_type == "escalation":
+            dispatch_id = ref.get("dispatch_id")
+            if not dispatch_id:
+                raise TransportError("no dispatch reference to reply to escalation", code="invalid_request")
+            clean_subject = subject.strip()
+            if not clean_subject:
+                reply_subject = "Coordinator reply"
+            elif clean_subject.lower().startswith("re:"):
+                reply_subject = clean_subject[:200]
+            else:
+                reply_subject = f"Re: {clean_subject}"[:200]
+            return self._orchestration.send_message(
+                f"dispatch:{dispatch_id}",
+                reply_subject,
+                body,
+                run_id=str(run_id) if run_id else None,
+                thread_id=thread_id,
+            )
+        return self._orchestration.reply(message_id, body, run_id=str(run_id) if run_id else None)
 
     # ---- completion ----------------------------------------------------------------------
 

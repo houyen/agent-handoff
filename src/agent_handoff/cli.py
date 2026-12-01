@@ -368,7 +368,9 @@ def _run_dispatch(board: Board, args: argparse.Namespace) -> dict:
         released = [{"attempt_id": v["attempt_id"]} for v in dispatcher.manage_sessions()]
         cleaned = [{"attempt_id": r["attempt_id"]} for r in dispatcher.manage_worktrees()]
         stalled = [{"attempt_id": v["attempt_id"]} for v in dispatcher.watch_stalls()]
-        return {"moved": moved, "released": released, "worktrees_removed": cleaned, "newly_stalled": stalled}
+        messages = [{"attempt_id": v["attempt_id"]} for v in dispatcher.watch_inbox()]
+        return {"moved": moved, "released": released, "worktrees_removed": cleaned,
+                "newly_stalled": stalled, "inbox_messages": messages}
     upgraded = dispatcher.observe_progress()
     return {"upgraded": [{"attempt_id": v["attempt_id"], "state": v["state"]} for v in upgraded]}
 

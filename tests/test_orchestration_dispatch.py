@@ -438,3 +438,145 @@ class ServiceCollectTest(base.DispatchBase):
         orca.set_state(next(iter(orca.dispatches)), "succeeded")
         self.assertEqual([m["state"] for m in service.collect_now()], ["succeeded"])
         self.assertEqual(service.board.get_intent(intent["intent_key"])["attempts"][-1]["state"], "succeeded")
+
+    def test_collect_now_surfaces_pending_inbox_messages(self):
+        from agent_handoff import views
+        from agent_handoff.service import AgentHandoffService
+
+        registry = AgentRegistry(self.tmp / "agents.json")
+        registry.add(AgentProfile(name="codex-main", orca_agent="codex", model="gpt-6-luna"))
+        orca = FakeOrchestration()
+        transport = OrcaWorkerTransport(OrcaCli(binary="/fake/orca", runner=orca, sender=lambda: "term_board"), registry)
+        self.board.close()
+        service = AgentHandoffService(
+            self.home, dispatcher_factory=lambda board: Dispatcher(board, {"orca-orchestration": transport}),
+            auto_dispatch=False,
+        )
+        service.start()
+        self.addCleanup(service.stop)
+        service.board.submit_intent(task_id=self.task, step_id=self.step, target=TARGET)
+        Dispatcher(service.board, {"orca-orchestration": transport}).run_once()
+        dispatch_id = next(iter(orca.dispatches))
+        run_id = orca.dispatches[dispatch_id]["run_id"]
+        orca.add_inbox_message(run_id, "question", "Should I keep the old API?", dispatch_id=dispatch_id, subject="API choice")
+        service.collect_now()
+        status = views.derive_status(service.board.store.conn, self.task, service.board)
+        self.assertEqual(status["status"], "needs_user")
+        self.assertTrue(any("agent question" in r for r in status["reasons"]), status["reasons"])
+
+
+class InboxWatchAndReplyTest(OrchestrationBase):
+    def setUp(self):
+        super().setUp()
+        cli = OrcaCli(binary="/fake/orca", runner=self.orca, sender=lambda: "term_board")
+        transport = OrcaWorkerTransport(cli, self.registry)
+        self.dispatcher = Dispatcher(self.board, {"orca-orchestration": transport}, worker_id="w1")
+        self.attempt = self.submit_and_send()["attempt_id"]
+        self.dispatch_id = next(iter(self.orca.dispatches))
+        self.run_id = self.orca.dispatches[self.dispatch_id]["run_id"]
+        self.orca.set_state(self.dispatch_id, "running")
+
+    def card_status(self):
+        from agent_handoff import views
+
+        return views.derive_status(self.board.store.conn, self.task, self.board)
+
+    def test_watch_inbox_surfaces_question_and_escalation_and_moves_card_to_needs_user(self):
+        q = self.orca.add_inbox_message(
+            self.run_id, "question", "Which branch should I target?\nSecond line.",
+            dispatch_id=self.dispatch_id, subject="Target branch",
+        )
+        e = self.orca.add_inbox_message(
+            self.run_id, "escalation", "Dispatch is still open.",
+            dispatch_id=self.dispatch_id, subject="Worker stopped without reporting",
+        )
+        surfaced = self.dispatcher.watch_inbox()
+        self.assertEqual([v["attempt_id"] for v in surfaced], [self.attempt])
+        self.assertFalse(any(c[1:3] == ["orchestration", "check"] for c in self.orca.calls))
+
+        view = self.board.get_attempt(self.attempt)
+        self.assertEqual([m["message_id"] for m in view["messages"]], [q["id"], e["id"]])
+        status = self.card_status()
+        self.assertEqual(status["status"], "needs_user")
+        self.assertEqual(status["step_states"], ["attention"])
+        self.assertTrue(any("agent question: Which branch should I target?" in r for r in status["reasons"]), status["reasons"])
+        self.assertTrue(any("agent escalation: Worker stopped without reporting" in r for r in status["reasons"]), status["reasons"])
+
+        # Polling again does not report the same messages as newly surfaced.
+        self.assertEqual(self.dispatcher.watch_inbox(), [])
+
+    def test_watch_inbox_ignores_already_replied_threads_and_clears_on_completion(self):
+        q = self.orca.add_inbox_message(
+            self.run_id, "question", "Already answered?",
+            dispatch_id=self.dispatch_id, thread_id="thr_answered",
+        )
+        # A later status reply on the same thread means the question is no longer pending.
+        self.orca.add_inbox_message(
+            self.run_id, "status", "Yes, answered.",
+            dispatch_id=self.dispatch_id, thread_id="thr_answered", to_handle="term_worker",
+        )
+        self.assertEqual(self.dispatcher.watch_inbox(), [])
+        self.assertEqual(self.board.get_attempt(self.attempt)["messages"], [])
+
+        # An unanswered question disappears once the attempt finishes.
+        self.orca.add_inbox_message(self.run_id, "question", "Still open?", dispatch_id=self.dispatch_id)
+        self.dispatcher.watch_inbox()
+        self.assertEqual(len(self.board.get_attempt(self.attempt)["messages"]), 1)
+        self.board.complete_attempt(self.attempt, "succeeded", {"via": "cli"})
+        self.assertEqual(self.board.get_attempt(self.attempt)["messages"], [])
+        self.dispatcher.watch_inbox()
+        self.assertIsNone(self.board.inbox_state(self.attempt))
+
+    def test_watch_inbox_survives_transport_error(self):
+        self.orca.fail_inbox_code = "orca_down"
+        self.assertEqual(self.dispatcher.watch_inbox(), [])
+        self.orca.fail_inbox_code = None
+
+    def test_reply_to_question_uses_orchestration_reply_with_from_and_clears_needs_user(self):
+        from agent_handoff.errors import InvalidInput
+        from agent_handoff.intents import AlreadyReplied
+
+        q = self.orca.add_inbox_message(
+            self.run_id, "question", "Use sqlite or json?", dispatch_id=self.dispatch_id, subject="Storage",
+        )
+        self.dispatcher.watch_inbox()
+        self.assertEqual(self.card_status()["status"], "needs_user")
+
+        with self.assertRaises(InvalidInput):
+            self.dispatcher.reply_to_attempt(self.attempt, q["id"], "   ")
+        with self.assertRaises(InvalidInput):
+            self.dispatcher.reply_to_attempt(self.attempt, "msg_unknown", "answer")
+
+        result = self.dispatcher.reply_to_attempt(self.attempt, q["id"], "Use sqlite.")
+        self.assertTrue(result["replied"])
+        self.assertEqual(result["messages"], [])
+        self.assertEqual(len(self.orca.replies), 1)
+        self.assertEqual(self.orca.replies[0], {
+            "id": q["id"], "body": "Use sqlite.", "run": self.run_id, "from": "term_board",
+        })
+        self.assertEqual(self.orca.sent_messages, [])
+        self.assertEqual(self.board.get_attempt(self.attempt)["messages"], [])
+        self.assertNotEqual(self.card_status()["status"], "needs_user")
+
+        with self.assertRaises(AlreadyReplied):
+            self.dispatcher.reply_to_attempt(self.attempt, q["id"], "Second answer")
+
+    def test_reply_to_escalation_uses_orchestration_send_to_dispatch_with_from(self):
+        esc = self.orca.add_inbox_message(
+            self.run_id, "escalation", "Worker stopped without reporting. Dispatch is still open.",
+            dispatch_id=self.dispatch_id, subject="Worker stopped without reporting",
+        )
+        self.dispatcher.watch_inbox()
+        result = self.dispatcher.reply_to_attempt(self.attempt, esc["id"], "Please resume and finish the step.")
+        self.assertTrue(result["replied"])
+        self.assertEqual(self.orca.replies, [])
+        self.assertEqual(len(self.orca.sent_messages), 1)
+        sent = self.orca.sent_messages[0]
+        self.assertEqual(sent["to"], f"dispatch:{self.dispatch_id}")
+        self.assertEqual(sent["body"], "Please resume and finish the step.")
+        self.assertEqual(sent["from"], "term_board")
+        self.assertEqual(sent["run"], self.run_id)
+        self.assertEqual(sent["thread_id"], esc["thread_id"])
+        # Re-polling inbox does not resurface the answered escalation.
+        self.assertEqual(self.dispatcher.watch_inbox(), [])
+        self.assertEqual(self.board.get_attempt(self.attempt)["messages"], [])

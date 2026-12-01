@@ -37,6 +37,11 @@ class FakeOrchestration:
         self.worktrees: list[dict] = []
         self.lose_worktree_create_reply = False  # create it, then time out
         self.fail_start_code: str | None = None  # refuse the start with a host error
+        self.fail_inbox_code: str | None = None
+        self.inbox_messages: dict[str, list[dict]] = {}
+        self.replies: list[dict] = []
+        self.sent_messages: list[dict] = []
+        self._msg_seq = 0
         self._counter = 0
 
     def _next(self, prefix: str) -> str:
@@ -70,6 +75,47 @@ class FakeOrchestration:
     def start_calls(self) -> list[list[str]]:
         return [c for c in self.calls if c[1:3] == ["orchestration", "worker-start"]]
 
+    def add_inbox_message(
+        self,
+        run_id: str,
+        msg_type: str,
+        body: str,
+        *,
+        dispatch_id: str | None = None,
+        task_id: str | None = None,
+        subject: str = "",
+        message_id: str | None = None,
+        thread_id: str | None = None,
+        to_handle: str | None = None,
+        from_handle: str = "term_worker",
+        read: int = 0,
+        created_at: str = "2026-12-01T10:00:00Z",
+    ) -> dict:
+        self._msg_seq += 1
+        mid = message_id or self._next("msg")
+        tid = f"thr_{mid}" if thread_id is None else thread_id
+        payload = {}
+        if task_id:
+            payload["taskId"] = task_id
+        if dispatch_id:
+            payload["dispatchId"] = dispatch_id
+        record = {
+            "id": mid,
+            "type": msg_type,
+            "from_handle": from_handle,
+            "to_handle": f"run:{run_id}" if to_handle is None else to_handle,
+            "run_id": run_id,
+            "thread_id": tid,
+            "sequence": self._msg_seq,
+            "subject": subject,
+            "body": body,
+            "payload": json.dumps(payload),
+            "created_at": created_at,
+            "read": read,
+        }
+        self.inbox_messages.setdefault(run_id, []).append(record)
+        return record
+
     def __call__(self, argv: list[str], timeout_s: float) -> RunResult:
         self.calls.append(argv)
         args = argv[1:-1]
@@ -88,6 +134,9 @@ class FakeOrchestration:
             "orchestration worker-read": self._worker_read,
             "orchestration worker-release": self._worker_release,
             "orchestration worker-stop": self._worker_stop,
+            "orchestration inbox": self._inbox,
+            "orchestration reply": self._reply,
+            "orchestration send": self._send,
             "worktree list": self._worktree_list,
             "worktree create": self._worktree_create,
             "worktree rm": self._worktree_rm,
@@ -100,7 +149,7 @@ class FakeOrchestration:
     def _options(args: list[str]) -> dict:
         options = {}
         for index, token in enumerate(args):
-            if token in ("--keep-open", "--force", "--delete-branch"):
+            if token in ("--keep-open", "--force", "--delete-branch", "--full"):
                 options[token[2:]] = "1"
             elif token.startswith("--") and index + 1 < len(args):
                 options[token[2:]] = args[index + 1]
@@ -243,3 +292,64 @@ class FakeOrchestration:
         self.releases.append(dispatch["id"])
         dispatch["terminal_state"] = "released"
         return self._ok({"dispatchId": dispatch["id"], "terminalState": "released"})
+
+    def _inbox(self, o: dict) -> RunResult:
+        if self.fail_inbox_code:
+            return self._error(self.fail_inbox_code, "inbox failed")
+        run_id = o.get("run", "")
+        limit = int(o.get("limit", 50))
+        return self._ok({"messages": list(self.inbox_messages.get(run_id, []))[-limit:]})
+
+    def _reply(self, o: dict) -> RunResult:
+        self.replies.append({"id": o.get("id"), "body": o.get("body"), "run": o.get("run"), "from": o.get("from")})
+        for run_id, rows in self.inbox_messages.items():
+            if o.get("run") and run_id != o["run"]:
+                continue
+            for row in rows:
+                if row.get("id") == o.get("id"):
+                    row["read"] = 1
+                    self._msg_seq += 1
+                    rows.append({
+                        "id": self._next("msg"),
+                        "type": "status",
+                        "from_handle": o.get("from") or "term_board",
+                        "to_handle": row.get("from_handle", ""),
+                        "run_id": run_id,
+                        "thread_id": row.get("thread_id"),
+                        "sequence": self._msg_seq,
+                        "subject": "Re: " + str(row.get("subject") or ""),
+                        "body": o.get("body", ""),
+                        "payload": row.get("payload", "{}"),
+                        "created_at": "2026-12-01T10:01:00Z",
+                        "read": 0,
+                    })
+                    break
+        return self._ok({"replied": True, "id": o.get("id")})
+
+    def _send(self, o: dict) -> RunResult:
+        self.sent_messages.append({
+            "to": o.get("to"),
+            "subject": o.get("subject"),
+            "body": o.get("body"),
+            "run": o.get("run"),
+            "thread_id": o.get("thread-id"),
+            "from": o.get("from"),
+        })
+        run_id = o.get("run")
+        if run_id and o.get("thread-id"):
+            self._msg_seq += 1
+            self.inbox_messages.setdefault(run_id, []).append({
+                "id": self._next("msg"),
+                "type": "status",
+                "from_handle": o.get("from") or "term_board",
+                "to_handle": o.get("to", ""),
+                "run_id": run_id,
+                "thread_id": o.get("thread-id"),
+                "sequence": self._msg_seq,
+                "subject": o.get("subject", ""),
+                "body": o.get("body", ""),
+                "payload": "{}",
+                "created_at": "2026-12-01T10:01:00Z",
+                "read": 0,
+            })
+        return self._ok({"sent": True, "to": o.get("to")})

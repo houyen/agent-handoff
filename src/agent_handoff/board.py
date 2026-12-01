@@ -945,6 +945,25 @@ class Board:
         return [r["key"][len("stall:"):] for r in self.store.conn.execute(
             "SELECT key FROM settings WHERE key LIKE 'stall:%'")]
 
+    def inbox_state(self, attempt_id: str) -> dict | None:
+        row = self.store.conn.execute("SELECT value FROM settings WHERE key = ?", (f"inbox:{attempt_id}",)).fetchone()
+        return json.loads(row["value"]) if row else None
+
+    def set_inbox_state(self, attempt_id: str, state: dict | None) -> None:
+        with self.store.transaction() as conn:
+            if state is None:
+                conn.execute("DELETE FROM settings WHERE key = ?", (f"inbox:{attempt_id}",))
+                return
+            conn.execute(
+                "INSERT INTO settings (key, value, updated_at) VALUES (?, ?, ?)"
+                " ON CONFLICT (key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
+                (f"inbox:{attempt_id}", json.dumps(state, sort_keys=True), utc_now()),
+            )
+
+    def inbox_attempt_ids(self) -> list[str]:
+        return [r["key"][len("inbox:"):] for r in self.store.conn.execute(
+            "SELECT key FROM settings WHERE key LIKE 'inbox:%'")]
+
     def idle_since(self, attempt_id: str) -> str | None:
         """When the host was first seen idle for this attempt's unsettled worker (ISO time), or None."""
         row = self.store.conn.execute("SELECT value FROM settings WHERE key = ?", (f"idle:{attempt_id}",)).fetchone()

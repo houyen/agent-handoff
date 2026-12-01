@@ -162,6 +162,85 @@ class OrcaOrchestrationTest(unittest.TestCase):
         for argv in runner.calls:
             self.assertEqual(argv[argv.index("--dispatch") + 1], "ctx_fake0001")
 
+    def test_inbox_uses_read_only_inbox_full_and_parses_full_and_concise_payloads(self):
+        reply = json.dumps({
+            "ok": True,
+            "result": {
+                "messages": [
+                    {
+                        "id": "msg_full_1",
+                        "type": "question",
+                        "from_handle": "term_worker",
+                        "to_handle": "run:run_fake0001",
+                        "thread_id": "thr_1",
+                        "sequence": 4,
+                        "subject": "Need clarification",
+                        "body": "Which port should the server bind?",
+                        "payload": json.dumps({"taskId": "task_1", "dispatchId": "ctx_1"}),
+                        "created_at": "2026-12-01T10:00:00Z",
+                        "read": 0,
+                    },
+                    {
+                        "id": "msg_concise_2",
+                        "type": "escalation",
+                        "from": "term_worker",
+                        "to": "run:run_fake0001",
+                        "subject": "Worker stopped without reporting",
+                        "body": "Dispatch is still open.",
+                        "handled": False,
+                        "payload": {"taskId": "task_1", "dispatchId": "ctx_1"},
+                    },
+                ]
+            },
+        })
+        adapter, runner = make({"orchestration inbox": reply})
+        events = adapter.inbox("run_fake0001", limit=25)
+        self.assertEqual(len(runner.calls), 1)
+        argv = runner.calls[0]
+        self.assertEqual(argv[1:3], ["orchestration", "inbox"])
+        self.assertNotIn("check", argv)
+        self.assertIn("--full", argv)
+        self.assertEqual(argv[argv.index("--run") + 1], "run_fake0001")
+        self.assertEqual(argv[argv.index("--limit") + 1], "25")
+        self.assertEqual(len(events), 2)
+        first, second = events
+        self.assertEqual(first.message_id, "msg_full_1")
+        self.assertEqual(first.sender, "term_worker")
+        self.assertEqual(first.to, "run:run_fake0001")
+        self.assertEqual(first.thread_id, "thr_1")
+        self.assertEqual(first.sequence, 4)
+        self.assertEqual(first.created_at, "2026-12-01T10:00:00Z")
+        self.assertEqual((first.task_id, first.dispatch_id), ("task_1", "ctx_1"))
+        self.assertFalse(first.handled)
+        self.assertEqual(second.message_id, "msg_concise_2")
+        self.assertEqual(second.to, "run:run_fake0001")
+        self.assertEqual((second.task_id, second.dispatch_id), ("task_1", "ctx_1"))
+        self.assertFalse(second.handled)
+
+    def test_reply_and_send_message_call_the_matching_orchestration_commands(self):
+        adapter, runner = make({
+            "orchestration reply": json.dumps({"ok": True, "result": {"replied": True}}),
+            "orchestration send": json.dumps({"ok": True, "result": {"sent": True}}),
+        })
+        adapter.reply("msg_q1", "Use port 8765", run_id="run_fake0001")
+        reply_argv = runner.calls[0]
+        self.assertEqual(reply_argv[1:3], ["orchestration", "reply"])
+        self.assertEqual(reply_argv[reply_argv.index("--id") + 1], "msg_q1")
+        self.assertEqual(reply_argv[reply_argv.index("--body") + 1], "Use port 8765")
+        self.assertEqual(reply_argv[reply_argv.index("--run") + 1], "run_fake0001")
+
+        adapter.send_message(
+            "dispatch:ctx_fake0001", "Re: Worker stopped", "Please continue",
+            run_id="run_fake0001", thread_id="thr_2",
+        )
+        send_argv = runner.calls[1]
+        self.assertEqual(send_argv[1:3], ["orchestration", "send"])
+        self.assertEqual(send_argv[send_argv.index("--to") + 1], "dispatch:ctx_fake0001")
+        self.assertEqual(send_argv[send_argv.index("--subject") + 1], "Re: Worker stopped")
+        self.assertEqual(send_argv[send_argv.index("--body") + 1], "Please continue")
+        self.assertEqual(send_argv[send_argv.index("--run") + 1], "run_fake0001")
+        self.assertEqual(send_argv[send_argv.index("--thread-id") + 1], "thr_2")
+
 
 if __name__ == "__main__":
     unittest.main()

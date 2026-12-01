@@ -737,6 +737,35 @@ button, input, select, textarea {
 .stalled-details summary { min-height: 24px; cursor: pointer; }
 .stalled-details p { margin-top: var(--space-2); }
 
+.mailbox-messages {
+  border-color: var(--attention-border);
+  background: var(--attention-surface);
+}
+.message-card + .message-card {
+  margin-top: var(--space-3);
+  padding-top: var(--space-3);
+  border-top: 1px solid var(--border);
+}
+.message-header {
+  display: flex;
+  align-items: baseline;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+}
+.message-badge {
+  color: var(--attention);
+}
+.message-body {
+  margin-top: var(--space-2);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.message-reply {
+  display: grid;
+  gap: var(--space-2);
+  margin-top: var(--space-2);
+}
+
 .notice { margin: var(--space-3) var(--space-5) 0; }
 
 #live:not(:empty), .detail .toast:not(:empty) {

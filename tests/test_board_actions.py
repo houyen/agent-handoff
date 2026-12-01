@@ -285,6 +285,103 @@ class ZeroDispatchTest(ServiceCase):
         self.assertEqual(self.fake.delivered, {})
 
 
+class AttemptReplyRouteTest(ServiceCase):
+    def setUp(self):
+        super().setUp()
+        self.replied_calls: list[dict] = []
+
+        def pending_messages(_ref):
+            return []
+
+        def reply_message(ref, message_id, body, *, message_type="question", subject="", thread_id=None):
+            self.replied_calls.append({
+                "ref": ref, "message_id": message_id, "body": body,
+                "message_type": message_type, "subject": subject, "thread_id": thread_id,
+            })
+            return {"ok": True}
+
+        self.fake.pending_messages = pending_messages
+        self.fake.reply_message = reply_message
+        orig_send = self.fake.send
+
+        def send_with_ref(session_ref, text, request_id):
+            receipt = orig_send(session_ref, text, request_id)
+            from dataclasses import replace
+
+            return replace(receipt, ref={"run_id": "run_1", "dispatch_id": "ctx_1"})
+
+        self.fake.send = send_with_ref
+
+    def _active_attempt_with_question(self):
+        task, (step,) = self.make_card()
+        sent = self.result("POST", f"/api/tasks/{task}/dispatch", {
+            "step_id": step, "text": "go", "target": TARGET, "event_id": "start-1",
+        })
+        attempt_id = sent["attempt_ids"][0]
+        self.result("POST", "/api/dispatch/run", {})
+        self.seed.set_inbox_state(attempt_id, {
+            "messages": [{
+                "message_id": "msg_q1",
+                "type": "question",
+                "subject": "Clarify",
+                "body": "Which file?",
+                "thread_id": "thr_1",
+                "created_at": "2026-12-01T10:00:00Z",
+            }],
+            "replied_ids": [],
+        })
+        return task, attempt_id
+
+    def test_reply_requires_user_token_and_event_id_and_is_idempotent_on_double_click(self):
+        task, attempt_id = self._active_attempt_with_question()
+        cap_read = self.seed.issue_capability(task, "read", label="viewer")
+        cap_write = self.seed.write_capability(task, attempt_id, "worker")
+
+        for cap in (cap_read, cap_write):
+            self.assertEqual(
+                self.error_code(
+                    "POST", f"/api/attempts/{attempt_id}/reply",
+                    {"message_id": "msg_q1", "body": "answer", "event_id": "ev-cap"},
+                    token=cap, status=403,
+                ),
+                "forbidden",
+            )
+        self.assertEqual(self.replied_calls, [])
+
+        self.assertEqual(
+            self.error_code(
+                "POST", f"/api/attempts/{attempt_id}/reply",
+                {"message_id": "msg_q1", "body": "answer"}, status=400,
+            ),
+            "invalid_input",
+        )
+        self.assertEqual(
+            self.error_code(
+                "POST", f"/api/attempts/{attempt_id}/reply",
+                {"message_id": "msg_q1", "body": "   ", "event_id": "ev-empty"}, status=400,
+            ),
+            "invalid_input",
+        )
+
+        payload = {"message_id": "msg_q1", "body": "Use src/app.py", "event_id": "ev-reply-1"}
+        first = self.result("POST", f"/api/attempts/{attempt_id}/reply", payload)
+        again = self.result("POST", f"/api/attempts/{attempt_id}/reply", payload)
+        self.assertEqual(first, again)
+        self.assertTrue(first["replied"])
+        self.assertEqual(len(self.replied_calls), 1)
+        self.assertEqual(self.replied_calls[0]["body"], "Use src/app.py")
+
+        # A distinct event_id for the already-replied message is rejected with 409.
+        self.assertEqual(
+            self.error_code(
+                "POST", f"/api/attempts/{attempt_id}/reply",
+                {"message_id": "msg_q1", "body": "Again", "event_id": "ev-reply-2"}, status=409,
+            ),
+            "already_replied",
+        )
+        self.assertEqual(len(self.replied_calls), 1)
+
+
 class SaveAndSendTest(ServiceCase):
     def test_save_and_send_makes_one_decision_one_intent_and_no_delivery_until_the_dispatcher_runs(self):
         task, (step,) = self.make_card()

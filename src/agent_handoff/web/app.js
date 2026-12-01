@@ -191,6 +191,8 @@ function reasonStatus(reason) {
   if (/usage limit/i.test(reason)) return ['stalled', 'Usage limit'];
   if (/sign in/i.test(reason)) return ['stalled', 'Sign-in required'];
   if (/stopped without finishing/i.test(reason)) return ['stalled', 'Agent stopped'];
+  if (/agent question/i.test(reason)) return ['attention', 'Question'];
+  if (/agent escalation/i.test(reason)) return ['attention', 'Escalation'];
   if (/: failed$|: cancelled$/i.test(reason)) return ['failed', /failed$/i.test(reason) ? 'Attempt failed' : 'Attempt cancelled'];
   if (/: a decision is needed$/i.test(reason)) return ['attention', 'Decision needed'];
   return ['attention', ''];
@@ -209,6 +211,10 @@ function taskStatus(state, reasons = [], activeLabel) {
 }
 function attemptStatus(attempt) {
   if (!attempt) return ['waiting', 'Waiting to start'];
+  if (attempt.messages?.length) {
+    if (attempt.messages.some((msg) => msg.type === 'question')) return ['attention', 'Question'];
+    if (!attempt.stalled) return ['attention', 'Escalation'];
+  }
   if (attempt.stalled) return ['stalled', 'Stalled'];
   const tones = { running: 'running', claimed: 'running', unknown_sent: 'attention', succeeded: 'done', failed: 'failed', cancelled: 'failed' };
   return [tones[attempt.state] || 'waiting', attempt.label];
@@ -411,6 +417,7 @@ function renderStep(step) {
       children.push(h('p', { text: 'Check the target before sending again' }), h('label', { className: 'checkbox' }, check, 'I understand it may be sent twice'), send);
     }
     if (latest.stalled) children.push(renderStalled(latest));
+    if (latest.messages?.length) children.push(renderMessages(latest));
     const agent = latest.target?.expect?.agent;
     const choice = modelChoiceText(latest);
     if (agent || choice) children.push(h('div', { className: 'step-meta' },
@@ -598,6 +605,63 @@ async function updateAttemptControl(attemptId, action, button, message) {
   }
 }
 // End Round 3 attempt controls and check output
+
+// Mailbox messages
+function renderMessages(attempt) {
+  const items = (attempt.messages || []).map((msg) => {
+    const isEscalation = msg.type === 'escalation';
+    const label = isEscalation ? 'Escalation' : 'Question';
+    const textarea = h('textarea', {
+      className: 'message-reply-input',
+      rows: 3,
+      placeholder: isEscalation ? 'Reply to resume or guide the agent…' : 'Write your answer to the agent…',
+    });
+    const send = h('button', {
+      type: 'button',
+      className: 'primary',
+      text: 'Send reply',
+      disabled: true,
+      onclick: () => replyToMessage(attempt.attempt_id, msg.message_id, textarea, send),
+    });
+    textarea.addEventListener('input', () => { send.disabled = !textarea.value.trim(); });
+    return h('div', { className: `message-card message-${isEscalation ? 'escalation' : 'question'}` },
+      h('div', { className: 'message-header' },
+        h('span', { className: 'badge message-badge', text: label }),
+        msg.subject ? h('strong', { className: 'message-subject', text: msg.subject }) : null,
+        msg.created_at ? h('span', { className: 'meta', text: msg.created_at }) : null),
+      msg.body ? h('p', { className: 'message-body', text: msg.body }) : null,
+      h('div', { className: 'message-reply' },
+        textarea,
+        h('div', { className: 'actions' }, send)));
+  });
+  return h('div', { className: 'alert mailbox-messages', role: 'region', 'aria-label': 'Agent messages' }, items);
+}
+async function replyToMessage(attemptId, messageId, textarea, button) {
+  const body = textarea.value.trim();
+  if (!body || button.disabled) return;
+  const taskId = currentId;
+  const payload = { message_id: messageId, body };
+  const key = `reply:${attemptId}:${messageId}`;
+  button.disabled = true;
+  try {
+    await api(`/api/attempts/${encodeURIComponent(attemptId)}/reply`, {
+      method: 'POST',
+      body: JSON.stringify({ ...payload, event_id: actionId(key, payload) }),
+    });
+    pending.delete(key);
+    live('Reply sent');
+    if (currentId === taskId) await loadDetail(taskId);
+    refreshBoard();
+  } catch (error) {
+    if (currentId === taskId && error?.code === 'already_replied') {
+      await loadDetail(taskId, error.message);
+      refreshBoard();
+    } else {
+      button.disabled = !textarea.value.trim();
+    }
+  }
+}
+// End Mailbox messages
 
 async function resend(intent, confirmUnknown, button) {
   const payload = { confirm_unknown: confirmUnknown };

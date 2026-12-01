@@ -83,6 +83,21 @@ def _step_done(conn: sqlite3.Connection, step_id: str) -> dict | None:
     return json.loads(row["value"]) if row else None
 
 
+def _message_preview(message: dict, limit: int = 90) -> str:
+    msg_type = message.get("type")
+    subject = str(message.get("subject") or "").strip()
+    body = str(message.get("body") or "").strip()
+    if msg_type == "escalation":
+        raw = subject or body
+    else:
+        raw = body or subject
+    first_line = next((line.strip() for line in raw.splitlines() if line.strip()), "")
+    collapsed = " ".join(first_line.split())
+    if len(collapsed) <= limit:
+        return collapsed
+    return collapsed[: limit - 1].rstrip() + "\u2026"
+
+
 def derive_status(conn: sqlite3.Connection, task_id: str, board: Board | None = None) -> dict:
     steps = conn.execute("SELECT step_id, position, role FROM steps WHERE task_id = ? ORDER BY position", (task_id,)).fetchall()
     reasons: list[str] = []
@@ -117,7 +132,25 @@ def derive_status(conn: sqlite3.Connection, task_id: str, board: Board | None = 
             shown = intents.attempt_view(conn, latest["attempt_id"])
             active_label = active_label or shown["label"]
             active_agent = active_agent or agent_label(shown)
-            step_states.append("stalled" if shown["stalled"] else "running")
+            messages = shown.get("messages") or []
+            has_question = any(m.get("type") == "question" for m in messages)
+            has_escalation = any(m.get("type") == "escalation" for m in messages)
+            if shown["stalled"]:
+                step_states.append("attention" if has_question else "stalled")
+            elif has_question or has_escalation:
+                step_states.append("attention")
+            else:
+                step_states.append("running")
+            for msg in messages:
+                msg_type = msg.get("type")
+                if msg_type == "question":
+                    preview = _message_preview(msg)
+                    reasons.append(f"step {position}: agent question: {preview}" if preview else f"step {position}: agent question")
+                elif msg_type == "escalation":
+                    preview = _message_preview(msg)
+                    reasons.append(
+                        f"step {position}: agent escalation: {preview}" if preview else f"step {position}: agent escalation"
+                    )
             if shown["stalled"]:
                 if shown["stalled"].get("cause") == "quota":
                     reasons.append(f"step {position}: the agent hit a usage limit")

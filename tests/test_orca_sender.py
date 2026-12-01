@@ -34,7 +34,7 @@ class OrcaCliSenderTest(unittest.TestCase):
     def test_sender_handle_is_added_to_commands_that_take_from(self):
         runner = Recorder()
         cli = OrcaCli(binary="/fake/orca", runner=runner, sender=lambda: "term_board")
-        for command in ("run-create", "task-list", "worker-start", "dispatch-show"):
+        for command in ("run-create", "task-list", "worker-start", "dispatch-show", "reply", "send"):
             cli.call("orchestration", command, "--run", "run_1")
             argv = runner.calls[-1]
             self.assertEqual(argv[argv.index("--from") + 1], "term_board", command)
@@ -43,7 +43,7 @@ class OrcaCliSenderTest(unittest.TestCase):
         runner = Recorder()
         cli = OrcaCli(binary="/fake/orca", runner=runner, sender=lambda: "term_board")
         for args in (("orchestration", "worker-show", "--dispatch", "d1"), ("orchestration", "worker-release"),
-                     ("terminal", "list")):
+                     ("orchestration", "inbox", "--run", "run_1", "--full"), ("terminal", "list")):
             cli.call(*args)
             self.assertNotIn("--from", runner.calls[-1])
 
