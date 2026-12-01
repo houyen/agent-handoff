@@ -151,7 +151,11 @@ class Dispatcher:
                 return self._fail(attempt_id, "isolation_unavailable", "this dispatcher cannot create worktrees")
             profile, repo_path, base_mode = isolated
             try:
-                row = self.worktrees.prepare(attempt_id, repo_path, base_mode)
+                if base_mode == "head_with_diffs":
+                    diffs = self._attempt_diff_paths(attempt_id)
+                    row = self.worktrees.prepare(attempt_id, repo_path, base_mode, diffs=diffs)
+                else:
+                    row = self.worktrees.prepare(attempt_id, repo_path, base_mode)
             except BoardError as error:
                 return self._fail(attempt_id, error.code, error.message)
             send_ref = f"{profile}@path:{row['path']}"
@@ -182,6 +186,22 @@ class Dispatcher:
         if to_state == "failed":
             evidence["delivered"] = "no"
         return self.board.transition_attempt(attempt_id, to_state, evidence)
+
+    def _attempt_diff_paths(self, attempt_id: str) -> list[Path]:
+        """Verified blob paths of the attempt's pinned `diff` inputs, in input order."""
+        conn = self.board.store.conn
+        inputs = self.board.attempt_context(attempt_id)["inputs"]
+        paths: list[Path] = []
+        for ref in inputs:
+            row = conn.execute(
+                "SELECT kind FROM artifacts WHERE artifact_id = ?", (ref["artifact_id"],)
+            ).fetchone()
+            if row is not None and row["kind"] == "diff":
+                opened = self.board.open_artifact(ref["artifact_id"], version=ref["version"])
+                paths.append(Path(opened["path"]))
+        if not paths:
+            raise TransportError("no diff artifacts among the attempt's inputs", code="no_diff_inputs")
+        return paths
 
     def _fail(self, attempt_id: str, code: str, reason: str) -> dict:
         return self.board.transition_attempt(

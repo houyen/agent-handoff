@@ -112,6 +112,7 @@ def build_parser() -> argparse.ArgumentParser:
     add_note.add_argument("--summary", required=True)
     add_note.add_argument("--doc", help="document inside the repo that holds the details")
     add_note.add_argument("--evidence-artifact")
+    add_note.add_argument("--run", help="approved command and arguments for a tool note with a check: key (no shell)")
     add_note.add_argument("--by", default="user")
     list_notes = note.add_parser("list")
     list_notes.add_argument("--task", required=True)
@@ -238,7 +239,7 @@ def _add_board_parser(groups: argparse._SubParsersAction) -> None:
     step = board_groups.add_parser("step").add_subparsers(dest="action", required=True)
     step_add = step.add_parser(
         "add",
-        help="add a step to a card (machine criteria with commands stay CLI-only: use `step add --accept-run`)",
+        help="add a step to a card (custom commands stay CLI-only: use `step add --accept-run`, or pick an approved one with --accept-check)",
     )
     step_add.add_argument("--task", required=True)
     step_add.add_argument("--title", required=True)
@@ -247,7 +248,13 @@ def _add_board_parser(groups: argparse._SubParsersAction) -> None:
         "--accept",
         action="append",
         default=[],
-        help="TEXT:human (machine criteria with commands stay CLI-only: use `step add --accept-run`)",
+        help="TEXT:human (custom commands stay CLI-only: use `step add --accept-run`)",
+    )
+    step_add.add_argument(
+        "--accept-check",
+        action="append",
+        default=[],
+        help="'TEXT|check:NAME': a machine criterion using an approved repo check command",
     )
     _add_board_common_args(step_add, write=True)
     step_done = step.add_parser("done", help="mark a user step done")
@@ -260,7 +267,7 @@ def _add_board_parser(groups: argparse._SubParsersAction) -> None:
     send.add_argument("--task", required=True)
     send.add_argument("--step", required=True)
     send.add_argument("--target", required=True, help="agent profile name or pool:<name>")
-    send.add_argument("--isolation", required=True, choices=("head", "working_tree", "none"))
+    send.add_argument("--isolation", required=True, choices=("head", "working_tree", "head_with_diffs", "none"))
     send.add_argument("--tier", choices=("auto", "strong", "balanced", "fast"))
     send_text = send.add_mutually_exclusive_group(required=True)
     send_text.add_argument("--text", help="decision and instruction text")
@@ -320,7 +327,8 @@ def _run_board(args: argparse.Namespace) -> dict:
         if args.action == "add":
             return board_client.add_step(
                 args.url, args.home, args.task, args.title, args.role,
-                _parse_acceptance(args.accept), event_id=args.event_id,
+                _parse_acceptance(args.accept) + _parse_acceptance_check(args.accept_check),
+                event_id=args.event_id,
             )
         return board_client.done_step(args.url, args.home, args.task, args.step, note=args.note, event_id=args.event_id)
     if args.board_group == "send":
@@ -421,6 +429,17 @@ def _parse_acceptance_run(values: list[str]) -> list[dict]:
         except ValueError as error:
             raise BoardError(f"--accept-run command is not valid: {error}") from error
         items.append({"text": text.strip(), "check": "machine", "run": run})
+    return items
+
+
+def _parse_acceptance_check(values: list[str]) -> list[dict]:
+    """--accept-check "TEXT|check:NAME": a machine criterion referencing an approved repo check."""
+    items = []
+    for value in values:
+        text, sep, command = value.partition("|")
+        if not sep or not text.strip() or not command.strip():
+            raise BoardError(f"--accept-check expects 'TEXT|check:NAME', got {value!r}")
+        items.append({"text": text.strip(), "check": "machine", "command": command.strip()})
     return items
 
 
@@ -543,7 +562,11 @@ def _run_serve(args: argparse.Namespace) -> dict:
 
     registry = AgentRegistry(Path(args.home).expanduser() / "agents.json")
     service = AgentHandoffService(
-        Path(args.home).expanduser(), port=args.port, targets_provider=orca_targets_provider(registry, quota=quota), agent_registry=registry,
+        Path(args.home).expanduser(), port=args.port,
+        targets_provider=orca_targets_provider(
+            registry, quota=quota, repo_for_path=lambda path: service.repo_id_for_path(path)
+        ),
+        agent_registry=registry,
         sessions_provider=orca_sessions_provider(),
         dispatcher_factory=make_dispatcher, auto_dispatch=not args.no_dispatch,
         collect_interval=0.0 if args.no_dispatch else 15.0, persistent_token=True,
@@ -668,9 +691,17 @@ def _run_args(args: argparse.Namespace) -> dict:
                 args.intent, created_by=args.by, confirm_unknown=args.confirm_unknown, event_id=args.event_id
             )
         if args.group == "note" and args.action == "add":
+            run_argv = None
+            if args.run is not None:
+                import shlex
+
+                try:
+                    run_argv = shlex.split(args.run)
+                except ValueError as error:
+                    raise InvalidInput(f"--run command is not valid: {error}") from error
             return board.add_repo_note(
                 args.repo, args.kind, args.key, args.summary, doc_relpath=args.doc,
-                evidence_artifact_id=args.evidence_artifact, created_by=args.by,
+                evidence_artifact_id=args.evidence_artifact, created_by=args.by, run=run_argv,
             )
         if args.group == "note" and args.action == "list":
             return {"notes": board.repo_knowledge(args.task)}

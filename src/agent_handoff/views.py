@@ -405,6 +405,7 @@ def card_detail(board: Board, task_id: str) -> dict:
         "artifacts": artifacts,
         "decisions": decisions,
         "comments": comments,
+        "checks": board.repo_checks(task_id),
     }
 
 

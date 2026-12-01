@@ -28,11 +28,13 @@ from .store import utc_now
 from typing import Callable, NamedTuple
 
 from .worktree_git import (
-    GitError, PatchTooLarge, commit_tree, delete_branch, diff_between, head_commit, snapshot_tree,
+    DiffApplyError, GitError, PatchTooLarge, apply_diffs_and_commit, commit_tree, delete_branch, diff_between,
+    head_commit, snapshot_tree,
 )
 
 ISOLATED_PREFIX = "isolated:"
 WORKING_TREE_PREFIX = "isolated-wt:"
+DIFF_PREFIX = "isolated-diff:"
 DEFAULT_MAX_SNAPSHOT_BYTES = 20_000_000
 TERMINAL_ATTEMPT_STATES = ("succeeded", "failed", "cancelled")
 DEFAULT_MAX_PATCH_BYTES = 5_000_000
@@ -50,15 +52,19 @@ class WorktreeNotRemovable(BoardError):
 class Isolation(NamedTuple):
     profile: str
     repo_path: str
-    base: str  # "head" (committed HEAD) or "working_tree" (a snapshot of the uncommitted working state)
+    base: str  # "head", "working_tree", or "head_with_diffs"
 
 
 def parse_isolated(session_ref: str) -> Isolation | None:
-    """`codex-main@isolated:/repo` starts from HEAD; `codex-main@isolated-wt:/repo` from the working state."""
+    """`p@isolated:/r` starts from HEAD; `p@isolated-wt:/r` from working state; `p@isolated-diff:/r` from HEAD+diffs."""
     profile, sep, rest = session_ref.partition("@")
     if not sep:
         return None
-    for prefix, base in ((ISOLATED_PREFIX, "head"), (WORKING_TREE_PREFIX, "working_tree")):
+    for prefix, base in (
+        (ISOLATED_PREFIX, "head"),
+        (WORKING_TREE_PREFIX, "working_tree"),
+        (DIFF_PREFIX, "head_with_diffs"),
+    ):
         if rest.startswith(prefix) and rest[len(prefix):]:
             return Isolation(profile, rest[len(prefix):], base)
     return None
@@ -136,12 +142,19 @@ class WorktreeManager:
 
     # ---- create -------------------------------------------------------------------------------
 
-    def prepare(self, attempt_id: str, repo_path: str, base: str = "head") -> dict:
+    def prepare(
+        self,
+        attempt_id: str,
+        repo_path: str,
+        base: str = "head",
+        diffs: list[Path | str | bytes] | None = None,
+    ) -> dict:
         """The attempt's worktree record, creating the worktree if needed. Safe to call again after a crash.
 
         base="working_tree" starts the worktree from a snapshot of the repo's uncommitted state (tracked edits and
-        untracked files not covered by .gitignore are copied into the agent's worktree). The snapshot becomes the base
-        of the saved diff, so the diff holds only what the agent changed and applies on top of the user's own edits."""
+        untracked files not covered by .gitignore are copied into the agent's worktree). base="head_with_diffs" starts
+        from HEAD, applies `diffs` in order inside the new worktree, and commits the result as the base snapshot. In
+        both cases the snapshot becomes the base of the saved diff, so the diff holds only what the agent changed."""
         conn = self._board.store.conn
         existing = store.get(conn, attempt_id)
         if existing is not None:
@@ -151,6 +164,11 @@ class WorktreeManager:
         repo = Path(repo_path).expanduser()
         if not repo.is_dir():
             raise TransportError("the repository path does not exist", code="worktree_repo_missing")
+        patches: list[bytes] = []
+        if base == "head_with_diffs":
+            if not diffs:
+                raise TransportError("no diff inputs were provided for head_with_diffs", code="no_diff_inputs")
+            patches = self._read_diffs(diffs)
         try:
             head = head_commit(repo)
         except GitError as error:
@@ -158,16 +176,34 @@ class WorktreeManager:
         name = worktree_name(self._namespace, attempt_id)
         found = self._host.find(name)  # a crash after create and before register leaves one behind
         left_out: list[str] = []
+        resolved_repo = str(repo.resolve())
         if found is not None:
-            start = found.get("head") or head  # recovery: the worktree's own starting commit is the base
+            worktree = found
+            try:
+                start = head_commit(found["path"]) if Path(found["path"]).is_dir() else (found.get("head") or head)
+            except GitError:
+                start = found.get("head") or head  # recovery: the worktree's own starting commit is the base
         elif base == "working_tree":
             start = self._snapshot_commit(repo, head, attempt_id, left_out)
+            worktree = self._host.create(name, resolved_repo, start)
+        elif base == "head_with_diffs":
+            worktree = self._host.create(name, resolved_repo, head)
+            try:
+                start = apply_diffs_and_commit(
+                    worktree["path"], patches, f"agent-handoff: diff base snapshot for {attempt_id}"
+                )
+            except DiffApplyError as error:
+                self._cleanup_failed_worktree(worktree, name, resolved_repo)
+                raise TransportError(str(error), code="diff_does_not_apply") from error
+            except GitError as error:
+                self._cleanup_failed_worktree(worktree, name, resolved_repo)
+                raise TransportError(f"cannot apply diffs to the worktree: {error}", code="worktree_git_failed") from error
         else:
             start = head
-        worktree = found if found is not None else self._host.create(name, str(repo.resolve()), start)
+            worktree = self._host.create(name, resolved_repo, start)
         with self._board.store.transaction() as txn:
             row = store.register(
-                txn, attempt_id, name, worktree["path"], worktree.get("branch"), str(repo.resolve()), start, base,
+                txn, attempt_id, name, worktree["path"], worktree.get("branch"), resolved_repo, start, base,
             )
             if left_out:
                 # Paths only, never content. Shown on the card so the user knows what the agent could not see.
@@ -177,6 +213,26 @@ class WorktreeManager:
                     (f"leftout:{attempt_id}", json.dumps(left_out[:LEFT_OUT_LIMIT]), utc_now()),
                 )
             return row
+
+    @staticmethod
+    def _read_diffs(diffs: list[Path | str | bytes]) -> list[bytes]:
+        patches: list[bytes] = []
+        for entry in diffs:
+            if isinstance(entry, (bytes, bytearray)):
+                patches.append(bytes(entry))
+            else:
+                try:
+                    patches.append(Path(entry).read_bytes())
+                except OSError as error:
+                    raise TransportError(f"cannot read diff input: {error}", code="worktree_git_failed") from error
+        return patches
+
+    def _cleanup_failed_worktree(self, worktree: dict, name: str, repo_path: str) -> None:
+        try:
+            self._host.remove(worktree["path"])
+        except TransportError:
+            pass
+        self._delete_own_branch({"name": name, "branch": worktree.get("branch"), "repo_path": repo_path})
 
     def _snapshot_commit(self, repo: Path, head: str, attempt_id: str, left_out: list[str]) -> str:
         """HEAD itself when nothing is uncommitted, else an unreferenced commit holding the working state.

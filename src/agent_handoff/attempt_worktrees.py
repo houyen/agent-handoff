@@ -16,7 +16,7 @@ _COLUMNS = (
     "attempt_id, name, path, branch, repo_path, base_commit, state, tree_sha, diff_artifact_id, note,"
     " created_at, updated_at, base_mode"
 )
-BASE_MODES = ("head", "working_tree")
+BASE_MODES = ("head", "working_tree", "head_with_diffs")
 
 
 class InvalidWorktreeTransition(BoardError):

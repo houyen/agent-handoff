@@ -261,6 +261,11 @@ class AgentHandoffService:
                 query=_first(query, "q"),
             )
 
+    def repo_id_for_path(self, raw_path: str) -> str | None:
+        """Return the registered repo_id containing `raw_path`, or None if unknown. Thread-safe and read-only."""
+        with self.lock:
+            return _repo_id_for_path(self.board, raw_path)
+
     def _get_targets(self, who, _query, _body):
         who.require_user()
         return self._targets_provider()
@@ -403,7 +408,15 @@ class AgentHandoffService:
             raise InvalidInput(f"role must be one of {ROLES}")
         acceptance = _parse_step_acceptance(body.get("acceptance"))
         with self.lock:
-            return self.board.add_step(task_id, title, role, acceptance=acceptance, event_id=event_id)
+            resolved = []
+            for item in acceptance:
+                command_key = item.get("command")
+                if command_key is not None:
+                    argv = self.board.resolve_repo_check(task_id, command_key)
+                    resolved.append({"text": item["text"], "check": "machine", "run": argv})
+                else:
+                    resolved.append(item)
+            return self.board.add_step(task_id, title, role, acceptance=resolved, event_id=event_id)
 
     def _post_step_done(self, who, _query, body, task_id, step_id):
         who.require_user()
@@ -830,7 +843,15 @@ def _parse_step_acceptance(raw: object) -> list[dict]:
             raise InvalidInput("each acceptance item needs a non-empty 'text'")
         if not isinstance(check, str) or check not in ACCEPTANCE_CHECKS:
             raise InvalidInput(f"acceptance 'check' must be one of {ACCEPTANCE_CHECKS}")
-        items.append({"text": text.strip(), "check": check})
+        entry = {"text": text.strip(), "check": check}
+        command = item.get("command")
+        if command is not None:
+            if check != "machine":
+                raise InvalidInput("only a machine criterion can name an approved check command")
+            if not isinstance(command, str) or not command.strip():
+                raise InvalidInput("'command' must be a non-empty check key")
+            entry["command"] = command.strip()
+        items.append(entry)
     return items
 
 
@@ -864,7 +885,12 @@ def _parse_dispatch_inputs(raw: object) -> list[dict] | None:
 # What the card's worktree choice means to the orchestration transport (see worktree_manager.parse_isolated).
 REMOTE_ARTIFACT_MAX_BYTES = 32 * 1024 * 1024  # an agent's file over HTTP; the CLI path allows more
 MODEL_TIERS = {"auto", "strong", "balanced", "fast"}
-ISOLATION_SELECTORS = {"none": "path:", "head": "isolated:", "working_tree": "isolated-wt:"}
+ISOLATION_SELECTORS = {
+    "none": "path:",
+    "head": "isolated:",
+    "working_tree": "isolated-wt:",
+    "head_with_diffs": "isolated-diff:",
+}
 
 
 def profile_targets(registry, quota=None) -> list[dict]:
@@ -955,16 +981,49 @@ def _quota_summary(profile, reader) -> list[dict]:
     } for g in snapshot.groups]
 
 
-def orca_targets_provider(registry=None, quota=None) -> TargetsProvider:
+def _repo_id_for_path(board: Board, raw_path: str) -> str | None:
+    """Return the registered repo_id that `raw_path` belongs to, or None if unknown. Read-only."""
+    if not isinstance(raw_path, str) or not raw_path.strip():
+        return None
+    from . import repos
+
+    candidate = Path(raw_path).expanduser()
+    found = repos.find_checkout_containing(board.store, candidate)
+    if found is not None:
+        return found[0]
+    if candidate.is_dir():
+        common = repos._git(candidate, "rev-parse", "--path-format=absolute", "--git-common-dir")
+        if common:
+            marker = Path(common) / repos.MARKER_NAME
+            if marker.is_file():
+                marker_id = marker.read_text(encoding="utf-8").strip()
+                if marker_id and board.store.conn.execute(
+                    "SELECT 1 FROM repos WHERE repo_id = ?", (marker_id,)
+                ).fetchone() is not None:
+                    return marker_id
+    return None
+
+
+def orca_targets_provider(
+    registry=None,
+    quota=None,
+    *,
+    board: Board | None = None,
+    repo_for_path: Callable[[str], str | None] | None = None,
+    cli=None,
+) -> TargetsProvider:
     """List live Claude and Codex terminals, and the configured agent profiles, as send targets.
 
-    Each carries the `expect` facts the dispatcher will check."""
+    Each carries the `expect` facts the dispatcher will check. When `repo_for_path` (or `board`) is given,
+    terminals inside a known repository checkout carry that `repo_id` (never the filesystem path)."""
     from .orca_cli import OrcaCli
     from .errors import TransportError
 
+    resolver = repo_for_path or ((lambda p: _repo_id_for_path(board, p)) if board is not None else None)
+
     def provide() -> dict:
         try:
-            rows = OrcaCli().call("terminal", "list").get("terminals") or []
+            rows = (cli or OrcaCli()).call("terminal", "list").get("terminals") or []
         except TransportError as error:
             return {"available": False, "note": f"Orca is not reachable ({error.code})", "targets": []}
         targets = []
@@ -972,22 +1031,25 @@ def orca_targets_provider(registry=None, quota=None) -> TargetsProvider:
             identity = row.get("agentIdentity")
             if identity not in ("claude", "codex") or not row.get("writable"):
                 continue
-            worktree = Path(str(row.get("worktreePath") or "")).name
-            targets.append(
-                {
-                    "adapter": "orca-terminal",
-                    "session_ref": row["handle"],
-                    "label": f"{identity} · {worktree} · {str(row.get('title') or '')[:40]}",
+            raw_path = str(row.get("worktreePath") or "")
+            worktree = Path(raw_path).name if raw_path else ""
+            item = {
+                "adapter": "orca-terminal",
+                "session_ref": row["handle"],
+                "label": f"{identity} · {worktree} · {str(row.get('title') or '')[:40]}",
+                "agent": identity,
+                "worktree_label": worktree,
+                "expect": {
                     "agent": identity,
-                    "worktree_label": worktree,
-                    "expect": {
-                        "agent": identity,
-                        "worktree_id": str(row.get("worktreeId") or ""),
-                        "host": str(row.get("executionHostId") or ""),
-                        "incarnation": str(row.get("incarnationId") or ""),
-                    },
-                }
-            )
+                    "worktree_id": str(row.get("worktreeId") or ""),
+                    "host": str(row.get("executionHostId") or ""),
+                    "incarnation": str(row.get("incarnationId") or ""),
+                },
+            }
+            repo_id = resolver(raw_path) if (resolver is not None and raw_path) else None
+            if repo_id:
+                item["repo_id"] = repo_id
+            targets.append(item)
         if registry is not None:
             targets += profile_targets(registry, quota=quota)
         return {"available": True, "note": "", "targets": targets}

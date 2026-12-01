@@ -95,6 +95,13 @@ agent-handoff step add --task T-1 --title "Run unit tests" --role verifier \
     --accept-run "unit tests pass|python3 -m unittest discover -s tests -p 'test_*.py'"
 ```
 
+You can also register approved check commands per repository as `tool` notes with a `check:` key, so the web UI and `board step add --accept-check` can pick them by key without defining commands over HTTP:
+
+```bash
+agent-handoff note add --repo /path/to/repo --kind tool --key check:unit --summary "full unit suite" \
+    --run "python3 -m unittest discover -s tests -p test_*.py"
+```
+
 ### Reporting Back Over HTTP (`remote`)
 Dispatched agents report artifacts and attempt outcomes back to the running board service over HTTP using their per-attempt token (`AGENT_HANDOFF_URL` and `AGENT_HANDOFF_TOKEN`):
 
@@ -109,8 +116,9 @@ Coordinators drive the running board service over HTTP without opening SQLite or
 ```bash
 agent-handoff board card create --repo /path/to/repo --title "Add export command"
 agent-handoff board card show --task T-1
-agent-handoff board step add --task T-1 --title "Implement" --role implementer --accept "diff is clean:human"
+agent-handoff board step add --task T-1 --title "Implement" --role implementer --accept "diff is clean:human" --accept-check "unit tests pass|check:unit"
 agent-handoff board send --task T-1 --step T-1.S1 --target pool:antigravity --isolation working_tree --text "Follow the spec."
+agent-handoff board send --task T-1 --step T-1.S2 --target pool:antigravity --isolation head_with_diffs --text "Verify the diff."
 agent-handoff board wait --attempt AT-1
 agent-handoff board reply --attempt AT-1 --message MSG-1 --text "Use UTF-8."
 agent-handoff board step done --task T-1 --step T-1.S2 --note "Approved"

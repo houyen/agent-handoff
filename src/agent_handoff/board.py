@@ -16,6 +16,7 @@ from .attempts import ACTIVE_STATES
 from .blobs import list_blob_hashes, store_blob, verify_blob
 from .errors import (
     ArtifactMissing,
+    BoardError,
     ChecksumMismatch,
     EventConflict,
     InputChanged,
@@ -29,8 +30,21 @@ ROLES = ("planner", "researcher", "implementer", "verifier", "recorder", "user")
 ARTIFACT_KINDS = ("plan", "research_note", "data_file", "diff", "verdict", "doc_update")
 DEFAULT_DISPATCH_INPUT_KINDS = ("plan", "research_note", "data_file")
 ACCEPTANCE_CHECKS = ("machine", "human")
+CHECK_NOTE_PREFIX = "check:"
 CHECK_DEFAULT_SECONDS = 300
 CHECK_MAX_SECONDS = 1800
+
+
+class UnknownCheck(BoardError):
+    """The named repo check command does not exist or is not active for this repository."""
+
+    code = "unknown_check"
+
+
+def _validate_run_command(run: object) -> list[str]:
+    if not isinstance(run, list) or not 1 <= len(run) <= 20 or not all(isinstance(a, str) and a for a in run):
+        raise InvalidInput("'run' must be a list of 1 to 20 non-empty text arguments, not a shell string")
+    return list(run)
 
 
 def _validate_acceptance(acceptance: list[dict] | None) -> list[dict]:
@@ -45,8 +59,7 @@ def _validate_acceptance(acceptance: list[dict] | None) -> list[dict]:
             # A criterion the board can check: the argument list it runs, with no shell.
             if item["check"] != "machine":
                 raise InvalidInput("only a machine criterion can have a command to run")
-            if not isinstance(run, list) or not 1 <= len(run) <= 20 or not all(isinstance(a, str) and a for a in run):
-                raise InvalidInput("'run' must be a list of 1 to 20 non-empty text arguments, not a shell string")
+            _validate_run_command(run)
         timeout = item.get("timeout_s")
         if timeout is not None and (run is None or not isinstance(timeout, int) or not 1 <= timeout <= CHECK_MAX_SECONDS):
             raise InvalidInput(f"'timeout_s' must be a whole number from 1 to {CHECK_MAX_SECONDS}, and needs a 'run'")
@@ -827,16 +840,24 @@ class Board:
         doc_relpath: str | None = None,
         evidence_artifact_id: str | None = None,
         created_by: str = "user",
+        run: list[str] | None = None,
     ) -> dict:
         """Record long-lived repo knowledge (a convention or a verified tool) with a pointer to its document.
 
         The document's hash and the repo's HEAD commit at this moment are stored, so later readers can tell
         whether it changed. A new note under the same (kind, key) replaces the active one; history is kept.
+        A tool note whose key starts with `check:` may also store an approved argument list (`run`, no shell).
         """
         if kind not in ("convention", "tool"):
             raise InvalidInput("kind must be 'convention' or 'tool'")
-        if not key.strip() or not summary.strip():
+        clean_key = key.strip()
+        if not clean_key or not summary.strip():
             raise InvalidInput("key and summary must not be empty")
+        command_json: str | None = None
+        if run is not None:
+            if kind != "tool" or not clean_key.startswith(CHECK_NOTE_PREFIX) or not clean_key[len(CHECK_NOTE_PREFIX):].strip():
+                raise InvalidInput("a check command is only allowed on a 'tool' note whose key starts with 'check:'")
+            command_json = json.dumps(_validate_run_command(run))
         ref = repos.resolve_repo(self.store, repo_path)
         doc_sha = commit = None
         if doc_relpath is not None:
@@ -857,15 +878,41 @@ class Board:
                     raise InvalidInput("evidence artifact must belong to a card of this repo")
             conn.execute(
                 "UPDATE repo_notes SET active = 0 WHERE repo_id = ? AND kind = ? AND note_key = ? AND active = 1",
-                (ref.repo_id, kind, key.strip()),
+                (ref.repo_id, kind, clean_key),
             )
             cursor = conn.execute(
                 "INSERT INTO repo_notes (repo_id, kind, note_key, summary, doc_relpath, doc_sha256, doc_commit,"
-                " evidence_artifact_id, verified_at, created_by) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                (ref.repo_id, kind, key.strip(), summary.strip(), doc_relpath, doc_sha, commit,
-                 evidence_artifact_id, utc_now(), created_by),
+                " evidence_artifact_id, verified_at, created_by, command_json) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (ref.repo_id, kind, clean_key, summary.strip(), doc_relpath, doc_sha, commit,
+                 evidence_artifact_id, utc_now(), created_by, command_json),
             )
         return {"note_id": cursor.lastrowid, "repo_id": ref.repo_id, "doc_sha256": doc_sha}
+
+    def repo_checks(self, task_id: str) -> list[dict]:
+        """Approved check commands for the task's repo (active notes only; key and label only, never the command)."""
+        task = self._require_task(task_id)
+        rows = self.store.conn.execute(
+            "SELECT note_key, summary FROM repo_notes"
+            " WHERE repo_id = ? AND active = 1 AND kind = 'tool'"
+            " AND note_key LIKE 'check:%' AND command_json IS NOT NULL"
+            " ORDER BY note_key",
+            (task["repo_id"],),
+        ).fetchall()
+        return [{"key": r["note_key"], "label": r["summary"]} for r in rows]
+
+    def resolve_repo_check(self, task_id: str, check_key: str) -> list[str]:
+        """Resolve an approved check key for the task's repo to its stored argument list."""
+        task = self._require_task(task_id)
+        if not isinstance(check_key, str) or not check_key.startswith(CHECK_NOTE_PREFIX):
+            raise UnknownCheck(f"unknown check command {check_key!r}")
+        row = self.store.conn.execute(
+            "SELECT command_json FROM repo_notes"
+            " WHERE repo_id = ? AND active = 1 AND kind = 'tool' AND note_key = ? AND command_json IS NOT NULL",
+            (task["repo_id"], check_key),
+        ).fetchone()
+        if row is None:
+            raise UnknownCheck(f"unknown check command {check_key!r} for this repository")
+        return _validate_run_command(json.loads(row["command_json"]))
 
     def repo_knowledge(self, task_id: str) -> list[dict]:
         """Active notes of the task's own repo only, each with a status against the document on disk.

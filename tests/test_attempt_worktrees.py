@@ -6,6 +6,7 @@ import unittest
 from support import TempDirTestCase
 
 from agent_handoff import attempt_worktrees as aw
+from agent_handoff import store as st
 from agent_handoff.errors import BoardError, InvalidInput, NotFound
 from agent_handoff.store import SCHEMA_VERSION, Store
 
@@ -49,7 +50,7 @@ class AttemptWorktreesTest(TempDirTestCase):
         return aw.register(self.conn, attempt or self.at, *ARGS)
 
     def test_schema_version_is_current_and_table_exists(self):
-        self.assertEqual(SCHEMA_VERSION, 7)
+        self.assertEqual(SCHEMA_VERSION, 8)
         self.assertEqual(self.conn.execute("PRAGMA user_version").fetchone()[0], SCHEMA_VERSION)
         cols = [r[1] for r in self.conn.execute("PRAGMA table_info(attempt_worktrees)")]
         self.assertEqual(
@@ -70,10 +71,15 @@ class AttemptWorktreesTest(TempDirTestCase):
 
     def test_migration_upgrades_a_version_four_database(self):
         old_home = self.tmp / "old-home"
-        store = Store(old_home)
-        store.conn.execute("DROP TABLE attempt_worktrees")
-        store.conn.execute("PRAGMA user_version=4")
-        store.close()
+        old_home.mkdir()
+        conn = sqlite3.connect(old_home / "board.sqlite3")
+        conn.executescript(st.SCHEMA_PATH.read_text(encoding="utf-8"))
+        conn.execute("PRAGMA user_version=1")
+        for path in sorted(st.MIGRATIONS_DIR.glob("[0-9][0-9][0-9]_*.sql")):
+            version = int(path.name[:3])
+            if version <= 4:
+                conn.executescript(f"BEGIN;\n{path.read_text(encoding='utf-8')}\nPRAGMA user_version={version};\nCOMMIT;")
+        conn.close()
         upgraded = Store(old_home)
         self.addCleanup(upgraded.close)
         self.assertEqual(upgraded.conn.execute("PRAGMA user_version").fetchone()[0], SCHEMA_VERSION)

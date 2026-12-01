@@ -16,6 +16,10 @@ class PatchTooLarge(GitError):
     """The generated patch exceeds the caller's byte limit."""
 
 
+class DiffApplyError(GitError):
+    """Git refused to apply a diff inside a checkout."""
+
+
 def _git(worktree, *args, index=None, data=None, output=subprocess.PIPE):
     env = os.environ.copy()
     for key in ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR"):
@@ -100,6 +104,25 @@ def commit_tree(worktree, tree, parent, message) -> str:
     out = _git(worktree, "-c", "user.name=agent-handoff", "-c", "user.email=agent-handoff@localhost",
                "-c", "commit.gpgsign=false", "commit-tree", tree, "-p", parent, "-m", message)
     return out.strip().decode("ascii")
+
+
+def apply_diffs_and_commit(worktree, patches: list[bytes], message: str) -> str:
+    """Apply `patches` in order inside `worktree` and commit the result as the worktree's base snapshot.
+
+    Uses `git apply --index` so later diffs see earlier ones and no shell is invoked. Returns the new HEAD sha."""
+    for index, patch in enumerate(patches, start=1):
+        try:
+            _git(worktree, "apply", "--index", "-", data=patch)
+        except GitError as exc:
+            raise DiffApplyError(f"diff {index} does not apply: {exc}") from exc
+    _git(
+        worktree,
+        "-c", "user.name=agent-handoff",
+        "-c", "user.email=agent-handoff@localhost",
+        "-c", "commit.gpgsign=false",
+        "commit", "--allow-empty", "-m", message,
+    )
+    return head_commit(worktree)
 
 
 def delete_branch(repo, branch) -> None:
