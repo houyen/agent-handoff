@@ -12,7 +12,8 @@ from datetime import date, datetime, timezone
 from pathlib import Path
 
 from . import orca_cli
-from .agents import AgentRegistry
+from .agent_quota import resolve_quota_command
+from .agents import AgentRegistry, quota_command_of
 from .errors import InvalidInput, TransportError
 from .store import SCHEMA_VERSION
 
@@ -146,13 +147,21 @@ def check_agents(home: Path | str) -> dict:
     now = datetime.now(timezone.utc)
     paused = [p.name for p in profiles if registry.active_blocks(p.name, now=now)]
     expired = [p.name for p in profiles if p.expires_on is not None and today >= p.expires_on]
+    missing_quota = []
+    for profile in profiles:
+        if profile.enabled and profile.model_tiers:
+            command = quota_command_of(profile)
+            if command and resolve_quota_command(command) is None:
+                missing_quota.append(f"{profile.name} ({command})")
 
     parts = [f"{len(profiles)} profile(s)"]
     if paused:
         parts.append(f"paused: {', '.join(paused)}")
     if expired:
         parts.append(f"expired: {', '.join(expired)}")
-    if not paused and not expired:
+    if missing_quota:
+        parts.append(f"quota command not found: {', '.join(missing_quota)}")
+    if not paused and not expired and not missing_quota:
         parts.append("none paused or expired")
         return _check("agents", "ok", ", ".join(parts))
     return _check("agents", "warn", "; ".join(parts))

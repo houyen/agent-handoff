@@ -11,14 +11,17 @@ reading does not mention all mean the caller falls back to its reactive handling
 
 from __future__ import annotations
 
+import errno
 import json
 import os
 import re
+import shutil
 import subprocess
 import threading
 import time
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
+from pathlib import Path
 from typing import Callable
 
 _PLAIN_WORD = re.compile(r"^[A-Za-z0-9_./=:@,+-]+$")
@@ -148,8 +151,50 @@ def _default_ttl() -> float:
     return value if value > 0 else DEFAULT_TTL_SECONDS
 
 
+def _is_executable_file(path: str | Path) -> bool:
+    return os.path.isfile(path) and os.access(path, os.X_OK)
+
+
+def _fallback_command_dirs() -> tuple[Path, ...]:
+    home = Path.home()
+    return (
+        home / ".local" / "bin",
+        home / "bin",
+        home / ".gemini" / "antigravity-cli" / "bin",
+        Path("/opt/homebrew/bin"),
+        Path("/usr/local/bin"),
+    )
+
+
+def resolve_quota_command(command: str) -> str | None:
+    """Resolve a quota command name or path, falling back to standard user install directories."""
+    if not _PLAIN_WORD.match(command or ""):
+        return None
+    if "/" in command:
+        return command if _is_executable_file(command) else None
+    found = shutil.which(command)
+    if found and _is_executable_file(found):
+        return found
+    for directory in _fallback_command_dirs():
+        candidate = directory / command
+        if _is_executable_file(candidate):
+            return str(candidate)
+    return None
+
+
 def subprocess_run(argv: list, timeout_s: float) -> tuple[int, str]:
-    done = subprocess.run(argv, capture_output=True, text=True, timeout=timeout_s, check=False)
+    resolved = resolve_quota_command(str(argv[0])) if argv else None
+    if resolved is None:
+        name = argv[0] if argv else ""
+        raise FileNotFoundError(errno.ENOENT, os.strerror(errno.ENOENT), name)
+    parent = os.path.dirname(os.path.abspath(resolved))
+    path_env = os.environ.get("PATH", "")
+    path_parts = path_env.split(os.pathsep) if path_env else []
+    env = None
+    if parent and parent not in path_parts:
+        env = dict(os.environ)
+        env["PATH"] = f"{parent}{os.pathsep}{path_env}" if path_env else parent
+    done = subprocess.run([resolved, *argv[1:]], capture_output=True, text=True, timeout=timeout_s, check=False, env=env)
     return done.returncode, done.stdout
 
 
@@ -158,41 +203,77 @@ class QuotaReader:
 
     def __init__(self, run: Run = subprocess_run, ttl_seconds: float | None = None,
                  failure_ttl_seconds: float = DEFAULT_FAILURE_TTL_SECONDS, timeout_seconds: float = 20.0,
-                 clock: Callable[[], datetime] | None = None):
+                 clock: Callable[[], datetime] | None = None,
+                 log: Callable[[str], None] | None = None):
         self._run = run
         self._ttl = ttl_seconds if ttl_seconds is not None else _default_ttl()
         self._failure_ttl = failure_ttl_seconds
         self._timeout = timeout_seconds
         self._clock = clock or (lambda: datetime.now(timezone.utc))
+        self._log = log
         self._refreshing: set[str] = set()
         self._guard = threading.Lock()
         self._usage: dict[str, tuple[float, QuotaSnapshot | None]] = {}
         self._catalogs: dict[str, ModelCatalog] = {}
+        self._last_error: dict[str, str] = {}
 
     def _now(self) -> float:
         return self._clock().timestamp()
+
+    def _is_fresh(self, cached: tuple[float, QuotaSnapshot | None] | None) -> bool:
+        if cached is None:
+            return False
+        stamp, snapshot = cached
+        return self._now() - stamp < (self._ttl if snapshot is not None else self._failure_ttl)
+
+    def _run_command(self, argv: list[str]) -> tuple[str | None, str | None]:
+        try:
+            code, out = self._run(argv, self._timeout)
+        except FileNotFoundError:
+            return None, "command not found"
+        except OSError:
+            return None, "command failed"
+        except subprocess.TimeoutExpired:
+            return None, "timeout"
+        if code != 0:
+            return None, f"exit {code}"
+        return out, None
+
+    def _emit_error(self, command: str, reason: str) -> None:
+        if self._log is not None:
+            self._log(f"quota read failed for {command}: {reason}")
+
+    def last_error(self, command: str) -> str | None:
+        """Return the last non-sensitive failure reason for `command`, or None when the last read succeeded."""
+        with self._guard:
+            return self._last_error.get(command)
 
     def read(self, command: str, fresh: bool = False) -> QuotaSnapshot | None:
         """The account's reading, from the command or from memory. `fresh` skips memory: used right after work, when
         the point is to see what the work cost."""
         if not _PLAIN_WORD.match(command or ""):
             return None
-        cached = None if fresh else self._usage.get(command)
-        if cached is not None:
-            stamp, snapshot = cached
-            if self._now() - stamp < (self._ttl if snapshot is not None else self._failure_ttl):
-                return snapshot
+        if not fresh:
+            with self._guard:
+                cached = self._usage.get(command)
+            if self._is_fresh(cached):
+                return cached[1]
         snapshot = None
-        try:
-            code, out = self._run([command, "-p", "/usage", "--output-format", "json", "--print-timeout", "15s"],
-                                  self._timeout)
-            if code == 0:
-                snapshot = parse_usage(out)
-        except (OSError, subprocess.TimeoutExpired):
-            snapshot = None
+        out, error = self._run_command([command, "-p", "/usage", "--output-format", "json", "--print-timeout", "15s"])
+        if out is not None:
+            snapshot = parse_usage(out)
+            if snapshot is None:
+                error = "invalid output"
         if snapshot is not None:
             snapshot = QuotaSnapshot(snapshot.groups, read_at=self._clock())
-        self._usage[command] = (self._now(), snapshot)
+        with self._guard:
+            self._usage[command] = (self._now(), snapshot)
+            if error is None:
+                self._last_error.pop(command, None)
+            else:
+                self._last_error[command] = error
+        if error is not None:
+            self._emit_error(command, error)
         return snapshot
 
     def peek(self, command: str) -> QuotaSnapshot | None:
@@ -202,21 +283,22 @@ class QuotaReader:
         account at a time), and the old reading, if any, is returned meanwhile. Used where a person is waiting on a page."""
         if not _PLAIN_WORD.match(command or ""):
             return None
-        cached = self._usage.get(command)
-        fresh = cached is not None and self._now() - cached[0] < (self._ttl if cached[1] is not None else self._failure_ttl)
-        if not fresh:
-            with self._guard:
-                start = command not in self._refreshing
+        with self._guard:
+            cached = self._usage.get(command)
+            start = False
+            if not self._is_fresh(cached) and command not in self._refreshing:
                 self._refreshing.add(command)
-            if start:
-                threading.Thread(target=self._refresh, args=(command,), name="agent-quota-refresh", daemon=True).start()
+                start = True
+        if start:
+            threading.Thread(target=self._refresh, args=(command,), name="agent-quota-refresh", daemon=True).start()
         return cached[1] if cached is not None else None
 
     def _refresh(self, command: str) -> None:
         try:
-            stamp = self._usage.get(command)
-            if stamp is not None:
-                self._usage[command] = (0.0, stamp[1])  # expired, so read() asks the command again
+            with self._guard:
+                stamp = self._usage.get(command)
+                if stamp is not None:
+                    self._usage[command] = (0.0, stamp[1])  # expired, so read() asks the command again
             self.read(command)
         finally:
             with self._guard:
@@ -225,10 +307,23 @@ class QuotaReader:
     def catalog(self, command: str) -> ModelCatalog:
         if not _PLAIN_WORD.match(command or ""):
             return ModelCatalog({})
-        if command not in self._catalogs or not self._catalogs[command]:
-            try:
-                code, out = self._run([command, "models"], self._timeout)
-                self._catalogs[command] = ModelCatalog.parse(out) if code == 0 else ModelCatalog({})
-            except (OSError, subprocess.TimeoutExpired):
-                self._catalogs[command] = ModelCatalog({})
-        return self._catalogs[command]
+        with self._guard:
+            existing = self._catalogs.get(command)
+        if existing:
+            return existing
+        catalog = ModelCatalog({})
+        out, error = self._run_command([command, "models"])
+        if out is not None:
+            catalog = ModelCatalog.parse(out)
+            if not catalog:
+                error = "invalid output"
+        with self._guard:
+            current = self._catalogs.get(command)
+            if current:
+                return current
+            self._catalogs[command] = catalog
+            if error is not None:
+                self._last_error.setdefault(command, error)
+        if error is not None:
+            self._emit_error(command, error)
+        return catalog

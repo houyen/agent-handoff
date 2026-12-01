@@ -310,7 +310,7 @@ def _known_checkout(db_path: Path) -> str | None:
     return next((row[0] for row in rows if row[0] and Path(row[0]).is_dir()), None)
 
 
-def _make_dispatcher(board: Board, home: str, lock: bool = True, remote_url: str | None = None, sender=None):
+def _make_dispatcher(board: Board, home: str, lock: bool = True, remote_url: str | None = None, sender=None, quota=None):
     # Imported here so the plain task and artifact commands never need an Orca installation.
     from .agents import AgentRegistry
     from .dispatch import Dispatcher
@@ -330,7 +330,7 @@ def _make_dispatcher(board: Board, home: str, lock: bool = True, remote_url: str
     transports = {
         "orca-terminal": OrcaTerminalTransport(cli),
         "orca-orchestration": OrcaWorkerTransport(
-            cli, AgentRegistry(Path(home).expanduser() / "agents.json"), namespace=board.instance_id()
+            cli, AgentRegistry(Path(home).expanduser() / "agents.json"), namespace=board.instance_id(), quota=quota
         ),
     }
     from .worktree_manager import WorktreeManager
@@ -388,12 +388,15 @@ def _run_serve(args: argparse.Namespace) -> dict:
     sender = SenderTerminal(OrcaCli(require_sender=False), Path(args.home).expanduser() / "sender-terminal.json",
                             default_worktree=lambda: _known_checkout(service.board.store.db_path))
 
+    quota = QuotaReader()
+
     def make_dispatcher(board: Board):
         # the service itself holds the lock, and agents it dispatches report back to it over HTTP
-        return _make_dispatcher(board, args.home, lock=False, remote_url=service.origin, sender=sender.handle)
+        return _make_dispatcher(
+            board, args.home, lock=False, remote_url=service.origin, sender=sender.handle, quota=quota
+        )
 
     registry = AgentRegistry(Path(args.home).expanduser() / "agents.json")
-    quota = QuotaReader()
     service = AgentHandoffService(
         Path(args.home).expanduser(), port=args.port, targets_provider=orca_targets_provider(registry, quota=quota), agent_registry=registry,
         sessions_provider=orca_sessions_provider(),

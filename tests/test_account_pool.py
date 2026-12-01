@@ -224,3 +224,29 @@ class PoolOnTheCardTest(ServiceCase):
         body = {"text": "go", "step_id": self.step, "event_id": "empty",
                 "target": {"adapter": "orca-orchestration", "session_ref": "pool:nothing", "isolation": "none"}}
         self.assertEqual(self.error_code("POST", f"/api/tasks/{self.task}/dispatch", body, status=400), "invalid_input")
+
+
+class SharedQuotaReaderTest(TempDirTestCase):
+    def test_make_dispatcher_shares_quota_reader_across_dispatches(self):
+        from agent_handoff import cli as handoff_cli
+
+        registry = AgentRegistry(self.home / "agents.json")
+        registry.add(AgentProfile(name="agy", orca_agent="antigravity", model="gemini-3.8-flash-high",
+                                  pool="antigravity", model_tiers=TIERS, role_tiers=ROLE_TIERS))
+        registry.add(AgentProfile(name="agy2", orca_agent="antigravity", launch="terminal", terminal_title="agy2",
+                                  launch_command="agy2", pool="antigravity", model_tiers=TIERS, role_tiers=ROLE_TIERS))
+        agy = ByCommand({"agy": USAGE_AGY, "agy2": USAGE_AGY2})
+        shared = QuotaReader(agy, clock=lambda: datetime(2026, 11, 30, 9, 0, tzinfo=timezone.utc))
+
+        board = Board(self.home)
+        self.addCleanup(board.close)
+        dispatcher_1 = handoff_cli._make_dispatcher(board, str(self.home), lock=False, quota=shared)
+        dispatcher_2 = handoff_cli._make_dispatcher(board, str(self.home), lock=False, quota=shared)
+        transport_1 = dispatcher_1.transports["orca-orchestration"]
+        transport_2 = dispatcher_2.transports["orca-orchestration"]
+
+        self.assertIs(transport_1._quota, shared)
+        self.assertIs(transport_2._quota, shared)
+        transport_1._resolve_pool(POOL, {"role": "verifier", "tier": "auto"})
+        transport_2._resolve_pool(POOL, {"role": "verifier", "tier": "auto"})
+        self.assertEqual([c[0] for c in agy.calls if "/usage" in c], ["agy", "agy2"])

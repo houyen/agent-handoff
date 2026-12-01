@@ -160,6 +160,71 @@ class DoctorTests(TempDirTestCase):
         self.assertIn("paused-agent", checks["agents"]["detail"])
         self.assertIn("expired-agent", checks["agents"]["detail"])
 
+    def test_doctor_warns_when_tiered_profile_quota_command_is_missing(self) -> None:
+        board = Board(self.home)
+        board.close()
+        registry = AgentRegistry(self.home / "agents.json")
+        tiers = {"strong": [["gemini-4-neon-high"]]}
+        registry.add(AgentProfile(
+            name="agy-missing", orca_agent="antigravity", model="gemini-4-neon-high",
+            model_tiers=tiers, quota_command="no-such-quota-cmd",
+        ))
+        registry.add(AgentProfile(
+            name="agy-disabled", orca_agent="antigravity", model="gemini-4-neon-high",
+            model_tiers=tiers, quota_command="disabled-missing-cmd", enabled=False,
+        ))
+        fake_orca = self._fake_orca_script()
+
+        completed = _run_cli(
+            self.home,
+            "doctor",
+            extra_env={
+                "AGENT_HANDOFF_ORCA_BIN": str(fake_orca),
+                "HOME": str(self.tmp / "empty-home"),
+                "PATH": "/usr/bin:/bin",
+            },
+        )
+        self.assertEqual(completed.returncode, 0, completed.stderr + completed.stdout)
+        payload = json.loads(completed.stdout)
+        self.assertTrue(payload["ok"])
+        checks = {c["name"]: c for c in payload["result"]["checks"]}
+        self.assertEqual(set(checks), {"python", "git", "data_folder", "database", "orca", "agents"})
+        self.assertEqual(checks["agents"]["status"], "warn")
+        self.assertIn("agy-missing", checks["agents"]["detail"])
+        self.assertIn("no-such-quota-cmd", checks["agents"]["detail"])
+        self.assertNotIn("agy-disabled", checks["agents"]["detail"])
+
+    def test_doctor_accepts_tiered_profile_when_quota_command_resolves_in_local_bin(self) -> None:
+        board = Board(self.home)
+        board.close()
+        fake_home = self.tmp / "user-home"
+        local_bin = fake_home / ".local" / "bin"
+        local_bin.mkdir(parents=True)
+        quota_bin = local_bin / "agy-local"
+        quota_bin.write_text("#!/bin/sh\necho '{}'\n", encoding="utf-8")
+        quota_bin.chmod(0o755)
+
+        registry = AgentRegistry(self.home / "agents.json")
+        registry.add(AgentProfile(
+            name="agy-local-profile", orca_agent="antigravity", model="gemini-4-neon-high",
+            model_tiers={"strong": [["gemini-4-neon-high"]]}, quota_command="agy-local",
+        ))
+        fake_orca = self._fake_orca_script()
+
+        completed = _run_cli(
+            self.home,
+            "doctor",
+            extra_env={
+                "AGENT_HANDOFF_ORCA_BIN": str(fake_orca),
+                "HOME": str(fake_home),
+                "PATH": "/usr/bin:/bin",
+            },
+        )
+        self.assertEqual(completed.returncode, 0, completed.stderr + completed.stdout)
+        payload = json.loads(completed.stdout)
+        checks = {c["name"]: c for c in payload["result"]["checks"]}
+        self.assertEqual(checks["agents"]["status"], "ok")
+
     def test_doctor_database_check_never_migrates_older_schema(self) -> None:
         import sqlite3
 

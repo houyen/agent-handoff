@@ -1,8 +1,21 @@
 import json
+import os
+import subprocess
+import tempfile
+import threading
 import unittest
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from unittest.mock import patch
 
-from agent_handoff.agent_quota import ModelCatalog, QuotaReader, group_headroom, parse_usage
+from agent_handoff.agent_quota import (
+    ModelCatalog,
+    QuotaReader,
+    group_headroom,
+    parse_usage,
+    resolve_quota_command,
+    subprocess_run,
+)
 
 NOW = datetime(2026, 11, 30, 9, 0, tzinfo=timezone.utc)
 
@@ -125,13 +138,6 @@ class QuotaReaderTest(unittest.TestCase):
             self.assertIsNone(reader.read(bad))
 
 
-if __name__ == "__main__":
-    unittest.main()
-
-
-import threading  # noqa: E402
-
-
 class SlowRun:
     """A reader command that takes as long as the test lets it."""
 
@@ -213,3 +219,143 @@ class TtlDefaultTest(unittest.TestCase):
 
     def test_an_explicit_argument_still_wins(self):
         self.assertEqual(QuotaReader(FakeRun({}), ttl_seconds=5.0)._ttl, 5.0)
+
+
+class ResolveQuotaCommandTest(unittest.TestCase):
+    def _make_exec(self, path: Path, body: str = "#!/bin/sh\necho ok\n", mode: int = 0o755) -> Path:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(body, encoding="utf-8")
+        path.chmod(mode)
+        return path
+
+    def test_finds_executable_in_local_bin_even_with_minimal_path(self):
+        with tempfile.TemporaryDirectory() as home_dir:
+            home = Path(home_dir)
+            agy2 = self._make_exec(home / ".local" / "bin" / "agy2")
+            with patch.dict(os.environ, {"HOME": str(home), "PATH": "/usr/bin:/bin"}):
+                self.assertEqual(resolve_quota_command("agy2"), str(agy2))
+
+    def test_prefers_path_when_present(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            home = root / "home"
+            path_bin = root / "pathbin"
+            self._make_exec(home / ".local" / "bin" / "agy")
+            in_path = self._make_exec(path_bin / "agy")
+            with patch.dict(os.environ, {"HOME": str(home), "PATH": f"{path_bin}:/usr/bin"}):
+                self.assertEqual(resolve_quota_command("agy"), str(in_path))
+
+    def test_rejects_non_executable_missing_and_invalid_commands(self):
+        with tempfile.TemporaryDirectory() as home_dir:
+            home = Path(home_dir)
+            non_exec = self._make_exec(home / ".local" / "bin" / "agy", mode=0o644)
+            (home / ".local" / "bin" / "agy-dir").mkdir(parents=True, exist_ok=True)
+            with patch.dict(os.environ, {"HOME": str(home), "PATH": "/usr/bin:/bin"}):
+                self.assertIsNone(resolve_quota_command("agy"))
+                self.assertIsNone(resolve_quota_command("agy-dir"))
+                self.assertIsNone(resolve_quota_command("no-such-bin"))
+                self.assertIsNone(resolve_quota_command(str(non_exec)))
+                for bad in ("", "agy; rm -rf /", "agy $(x)", "a b"):
+                    self.assertIsNone(resolve_quota_command(bad))
+
+    def test_accepts_explicit_executable_path(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            exe = self._make_exec(Path(tmp) / "custom-agy")
+            self.assertEqual(resolve_quota_command(str(exe)), str(exe))
+
+
+class SubprocessRunTest(unittest.TestCase):
+    def test_resolves_fallback_binary_and_prepends_parent_dir_to_child_path(self):
+        with tempfile.TemporaryDirectory() as home_dir:
+            home = Path(home_dir)
+            local_bin = home / ".local" / "bin"
+            local_bin.mkdir(parents=True, exist_ok=True)
+            sibling = local_bin / "sibling-cli"
+            sibling.write_text("#!/bin/sh\necho \"$PATH\"\n", encoding="utf-8")
+            sibling.chmod(0o755)
+            wrapper = local_bin / "agy2"
+            wrapper.write_text("#!/bin/sh\nsibling-cli\n", encoding="utf-8")
+            wrapper.chmod(0o755)
+
+            with patch.dict(os.environ, {"HOME": str(home), "PATH": "/usr/bin:/bin"}):
+                code, out = subprocess_run(["agy2"], 5.0)
+            self.assertEqual(code, 0)
+            self.assertEqual(out.strip().split(os.pathsep)[0], str(local_bin))
+
+    def test_missing_command_raises_file_not_found(self):
+        with tempfile.TemporaryDirectory() as home_dir:
+            with patch.dict(os.environ, {"HOME": home_dir, "PATH": "/usr/bin:/bin"}):
+                with self.assertRaises(FileNotFoundError):
+                    subprocess_run(["definitely-not-installed-agy"], 5.0)
+
+
+class QuotaDiagnosticsAndConcurrencyTest(unittest.TestCase):
+    def test_records_last_error_and_clears_on_success(self):
+        now = NOW
+        logs: list[str] = []
+        mode = {"state": "missing"}
+
+        def fake_run(argv, timeout_s):
+            if mode["state"] == "missing":
+                raise FileNotFoundError(2, "No such file", argv[0])
+            if mode["state"] == "exit":
+                return 2, "secret token leaked in stdout"
+            if mode["state"] == "bad_json":
+                return 0, "not-json"
+            if mode["state"] == "timeout":
+                raise subprocess.TimeoutExpired(argv, timeout_s)
+            return 0, USAGE
+
+        reader = QuotaReader(fake_run, ttl_seconds=60.0, failure_ttl_seconds=10.0, clock=lambda: now, log=logs.append)
+        for state, expected in (
+            ("missing", "command not found"),
+            ("exit", "exit 2"),
+            ("bad_json", "invalid output"),
+            ("timeout", "timeout"),
+        ):
+            mode["state"] = state
+            self.assertIsNone(reader.read("agy", fresh=True))
+            self.assertEqual(reader.last_error("agy"), expected)
+            self.assertIn(expected, logs[-1])
+            self.assertNotIn("secret token", logs[-1])
+
+        mode["state"] = "ok"
+        snap = reader.read("agy", fresh=True)
+        self.assertIsNotNone(snap)
+        self.assertIsNone(reader.last_error("agy"))
+
+    def test_concurrent_peek_and_read_do_not_race_or_hold_lock_across_run(self):
+        in_run = threading.Barrier(2, timeout=5)
+        calls = []
+
+        def slow_run(argv, timeout_s):
+            calls.append(argv)
+            if "/usage" in argv and argv[0] == "agy2":
+                in_run.wait()
+            return 0, USAGE
+
+        reader = QuotaReader(slow_run, ttl_seconds=120.0, clock=lambda: NOW)
+        errors: list[Exception] = []
+
+        def run_read():
+            try:
+                reader.read("agy2")
+            except Exception as exc:  # pragma: no cover - surfaced by assertEqual below
+                errors.append(exc)
+
+        def run_peek():
+            try:
+                reader.peek("agy2")
+                # Also read/write a second command while agy2 is blocked inside _run.
+                self.assertIsNotNone(reader.read("agy"))
+            except Exception as exc:  # pragma: no cover - surfaced by assertEqual below
+                errors.append(exc)
+
+        t1 = threading.Thread(target=run_read)
+        t2 = threading.Thread(target=run_peek)
+        t1.start()
+        t2.start()
+        t1.join(timeout=5)
+        t2.join(timeout=5)
+        self.assertEqual(errors, [])
+        self.assertIsNotNone(reader.peek("agy2"))
