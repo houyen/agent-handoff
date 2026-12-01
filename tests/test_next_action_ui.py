@@ -1,0 +1,373 @@
+import shutil
+import subprocess
+import unittest
+
+from test_kanban_round2_ui import DOM, extract
+
+
+@unittest.skipUnless(shutil.which("node"), "node is not installed")
+class NextActionUiTest(unittest.TestCase):
+    def run_node(self, source, assertions):
+        result = subprocess.run(
+            ["node", "-"],
+            input=DOM + extract("function h(tag", "// Reading window.localStorage") + source + assertions,
+            capture_output=True, text=True, timeout=30,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_next_action_uses_latest_attempt_and_first_matching_priority(self):
+        source = extract("function renderDetail", "function nullNode")
+        self.run_node(source, r"""
+const step = (n, attempt, extras = {}) => ({
+  position: n, title: 'Step title ' + n, role: 'implementer', step_id: 'S-' + n,
+  intent: attempt ? { attempts: [{ state: 'failed' }, attempt] } : null,
+  ...extras,
+});
+const sent = (state) => ({ state, target: { expect: { agent: 'codex' } } });
+const done = step(1, sent('succeeded'));
+const waiting = step(2, null, { role: 'user' });
+const finishedUser = { ...waiting, done: { note: 'done' } };
+const running = step(3, sent('running'));
+const failed = step(4, sent('failed'));
+const stopped = step(5, { ...sent('running'), stalled: {} });
+const reconcile = step(6, { ...sent('unknown_sent'), primary_action: 'reconcile' });
+const asking = step(7, { ...sent('running'), stalled: {},
+  messages: [{ type: 'escalation', message_id: 'M-7' }] });
+const next = (steps) => nextAction({ steps });
+for (const [steps, text, kind, stepId = null, messageId = null] of [
+  [[done, waiting, running, failed, stopped, reconcile, asking], 'Step 7: the agent is asking you', 'answer', 'S-7', 'M-7'],
+  [[step(1, { ...sent('running'), messages: [{ type: 'question', message_id: 'M-1' }] })],
+    'Step 1: the agent is asking you', 'answer', 'S-1', 'M-1'],
+  [[done, waiting, running, failed, stopped, reconcile], 'Step 5: the agent stopped', 'show', 'S-5'],
+  [[done, waiting, running, failed, reconcile], 'Step 6: check before sending again', 'show', 'S-6'],
+  [[done, waiting, running, failed], 'Step 4 failed', 'retry', 'S-4'],
+  [[step(1, sent('cancelled'))], 'Step 1 failed', 'retry', 'S-1'],
+  [[done, waiting, running], 'Step 2 is yours: Step title 2', 'done', 'S-2'],
+  [[running, waiting], 'Step 3 is running (codex)', null, 'S-3'],
+  [[step(1, sent('queued'))], 'Step 1 is running (codex)', null, 'S-1'],
+  [[step(1, sent('claimed'))], 'Step 1 is running (codex)', null, 'S-1'],
+  [[step(1, sent('accepted'))], 'Step 1 is running (codex)', null, 'S-1'],
+  [[done, step(2), step(3)], 'Next: step 2, Step title 2', 'send', 'S-2'],
+  [[done, finishedUser], 'All steps done', null],
+  [[], 'Add a step to start', 'add'],
+]) assert.deepEqual(next(steps), { text, kind, stepId, messageId });
+""")
+
+    def test_drawer_actions_jump_and_send_shortcuts_prepare_the_form(self):
+        source = (
+            extract("function renderDetail", "function renderStalled")
+            + extract("function renderMessages", "async function replyToMessage")
+            + extract("function targetUnavailable(item)", "function renderComments(")
+            + extract("function syncSelectTitle", "$('repo').addEventListener")
+        )
+        self.run_node(source, r"""
+const originalCreate = document.createElement;
+document.createElement = (tag) => {
+  const element = originalCreate(tag);
+  if (['input', 'textarea', 'select'].includes(tag)) element.value = '';
+  return element;
+};
+Element.prototype.scrollIntoView = function () { this.scrolled = true; };
+const panel = $('detail-content');
+panel.contains = (node) => Boolean(find(panel, (item) => item === node));
+elements.get = function (id) {
+  return find(panel, (node) => node.attrs?.id === id) || Map.prototype.get.call(this, id);
+};
+const drafts = new Map();
+const selections = new Map();
+const targets = [{ kind: 'profile', session_ref: 'codex', label: 'Codex' }];
+const read = () => '';
+const calls = [];
+const api = (...args) => calls.push(args);
+const resends = [];
+const resend = (...args) => resends.push(args);
+const actionId = () => 'event-1';
+const pending = new Map();
+const currentId = 'T-1';
+const live = () => {}, loadDetail = () => {}, refreshBoard = () => {};
+const statusLabel = () => null, statusIcon = () => null, repoChip = () => null;
+const taskStatus = () => null, attemptStatus = () => ['waiting', 'Waiting'];
+const reasonList = () => null, renderComments = () => null, renderArtifact = () => null;
+const renderAddStep = () => h('input', { id: 'add-step-title' });
+const step = (position, role, attempt) => ({
+  position, role, title: 'Task ' + position, step_id: 'S-' + position,
+  intent: attempt ? { attempts: [attempt] } : null,
+});
+const draw = (...steps) => renderDetail({
+  task: { task_id: 'T-1', title: 'Task', reasons: ['An issue'] },
+  steps, artifacts: [{ artifact_id: 'A-1', kind: 'diff', name: 'build.diff', latest_version: 1 }], comments: [],
+}, { available: true }, '');
+const button = (node, label) => find(node, (item) => item.tagName === 'button' && item.textContent === label);
+const block = (position) => find(panel, (node) => node.tagName === 'li' && node.textContent.startsWith(position + '.'));
+const next = () => panel.children[0];
+const failedStep = step(3, 'verifier', { state: 'failed', can_resend: true });
+failedStep.intent.intent_key = 'I-3';
+draw(step(1, 'implementer'), step(2, 'implementer'), failedStep, step(4, 'user'));
+assert.match(next().textContent, /Step 3 failed/);
+assert.match(panel.children[1].textContent, /Needs your attention/);
+assert.ok(button(block(1), 'Send step 1'));
+assert.equal(button(block(2), 'Send step 2'), undefined);
+assert.ok(button(block(3), 'Send again'));
+assert.ok(button(block(3), 'Change instructions'));
+assert.equal(button(block(4), 'Send step 4'), undefined);
+
+// Send again keeps its one-click meaning: resend the last instructions, from the step or the Next line.
+button(block(3), 'Send again').listeners.click();
+button(next(), 'Send again').listeners.click();
+assert.deepEqual(resends.map((args) => args.slice(0, 2)), [['I-3', false], ['I-3', false]]);
+
+const target = $('decision-target');
+target.value = '0';
+target.listeners.change();
+const input = find($('decision'), (node) => node.attrs?.type === 'checkbox');
+for (const shortcut of [button(block(3), 'Change instructions')]) {
+  shortcut.listeners.click();
+  assert.equal($('decision-step').value, 'S-3');
+  assert.equal($('decision-isolation').value, 'none');
+  assert.equal(input.checked, true);
+  assert.equal(selections.get('T-1').step, 'S-3');
+  assert.equal(document.activeElement, $('decision-text'));
+  assert.equal($('decision').scrolled, true);
+}
+button(block(1), 'Send step 1').listeners.click();
+assert.equal($('decision-step').value, 'S-1');
+assert.equal($('decision-isolation').value, 'head');
+assert.equal(input.checked, false);
+assert.deepEqual(calls, []);
+
+draw(step(1, 'implementer', { state: 'running', messages: [{ type: 'question', message_id: 'M-1' }] }));
+button(next(), 'Answer').listeners.click();
+assert.equal(document.activeElement.tagName, 'textarea');
+assert.ok(byClass(document.activeElement, 'message-reply-input'));
+assert.equal(document.activeElement.scrolled, true);
+
+draw(step(1, 'implementer', { state: 'unknown_sent', primary_action: 'reconcile' }));
+button(next(), 'Show').listeners.click();
+assert.equal(block(1).scrolled, true);
+assert.equal(button(block(1), 'Send anyway').attrs.disabled, 'true');
+
+draw();
+button(next(), 'Add step').listeners.click();
+assert.equal(document.activeElement, $('add-step-title'));
+
+draw(step(1, 'implementer'));
+button(next(), 'Send step 1').listeners.click();
+assert.equal(document.activeElement, $('decision-text'));
+assert.deepEqual(calls, []);
+
+draw(step(1, 'user'));
+const markDone = button(next(), 'Mark done');
+markDone.listeners.click();
+markDone.listeners.click();
+assert.equal(calls.length, 1);
+assert.equal(calls[0][0], '/api/tasks/T-1/steps/S-1/done');
+""")
+
+    def test_options_summary_is_live_and_disclosure_state_is_per_card(self):
+        self.run_node(
+            extract("function targetUnavailable(item)", "function renderComments(")
+            + extract("function syncSelectTitle", "$('repo').addEventListener"),
+            r"""
+const originalCreate = document.createElement;
+document.createElement = (tag) => {
+  const element = originalCreate(tag);
+  if (['input', 'textarea', 'select'].includes(tag)) element.value = '';
+  if (tag === 'details') element.open = false;
+  return element;
+};
+const drafts = new Map(), selections = new Map();
+const read = () => '';
+const targets = [
+  { kind: 'profile', session_ref: 'agy', label: 'Antigravity', tiers: true, paused: true, name: 'agy' },
+  { kind: 'profile', session_ref: 'pool:antigravity', label: 'antigravity · best account', tiers: true, members: ['agy'] },
+  { kind: 'terminal', session_ref: 'term_1', label: 'Terminal', agent: 'codex', worktree_label: 'repo' },
+  { kind: 'profile', session_ref: 'codex', label: 'Codex' },
+];
+const data = {
+  task: { task_id: 'T-1' },
+  steps: [{ step_id: 'S-1', position: 1, role: 'implementer' }, { step_id: 'S-2', position: 2, role: 'verifier' }],
+  artifacts: [
+    { artifact_id: 'A-1', name: 'plan.md', kind: 'plan', latest_version: 1 },
+    { artifact_id: 'A-2', name: 'changes.diff', kind: 'diff', latest_version: 1 },
+  ],
+};
+const draw = (task = data.task) => renderDecision({ ...data, task }, { available: true });
+let decision = draw();
+const field = (name) => find(decision, (node) => node.attrs?.id === 'decision-' + name);
+const options = () => find(decision, (node) => node.tagName === 'details');
+const summary = () => options().children[0].textContent;
+const choose = (name, value) => {
+  const node = field(name);
+  node.value = value;
+  node.listeners.change();
+};
+assert.equal(options().open, false);
+assert.match(summary(), /^Options.*no target.*1 files/i);
+choose('step', 'S-1');
+choose('target', '0');
+assert.match(summary(), /Antigravity · own copy of last commit · model Auto · 1 files/);
+assert.ok(find(options(), (node) => node.textContent === 'Lift pause on agy'));
+assert.ok(find(options(), (node) => node.textContent.startsWith('Quota not readable') && node.tagName === 'p'));
+for (const [isolation, label] of [
+  ['working_tree', 'own copy with uncommitted edits'], ['none', 'edits your folder'], ['head', 'own copy of last commit'],
+]) {
+  choose('isolation', isolation);
+  assert.ok(summary().includes(label));
+}
+for (const [tier, label] of [['strong', 'Strongest'], ['balanced', 'Balanced'], ['fast', 'Fastest'], ['auto', 'Auto']]) {
+  choose('tier', tier);
+  assert.ok(summary().includes('model ' + label));
+}
+choose('step', 'S-2');
+choose('target', '1');
+assert.match(summary(), /antigravity pool · edits your folder · model Auto · 2 files/);
+choose('target', '2');
+assert.match(summary(), /Terminal · 2 files$/);
+const checkbox = (name) => find(options(), (node) => node.tagName === 'label' && node.textContent.includes(name)).children[0];
+for (const name of ['plan.md', 'changes.diff']) {
+  const box = checkbox(name);
+  box.checked = false;
+  box.listeners.change();
+}
+assert.match(summary(), /Terminal · no files$/);
+choose('target', '3');
+assert.match(summary(), /Codex · edits your folder · no files$/);
+options().open = true;
+options().listeners.toggle();
+decision = draw();
+assert.equal(options().open, true);
+decision = draw({ task_id: 'T-2' });
+assert.equal(options().open, false);
+decision = draw();
+options().open = false;
+options().listeners.toggle();
+decision = draw();
+assert.equal(options().open, false);
+""",
+        )
+
+    def test_board_refresh_reloads_changed_drawer_and_defers_while_busy(self):
+        source = (
+            extract("async function api", "function savedFilters")
+            + extract("async function refreshBoard", "function findCard")
+            + extract("// Open drawer refresh", "function closeDetail")
+        )
+        self.run_node(source, r"""
+let currentId = null, openerId = null, signedOut = false, boardSequence = 0, detailSequence = 0;
+let targets = [];
+const token = 'test-token';
+const live = (message) => { throw new Error(message); };
+const filters = { repo: '', needs: false, q: '' };
+const columns = [['ready', 'Ready', 'waiting']];
+const syncSelectTitle = () => {};
+const findCard = () => null;
+const cardButton = () => h('button');
+const dialog = $('detail');
+dialog.showModal = () => { dialog.open = true; };
+const panel = $('detail-content');
+panel.contains = (node) => Boolean(find(panel, (item) => item === node));
+document.activeElement = $('detail-close');
+const originalCreate = document.createElement;
+document.createElement = (tag) => {
+  const element = originalCreate(tag);
+  if (tag === 'input') element.type = 'text';
+  return element;
+};
+let detailLoads = 0, rendered = 0;
+const renderDetail = () => { rendered++; };
+let card = {
+  task_id: 'T-1', status: 'ready', reasons: [], step_states: ['waiting'], active_label: null,
+  revision: 1, updated_at: '2026-12-01T00:00:00Z',
+};
+let pause = null;
+let hiddenByFilter = false;
+let onDetailStart;
+const response = (result) => ({ ok: true, json: async () => ({ ok: true, result }) });
+const fetch = async (path) => {
+  if (path.startsWith('/api/board')) {
+    const visible = !hiddenByFilter || path === '/api/board';
+    return response({ counts: { ready: Number(visible), needs_user: 0 }, repos: [],
+      columns: { ready: visible ? [card] : [] } });
+  }
+  if (path === '/api/targets') return response({ targets: [] });
+  if (path === '/api/tasks/T-1') {
+    detailLoads++;
+    onDetailStart?.();
+    if (pause) await pause;
+    return response({});
+  }
+  if (path === '/api/attempts/AT-1/reply') {
+    await pause;
+    return response({});
+  }
+  throw new Error('Unexpected request ' + path);
+};
+async function test() {
+  await openDetail('T-1', 'Task');
+  await refreshBoard();
+  await refreshBoard();
+  assert.equal(detailLoads, 1);
+  for (const patch of [
+    { active_label: 'Sending' }, { reasons: ['agent question'] }, { step_states: ['attention'] },
+    { status: 'needs_user' }, { updated_at: '2026-12-01T00:00:05Z' }, { revision: 2 },
+  ]) {
+    const before = detailLoads;
+    card = { ...card, ...patch };
+    await refreshBoard();
+    await refreshBoard();
+    assert.equal(detailLoads, before + 1);
+  }
+  for (const field of [h('textarea'), h('input', { type: 'text' }), h('select')]) {
+    panel.append(field);
+    field.focus();
+    card = { ...card, revision: card.revision + 1 };
+    const before = detailLoads;
+    await refreshBoard();
+    await refreshBoard();
+    assert.equal(detailLoads, before);
+    $('detail-close').focus();
+    await refreshBoard();
+    assert.equal(detailLoads, before + 1);
+  }
+
+  // A board change while a drawer request is pending is kept until that request settles.
+  let release;
+  pause = new Promise((resolve) => { release = resolve; });
+  const loading = api('/api/attempts/AT-1/reply', { method: 'POST' });
+  const before = detailLoads;
+  card = { ...card, revision: card.revision + 1 };
+  await refreshBoard();
+  assert.equal(detailLoads, before);
+  release();
+  await loading;
+  pause = null;
+  await refreshBoard();
+  assert.equal(detailLoads, before + 1);
+
+  // If editing begins after a refresh starts, its response must wait for the next poll too.
+  const editing = h('textarea');
+  panel.append(editing);
+  pause = new Promise((resolve) => { release = resolve; });
+  const started = new Promise((resolve) => { onDetailStart = resolve; });
+  card = { ...card, revision: card.revision + 1 };
+  const updating = refreshBoard();
+  await started;
+  assert.equal(detailLoads, before + 2);
+  editing.focus();
+  const previousRender = rendered;
+  release();
+  await updating;
+  assert.equal(rendered, previousRender);
+  pause = null;
+  $('detail-close').focus();
+  await refreshBoard();
+  assert.equal(rendered, previousRender + 1);
+
+  filters.needs = true;
+  hiddenByFilter = true;
+  card = { ...card, revision: card.revision + 1 };
+  await refreshBoard();
+  assert.equal(rendered, previousRender + 2);
+}
+test().catch((error) => { console.error(error); process.exitCode = 1; });
+""")

@@ -18,6 +18,7 @@ class ArtifactTextPreviewUiTest(unittest.TestCase):
         self.run_node(
             extract("function h(tag", "// Reading window.localStorage")
             + extract("async function api", "function savedFilters")
+            + extract("// Open drawer refresh", "// End Open drawer refresh")
             + extract("function renderArtifact", "// A target is a live terminal")
             + r"""
 const token = 'test-token';

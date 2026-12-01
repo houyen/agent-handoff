@@ -142,7 +142,7 @@ assert.equal(actions.children[0].textContent, 'Stop waiting and cancel this atte
 
     def test_drawer_loading_backdrop_escape_and_focus_return(self):
         self.run_node(
-            extract("async function openDetail", "async function loadDetail")
+            extract("// Open drawer refresh", "async function loadDetail")
             + extract("function closeDetail", "function renderDetail"), r"""
 let currentId = null, openerId = null;
 const card = new Element('button');
@@ -184,13 +184,14 @@ assert.equal(detail.open, false);
     def test_search_shortcut_and_true_empty_board_with_filters(self):
         self.run_node(
             extract("const columns =", "const statusIcons")
-            + extract("function syncSelectTitle", "function findCard"), r"""
+            + extract("function syncSelectTitle", "function findCard")
+            + extract("// Open drawer refresh", "// End Open drawer refresh"), r"""
 const calls = [];
 const filters = { repo: '', needs: false, q: 'match' };
 const saveFilters = () => {};
 const setNeedsFilter = () => {};
 const signedOut = false;
-let boardSequence = 0;
+let boardSequence = 0, currentId = null;
 let hasCards = true;
 async function api(path) {
   calls.push(path);

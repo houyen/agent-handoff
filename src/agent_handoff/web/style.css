@@ -602,12 +602,22 @@ button, input, select, textarea {
 .detail-content > .attention-summary + section { border-top: 0; padding-top: 0; }
 .detail-content section > * + * { margin-top: var(--space-3); }
 
-.attention-summary, .decision {
+.drawer-next, .attention-summary, .decision {
   padding: var(--space-4);
   border: 1px solid var(--border);
   border-radius: var(--radius-panel);
   background: var(--bg);
 }
+
+.drawer-next {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2) var(--space-4);
+}
+
+.drawer-next p { font-weight: 600; }
 
 .attention-summary {
   border-color: var(--attention-border);
@@ -790,13 +800,29 @@ button, input, select, textarea {
   font-size: 13px;
 }
 
-.composer, .decision-fields, .field, .card-form {
+.composer, .decision-fields, .decision-option-fields, .field, .card-form {
   display: grid;
   gap: var(--space-3);
   min-width: 0;
 }
 
-.composer > :empty { display: none; }
+.composer > :empty, .decision-option-fields > :empty { display: none; }
+.decision-options {
+  padding: var(--space-2) var(--space-3);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-control);
+  background: var(--surface);
+}
+.decision-options summary {
+  list-style-position: inside;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+  cursor: pointer;
+  font-weight: 600;
+}
+.decision-options-text { color: var(--muted); font-weight: 400; }
+.decision-option-fields { margin-top: var(--space-3); }
 .decision-fields { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 .field { gap: var(--space-1); }
 

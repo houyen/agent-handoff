@@ -81,6 +81,9 @@ function actionId(key, payload) {
   return id;
 }
 async function api(path, { quiet = false, ...options } = {}) {
+  const drawer = /^\/api\/(?:tasks\/|attempts\/|intents\/|artifacts\/|agents\/|targets$)/.test(path)
+    ? drawerRefresh : null;
+  if (drawer) drawer.requests++;
   try {
     const headers = { 'X-Agent-Handoff-Token': token };
     if (options.body) headers['Content-Type'] = 'application/json';
@@ -107,6 +110,8 @@ async function api(path, { quiet = false, ...options } = {}) {
   } catch (error) {
     if (!quiet) live(`${options.method === 'POST' ? 'Could not save' : 'Could not load'}: ${error.message}`, { persistent: true });
     throw error;
+  } finally {
+    if (drawer) drawer.requests--;
   }
 }
 function savedFilters() {
@@ -150,9 +155,11 @@ async function refreshBoard() {
     const data = await api(`/api/board?${query}`);
     if (sequence !== boardSequence) return;
     const noMatches = Object.values(data.counts).every((count) => count === 0);
-    // Board counts respect the filters. Check the unfiltered counts before showing the first-card prompt.
-    const totals = noMatches && query.size ? (await api('/api/board')).counts : data.counts;
+    // A filter can hide the open card when its status or reasons change.
+    const unfiltered = query.size && (noMatches || (currentId && !boardEntry(data, currentId)))
+      ? await api('/api/board') : data;
     if (sequence !== boardSequence) return;
+    const totals = noMatches ? unfiltered.counts : data.counts;
     const emptyBoard = Object.values(totals).every((count) => count === 0);
     const nowMs = Date.now();
     const active = document.activeElement;
@@ -184,6 +191,7 @@ async function refreshBoard() {
     if (focusedCard) findCard(focusedCard)?.focus({ preventScroll: true });
     if (active?.id === 'new-card-empty') $(emptyBoard ? 'new-card-empty' : 'new-card-open').focus({ preventScroll: true });
     window.scrollTo(scrollX, scrollY);
+    await refreshOpenDetail(boardEntry(unfiltered, currentId));
   } catch { /* The request reports its own error. */ }
 }
 function findCard(id) { return [...$('board').querySelectorAll('button[data-task-id]')].find((button) => button.dataset.taskId === id); }
@@ -277,9 +285,40 @@ function cardButton(card, column, nowMs) {
   button.dataset.taskId = card.task_id;
   return button;
 }
+// Open drawer refresh
+let drawerRefresh = null;
+
+function boardEntry(data, id) {
+  return id ? Object.values(data.columns).flat().find((card) => card.task_id === id) : undefined;
+}
+
+function drawerBusy(drawer) {
+  if (drawer.loading || drawer.requests) return true;
+  const active = document.activeElement;
+  if (!active || !$('detail-content').contains(active)) return false;
+  const tag = active.tagName.toLowerCase();
+  return tag === 'textarea' || tag === 'select' || (tag === 'input' && active.type === 'text');
+}
+
+async function refreshOpenDetail(card) {
+  const drawer = drawerRefresh;
+  if (!drawer || drawer.id !== currentId) return;
+  if (card) {
+    const fingerprint = JSON.stringify([card.status, card.reasons, card.step_states, card.active_label, card.revision, card.updated_at]);
+    if (drawer.fingerprint !== null && drawer.fingerprint !== fingerprint) drawer.due = true;
+    drawer.fingerprint = fingerprint;
+  }
+  if (drawer.due && !drawerBusy(drawer)) {
+    drawer.due = false;
+    await loadDetail(drawer.id, '', drawer);
+  }
+}
+// End Open drawer refresh
+
 async function openDetail(id, title, returnFocus = null) {
   openerId = returnFocus || id;
   currentId = id;
+  drawerRefresh = { id, fingerprint: null, due: false, loading: false, requests: 0 };
   if (!returnFocus) findCard(id)?.setAttribute('aria-expanded', 'true');
   $('detail-title').textContent = title;
   $('detail-title').title = title;
@@ -295,26 +334,39 @@ async function openDetail(id, title, returnFocus = null) {
   $('detail').showModal();
   await loadDetail(id);
 }
-async function loadDetail(id, banner = '') {
-  if (!id) return;
+async function loadDetail(id, banner = '', background = null) {
+  if (!id || currentId !== id) return;
   const sequence = ++detailSequence;
+  const drawer = drawerRefresh;
+  if (drawer) drawer.loading = true;
   try {
     const [data, targetData] = await Promise.all([api(`/api/tasks/${encodeURIComponent(id)}`), api('/api/targets')]);
     if (currentId !== id || sequence !== detailSequence) return;
+    if (drawer) drawer.loading = false;
+    if (background && drawerBusy(background)) {
+      background.due = true;
+      return;
+    }
     targets = targetData.targets || [];
     renderDetail(data, targetData, banner);
   } catch {
-    if (currentId === id && sequence === detailSequence && $('decision-jump').hidden) {
+    if (currentId !== id || sequence !== detailSequence) return;
+    if (background) {
+      background.due = true;
+    } else if ($('decision-jump').hidden) {
       $('detail-content').replaceChildren(h('div', { className: 'actions' },
         h('button', { type: 'button', className: 'secondary', text: 'Retry', onclick: () => {
           $('detail-live').textContent = '';
           loadDetail(id);
         } })));
     }
+  } finally {
+    if (drawer && sequence === detailSequence) drawer.loading = false;
   }
 }
 function closeDetail() {
   currentId = null;
+  drawerRefresh = null;
   $('detail').close();
   const card = typeof openerId === 'string' ? findCard(openerId) : null;
   card?.setAttribute('aria-expanded', 'false');
@@ -352,8 +404,19 @@ function renderDetail(data, targetData, banner) {
   if (repo) $('detail-meta').append(repo);
   const attention = task.reasons?.length ? h('section', { className: 'attention-summary' },
     h('h3', {}, statusIcon('attention'), 'Needs your attention'), reasonList(task.reasons)) : null;
+  let selectStep;
+  const decision = renderDecision(data, targetData, (select) => { selectStep = select; });
+  const chooseStep = (stepId) => {
+    selectStep(stepId);
+    focusDrawerField('decision-text', 'decision');
+  };
+  const next = renderNextAction(nextAction(data), steps, chooseStep);
+  const due = steps.map(stepProgress).find(({ done }) => !done);
   const stepSection = h('section', {}, h('h3', { text: 'Steps' }), steps.length
-    ? h('ol', { className: 'timeline', role: 'list' }, steps.map(renderStep)) : h('p', { className: 'empty', text: 'No steps yet' }),
+    ? h('ol', { className: 'timeline', role: 'list' }, steps.map((step) => {
+      const label = renderStepSendLabel(step, due);
+      return renderStep(step, label ? () => chooseStep(step.step_id) : null, label);
+    })) : h('p', { className: 'empty', text: 'No steps yet' }),
     renderAddStep(task.task_id));
   const historyGroups = steps.filter((step) => step.intent?.attempts?.length).map((step) =>
     h('div', { className: 'history-group' }, h('h4', { text: step.title }),
@@ -364,10 +427,9 @@ function renderDetail(data, targetData, banner) {
     historyGroups.length ? historyGroups : h('p', { className: 'empty', text: 'No attempts yet' }));
   const artifactSection = h('section', {}, h('h3', { text: 'Artifacts' }),
     artifacts.length ? artifacts.map(renderArtifact) : h('p', { className: 'empty', text: 'No artifacts yet' }));
-  const decision = renderDecision(data, targetData);
   const commentSection = renderComments(task.task_id, comments);
   const restoreFocus = panel.contains(active);
-  panel.replaceChildren(...[banner ? h('p', { className: 'alert', role: 'alert', text: banner }) : null,
+  panel.replaceChildren(...[next, banner ? h('p', { className: 'alert', role: 'alert', text: banner }) : null,
     attention, stepSection, decision, artifactSection, commentSection, history].filter(Boolean));
   $('decision-jump').hidden = false;
   if (restoreFocus || (active === document.body && $('detail').open)) {
@@ -375,8 +437,88 @@ function renderDetail(data, targetData, banner) {
     (replacement && !replacement.disabled ? replacement : $('decision-jump')).focus({ preventScroll: true });
   }
 }
+// Next action derivation
+function stepProgress(step) {
+  const attempt = step.intent?.attempts?.at(-1);
+  const checks = attempt?.checks || [];
+  const done = step.role === 'user' ? Boolean(step.done)
+    : attempt?.state === 'succeeded' && !checks.some((check) => ['failed', 'pending'].includes(check.status));
+  const running = ['queued', 'claimed', 'accepted', 'running'].includes(attempt?.state)
+    || (attempt?.state === 'succeeded' && checks.some((check) => check.status === 'pending'));
+  const message = attempt?.messages?.find((item) => item.type === 'question' || item.type === 'escalation');
+  return { step, attempt, done, running, message };
+}
+
+function failedAttempt(attempt) {
+  return ['failed', 'cancelled'].includes(attempt?.state);
+}
+
+function nextAction(data) {
+  const result = (text, kind = null, step = null, messageId = null) =>
+    ({ text, kind, stepId: step?.step_id ?? null, messageId });
+  const steps = data.steps.map(stepProgress);
+  if (!steps.length) return result('Add a step to start', 'add');
+  const asking = steps.find(({ message }) => message);
+  if (asking) return result(`Step ${asking.step.position}: the agent is asking you`, 'answer', asking.step, asking.message.message_id);
+  const stopped = steps.find(({ attempt }) => attempt?.stalled || attempt?.primary_action === 'reconcile');
+  if (stopped) return result(`Step ${stopped.step.position}: ${stopped.attempt.stalled ? 'the agent stopped' : 'check before sending again'}`, 'show', stopped.step);
+  const failed = steps.find(({ step, attempt }) => step.role !== 'user' && failedAttempt(attempt));
+  if (failed) return result(`Step ${failed.step.position} failed`, 'retry', failed.step);
+  const due = steps.find(({ done }) => !done);
+  if (due?.step.role === 'user') return result(`Step ${due.step.position} is yours: ${due.step.title}`, 'done', due.step);
+  const active = steps.find(({ running }) => running);
+  if (active) {
+    const { step, attempt } = active;
+    const ref = attempt.target?.session_ref || '';
+    const agent = attempt.target?.expect?.agent || attempt.model_choice?.profile
+      || (ref.startsWith('pool:') ? `${ref.slice(5)} pool` : ref.split('@')[0]) || 'agent';
+    return result(`Step ${step.position} is running (${agent})`, null, step);
+  }
+  return due ? result(`Next: step ${due.step.position}, ${due.step.title}`, 'send', due.step) : result('All steps done');
+}
+// End Next action derivation
+
+// Drawer action shortcuts
+function focusDrawerField(fieldId, sectionId = fieldId) {
+  $(sectionId)?.scrollIntoView({ block: 'start' });
+  $(fieldId)?.focus({ preventScroll: true });
+}
+
+function renderNextAction(action, steps, chooseStep) {
+  const labels = {
+    answer: 'Answer', show: 'Show', retry: 'Send again', done: 'Mark done', add: 'Add step',
+    send: `Send step ${steps.find((step) => step.step_id === action.stepId)?.position}`,
+  };
+  const handlers = {
+    answer: () => focusDrawerField(`reply-${action.messageId}`),
+    show: () => $(`step-${action.stepId}`)?.scrollIntoView({ block: 'start' }),
+    // Same as the step's own Send again: resend the last instructions when the board allows it.
+    retry: () => {
+      const step = steps.find((item) => item.step_id === action.stepId);
+      if (step?.intent?.attempts?.at(-1)?.can_resend) resend(step.intent.intent_key, false, button);
+      else chooseStep(action.stepId);
+    },
+    done: () => completeUserStep(action.stepId, $(`mark-done-${action.stepId}`)),
+    send: () => chooseStep(action.stepId),
+    add: () => focusDrawerField('add-step-title'),
+  };
+  const button = action.kind ? h('button', { id: 'drawer-next-action', type: 'button', className: 'secondary',
+    text: labels[action.kind], onclick: handlers[action.kind] }) : null;
+  return h('div', { className: 'drawer-next' }, h('p', { text: action.text }), button);
+}
+
+function renderStepSendLabel(step, due) {
+  if (step.role === 'user') return null;
+  if (failedAttempt(step.intent?.attempts?.at(-1))) return 'Change instructions';
+  if (due?.step === step && !due.running && due.attempt?.state !== 'unknown_sent' && due.attempt?.primary_action !== 'reconcile') {
+    return `Send step ${step.position}`;
+  }
+  return null;
+}
+// End Drawer action shortcuts
+
 function nullNode() { return document.createTextNode(''); }
-function renderStep(step) {
+function renderStep(step, chooseStep, sendLabel) {
   const attempts = step.intent?.attempts || [];
   const latest = attempts[attempts.length - 1];
   const status = step.role === 'user' ? (step.done ? ['done', 'Done'] : ['attention', 'Waiting for you']) : attemptStatus(latest);
@@ -399,7 +541,7 @@ function renderStep(step) {
       if (step.done.note) details.push(step.done.note);
       if (details.length) children.push(h('p', { className: 'note user-step-done-note', text: details.join(' · ') }));
     } else {
-      const button = h('button', { type: 'button', className: 'secondary', text: 'Mark done',
+      const button = h('button', { id: `mark-done-${step.step_id}`, type: 'button', className: 'secondary', text: 'Mark done',
         onclick: () => completeUserStep(step.step_id, button) });
       children.push(h('div', { className: 'actions' }, button));
     }
@@ -432,9 +574,14 @@ function renderStep(step) {
       choice ? h('span', { className: 'note', text: choice }) : null));
     if (latest.session) children.push(renderSession(latest));
     if (latest.worktree) children.push(renderWorktree(latest));
-    if (latest.can_resend) children.push(h('button', { type: 'button', text: 'Send again', onclick: (event) => resend(step.intent.intent_key, false, event.currentTarget) }));
   }
-  return h('li', { className: 'step' }, statusIcon(status[0], 'timeline-node'), h('div', { className: 'step-content' }, children));
+  const resendButton = latest?.can_resend
+    ? h('button', { type: 'button', text: 'Send again', onclick: () => resend(step.intent.intent_key, false, resendButton) })
+    : null;
+  if (resendButton || sendLabel) children.push(h('div', { className: 'actions' }, resendButton,
+    sendLabel ? h('button', { type: 'button', className: 'secondary', text: sendLabel, onclick: chooseStep }) : null));
+  return h('li', { id: `step-${step.step_id}`, className: 'step' }, statusIcon(status[0], 'timeline-node'),
+    h('div', { className: 'step-content' }, children));
 }
 async function completeUserStep(stepId, button) {
   if (button.disabled) return;
@@ -619,6 +766,7 @@ function renderMessages(attempt) {
     const isEscalation = msg.type === 'escalation';
     const label = isEscalation ? 'Escalation' : 'Question';
     const textarea = h('textarea', {
+      id: `reply-${msg.message_id}`,
       className: 'message-reply-input',
       rows: 3,
       placeholder: isEscalation ? 'Reply to resume or guide the agent…' : 'Write your answer to the agent…',
@@ -813,7 +961,25 @@ function renderPaused(items, chosen) {
     return h('div', { className: 'actions' }, h('span', { className: 'note', text: `${item.name}: ${item.note || 'paused'}` }), button);
   }));
 }
-function renderDecision(data, targetData) {
+// Decision options summary
+function decisionOptionsText(chosen, isolation, tier, inputCount) {
+  const worktrees = {
+    head: 'own copy of last commit',
+    working_tree: 'own copy with uncommitted edits',
+    none: 'edits your folder',
+  };
+  const models = { auto: 'Auto', strong: 'Strongest', balanced: 'Balanced', fast: 'Fastest' };
+  const label = chosen?.session_ref?.startsWith('pool:') ? `${chosen.session_ref.slice(5)} pool` : chosen?.label;
+  return [
+    label || 'No target',
+    isolation ? worktrees[isolation] : null,
+    tier ? `model ${models[tier]}` : null,
+    inputCount ? `${inputCount} files` : 'no files',
+  ].filter(Boolean).join(' · ');
+}
+// End Decision options summary
+
+function renderDecision(data, targetData, registerStepSelection = () => {}) {
   const id = data.task.task_id;
   const draftKey = `agent-handoff-draft:${id}`;
   const textarea = h('textarea', { id: 'decision-text', value: drafts.get(id) ?? read('sessionStorage', draftKey) });
@@ -849,12 +1015,24 @@ function renderDecision(data, targetData) {
         box.addEventListener('change', () => {
           const current = selections.get(id) || {};
           selections.set(id, { ...current, inputs: { ...(current.inputs || {}), [artifact.artifact_id]: box.checked } });
+          syncOptions();
         });
         inputBoxes.push({ artifact, box });
         return h('label', { className: 'checkbox decision-input-item' }, box,
           h('span', { text: `${artifact.name} · ${artifact.kind} · v${artifact.latest_version}` }));
       }))
     : null;
+  const optionsText = h('span', { className: 'decision-options-text' });
+  const options = h('details', { className: 'decision-options' },
+    h('summary', {}, h('span', { text: 'Options' }), ' · ', optionsText),
+    h('div', { className: 'decision-option-fields' }, isolationRow, tierRow, inputsRow, pauseBox, quotaBox));
+  options.open = Boolean(selections.get(id)?.optionsOpen);
+  options.addEventListener('toggle', () => remember({ optionsOpen: options.open }));
+  const syncOptions = () => {
+    optionsText.textContent = decisionOptionsText(selectedTarget(),
+      isolationRow.hidden ? null : isolation.value, tierRow.hidden ? null : tier.value,
+      inputBoxes.filter(({ box }) => box.checked).length);
+  };
   const save = h('button', { type: 'button', text: 'Save only' });
   const send = h('button', { type: 'button', className: 'primary', text: 'Save and send', disabled: true });
   const userStepNote = h('p', { className: 'note', hidden: true, text: 'Save only records this decision and marks the user step done.' });
@@ -882,32 +1060,43 @@ function renderDecision(data, targetData) {
         : defaultInputChecked(entry.artifact, role, hasBoardDiff);
     }
   };
-  step.addEventListener('change', () => {
+  // Apply the same defaults for the step picker and the drawer shortcuts.
+  const syncStep = () => {
     isolation.value = defaultFor();
     remember({ step: step.value, isolation: isolation.value });
     syncSelectTitle(step);
     syncSelectTitle(isolation);
     syncInputs();
+    syncOptions();
     update();
+  };
+  step.addEventListener('change', syncStep);
+  registerStepSelection((stepId) => {
+    step.value = stepId;
+    syncStep();
   });
   target.addEventListener('change', () => {
     remember({ target: selectedTarget()?.session_ref });
     syncSelectTitle(target);
     syncIsolation();
     syncPaused();
+    syncOptions();
     update();
   });
   isolation.addEventListener('change', () => {
     remember({ isolation: isolation.value });
     syncSelectTitle(isolation);
+    syncOptions();
   });
   tier.addEventListener('change', () => {
     remember({ tier: tier.value });
     syncSelectTitle(tier);
+    syncOptions();
   });
   syncIsolation();
   syncPaused();
   syncInputs();
+  syncOptions();
   selects.forEach(syncSelectTitle);
   update();
   save.addEventListener('click', () => submitDecision(false, data, textarea, step, target, isolation, tier, save, send, inputBoxes));
@@ -918,7 +1107,7 @@ function renderDecision(data, targetData) {
       h('div', { className: 'decision-fields' },
         h('div', { className: 'field' }, h('label', { htmlFor: 'decision-step', text: 'Step' }), step),
         h('div', { className: 'field' }, h('label', { htmlFor: 'decision-target', text: 'Target' }), target)),
-      inputsRow, pauseBox, isolationRow, tierRow, quotaBox, userStepNote, !targetData.available ? h('p', { className: 'note', text: targetData.note }) : null,
+      options, userStepNote, !targetData.available ? h('p', { className: 'note', text: targetData.note }) : null,
       h('div', { className: 'composer-footer' }, h('p', { className: 'note', text: 'Only Save and send starts an agent.' }),
         h('div', { className: 'actions' }, save, send))));
 }
