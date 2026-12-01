@@ -796,6 +796,32 @@ button, input, select, textarea {
 .composer-footer .actions { margin-left: auto; }
 .detail .checkbox { display: flex; align-items: center; gap: var(--space-2); }
 .checkbox input { min-height: auto; }
+.decision-inputs {
+  display: grid;
+  gap: var(--space-1);
+  margin: 0;
+  padding: var(--space-2) var(--space-3);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-control);
+  background: var(--surface);
+  min-width: 0;
+}
+.decision-inputs legend {
+  padding: 0 var(--space-1);
+  color: var(--text);
+  font-size: 13px;
+  font-weight: 600;
+}
+.detail .decision-input-item {
+  font-weight: 400;
+  color: var(--text);
+  cursor: pointer;
+}
+.decision-inputs input {
+  flex: 0 0 auto;
+  margin: 0;
+  padding: 0;
+}
 .table-wrap { overflow-x: auto; }
 table { width: 100%; border-collapse: collapse; font-size: 13px; }
 th, td { padding: var(--space-1); border: 1px solid var(--border); text-align: left; }

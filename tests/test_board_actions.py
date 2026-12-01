@@ -238,6 +238,96 @@ class SaveAndSendTest(ServiceCase):
         resent = self.result("POST", f"/api/intents/{sent['intent_key']}/resend", {"confirm_unknown": True})
         self.assertTrue(resent["attempt_id"])
 
+    def _add_file(self, task, name, kind, text):
+        path = self.tmp / f"{task}-{name}"
+        path.write_text(text, encoding="utf-8")
+        return self.seed.add_artifact(task, path, kind, name=name)
+
+    def test_dispatch_with_explicit_inputs_pins_versions_and_empty_list_attaches_none(self):
+        task, (step,) = self.make_card()
+        plan_v1 = self._add_file(task, "plan.md", "plan", "plan v1\n")
+        self._add_file(task, "plan.md", "plan", "plan v2\n")
+        self._add_file(task, "table.csv", "data_file", CSV_V1)
+
+        sent = self.result("POST", f"/api/tasks/{task}/dispatch", {
+            "step_id": step, "text": "follow v1", "target": TARGET, "event_id": "k-explicit",
+            "inputs": [{"artifact_id": plan_v1["artifact_id"], "version": 1}],
+        })
+        attempt = self.seed.get_attempt(sent["attempt_ids"][0])
+        self.assertEqual(attempt["resolved_inputs"], [{"artifact_id": plan_v1["artifact_id"], "version": 1}])
+
+        none_sent = self.result("POST", f"/api/tasks/{task}/dispatch", {
+            "step_id": step, "text": "send nothing", "target": TARGET, "event_id": "k-empty",
+            "inputs": [],
+        })
+        empty_attempt = self.seed.get_attempt(none_sent["attempt_ids"][0])
+        self.assertEqual(empty_attempt["resolved_inputs"], [])
+
+    def test_dispatch_with_invalid_inputs_returns_400_invalid_input(self):
+        task, (step,) = self.make_card()
+        other_task, _ = self.make_card(self.repo_b, title="other card")
+        plan = self._add_file(task, "plan.md", "plan", "plan\n")
+        other_plan = self._add_file(other_task, "other.md", "plan", "other\n")
+
+        bad_cases = [
+            "not-a-list",
+            [123],
+            [{"artifact_id": plan["artifact_id"]}],
+            [{"artifact_id": plan["artifact_id"], "version": True}],
+            [{"artifact_id": plan["artifact_id"], "version": "1"}],
+            [{"artifact_id": ["nested"], "version": 1}],
+            [{"artifact_id": "A-9999", "version": 1}],
+            [{"artifact_id": other_plan["artifact_id"], "version": 1}],
+            [{"unknown": "field"}],
+        ]
+        for index, bad in enumerate(bad_cases):
+            with self.subTest(bad=bad):
+                code = self.error_code("POST", f"/api/tasks/{task}/dispatch", {
+                    "step_id": step, "text": "x", "target": TARGET, "event_id": f"k-bad-{index}",
+                    "inputs": bad,
+                }, status=400)
+                self.assertEqual(code, "invalid_input")
+
+    def test_dispatch_omitting_inputs_auto_attaches_default_card_artifacts_by_role(self):
+        task = self.seed.create_task(self.repo_a, "auto inputs")["task_id"]
+        impl_step = self.seed.add_step(task, "implement", "implementer")["step_id"]
+        verify_step = self.seed.add_step(task, "verify", "verifier")["step_id"]
+
+        self._add_file(task, "plan.md", "plan", "plan v1\n")
+        plan_v2 = self._add_file(task, "plan.md", "plan", "plan v2\n")
+        note = self._add_file(task, "notes.md", "research_note", "notes\n")
+        data = self._add_file(task, "table.csv", "data_file", CSV_V1)
+        diff = self._add_file(task, "changes.diff", "diff", "--- a\n+++ b\n")
+        self._add_file(task, "verdict.md", "verdict", "pass\n")
+
+        impl_sent = self.result("POST", f"/api/tasks/{task}/dispatch", {
+            "step_id": impl_step, "text": "do work", "target": TARGET, "event_id": "k-impl",
+        })
+        impl_attempt = self.seed.get_attempt(impl_sent["attempt_ids"][0])
+        self.assertEqual(
+            impl_attempt["resolved_inputs"],
+            sorted([
+                {"artifact_id": plan_v2["artifact_id"], "version": 2},
+                {"artifact_id": note["artifact_id"], "version": 1},
+                {"artifact_id": data["artifact_id"], "version": 1},
+            ], key=lambda item: json.dumps(item, sort_keys=True, separators=(",", ":"))),
+        )
+
+        verify_target = {"adapter": "fake", "session_ref": "verifier-1"}
+        verify_sent = self.result("POST", f"/api/tasks/{task}/dispatch", {
+            "step_id": verify_step, "text": "check work", "target": verify_target, "event_id": "k-verify",
+        })
+        verify_attempt = self.seed.get_attempt(verify_sent["attempt_ids"][0])
+        self.assertEqual(
+            verify_attempt["resolved_inputs"],
+            sorted([
+                {"artifact_id": plan_v2["artifact_id"], "version": 2},
+                {"artifact_id": note["artifact_id"], "version": 1},
+                {"artifact_id": data["artifact_id"], "version": 1},
+                {"artifact_id": diff["artifact_id"], "version": 1},
+            ], key=lambda item: json.dumps(item, sort_keys=True, separators=(",", ":"))),
+        )
+
 
 class AutoDispatchTest(ServiceCase):
     auto_dispatch = True

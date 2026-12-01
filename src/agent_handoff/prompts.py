@@ -12,6 +12,41 @@ from pathlib import Path
 
 from .board import Board
 
+PRIOR_DECISIONS_MAX_ITEMS = 10
+PRIOR_DECISIONS_MAX_CHARS = 4000
+
+
+def _format_prior_decisions(prior_decisions: list[dict]) -> list[str]:
+    if not prior_decisions:
+        return []
+    header = "Earlier decisions on this card:"
+    total = len(prior_decisions)
+    window = prior_decisions[-PRIOR_DECISIONS_MAX_ITEMS:]
+    formatted = [f"- revision {item['revision']}: {item['text']}" for item in window]
+    full_block = "\n".join([header, *formatted])
+    if len(window) == total and len(full_block) <= PRIOR_DECISIONS_MAX_CHARS:
+        return [header, *formatted]
+
+    selected: list[str] = []
+    used = 0
+    for item in reversed(window):
+        line = f"- revision {item['revision']}: {item['text']}"
+        note = f"... (earlier decisions truncated; showing latest {len(selected) + 1} of {total})"
+        budget = PRIOR_DECISIONS_MAX_CHARS - len(header) - 1 - len(note) - 1
+        cost = len(line) + (1 if selected else 0)
+        if used + cost <= budget:
+            selected.append(line)
+            used += cost
+        else:
+            if not selected:
+                prefix = f"- revision {item['revision']}: "
+                avail = max(0, budget - len(prefix) - 3)
+                selected.append(prefix + item["text"][:avail] + "...")
+            break
+    selected.reverse()
+    note = f"... (earlier decisions truncated; showing latest {len(selected)} of {total})"
+    return [header, note, *selected]
+
 
 class ContextPrompt:
     def __init__(self, board: Board, python: str = "python3", src_dir: Path | str | None = None,
@@ -57,6 +92,9 @@ class ContextPrompt:
                 if note["status"] in ("stale", "missing"):
                     lines.append(f"  WARNING: the document is {note['status']} since it was verified; re-check before relying on it.")
             lines.append("")
+        prior_lines = _format_prior_decisions(context.get("prior_decisions") or [])
+        if prior_lines:
+            lines += prior_lines
         if context["decision"] is not None:
             lines.append(f"Decision from the user (revision {context['decision']['revision']}): {context['decision']['text']}")
         if step["acceptance"]:

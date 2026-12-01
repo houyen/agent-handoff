@@ -113,6 +113,86 @@ class PromptLoopTest(TempDirTestCase):
         self.assertEqual({Path(a["path"]).name, Path(b["path"]).name}, {"table.csv", "table-normalized.csv"})
         self.assertEqual(a["sha256"], b["sha256"])
 
+    def test_prompt_includes_prior_decisions_in_revision_order_and_stays_deterministic(self):
+        self.board.record_decision(self.task, "keep column names lowercase")
+        self.board.record_decision(self.task, "do not invent missing counts")
+        decided = self.board.decide_and_dispatch(
+            self.task, self.step, "export as UTF-8 CSV",
+            {"adapter": "fake", "session_ref": "agent-1"}, event_id="click-prior",
+        )
+        attempt = self.board.get_intent(decided["intent_key"])["attempts"][0]
+        builder = ContextPrompt(self.board)
+        prompt = builder(attempt)
+
+        header = "Earlier decisions on this card:"
+        rev1 = "- revision 1: keep column names lowercase"
+        rev2 = "- revision 2: do not invent missing counts"
+        current = "Decision from the user (revision 3): export as UTF-8 CSV"
+        self.assertIn(header, prompt)
+        self.assertIn(rev1, prompt)
+        self.assertIn(rev2, prompt)
+        self.assertIn(current, prompt)
+        self.assertLess(prompt.index(header), prompt.index(rev1))
+        self.assertLess(prompt.index(rev1), prompt.index(rev2))
+        self.assertLess(prompt.index(rev2), prompt.index(current))
+        self.assertNotIn("- revision 3:", prompt)
+
+        # Adding a newer decision later must never alter the prompt rebuilt for this attempt.
+        self.board.record_decision(self.task, "later decision after dispatch")
+        rebuilt = builder(attempt)
+        self.assertEqual(rebuilt, prompt)
+        self.assertNotIn("later decision after dispatch", rebuilt)
+
+    def test_prompt_with_no_decision_revision_has_no_earlier_decisions_block(self):
+        self.board.record_decision(self.task, "saved earlier on card")
+        submitted = self.board.submit_intent(
+            self.task, self.step, {"adapter": "fake", "session_ref": "agent-1"}, decision_revision=None,
+        )
+        attempt = self.board.get_intent(submitted["intent_key"])["attempts"][0]
+        prompt = ContextPrompt(self.board)(attempt)
+        self.assertNotIn("Earlier decisions on this card:", prompt)
+        self.assertNotIn("Decision from the user", prompt)
+
+    def test_prompt_truncates_long_prior_decision_history_deterministically(self):
+        for i in range(1, 13):
+            self.board.record_decision(self.task, f"decision-{i:02d} " + ("x" * 500))
+        decided = self.board.decide_and_dispatch(
+            self.task, self.step, "final instruction",
+            {"adapter": "fake", "session_ref": "agent-1"}, event_id="click-long",
+        )
+        attempt = self.board.get_intent(decided["intent_key"])["attempts"][0]
+        builder = ContextPrompt(self.board)
+        prompt_a = builder(attempt)
+        prompt_b = builder(attempt)
+        self.assertEqual(prompt_a, prompt_b)
+
+        start = prompt_a.index("Earlier decisions on this card:")
+        end = prompt_a.index("Decision from the user (revision 13):")
+        section = prompt_a[start:end].rstrip("\n")
+        self.assertLessEqual(len(section), 4000)
+        self.assertIn("truncated", section.lower())
+        self.assertIn("- revision 12:", section)
+        self.assertNotIn("- revision 1:", section)
+        revisions = [int(m) for m in re.findall(r"^- revision (\d+):", section, flags=re.MULTILINE)]
+        self.assertEqual(revisions, sorted(revisions))
+        self.assertLessEqual(len(revisions), 10)
+
+    def test_prompt_truncates_single_oversized_prior_decision_under_cap(self):
+        self.board.record_decision(self.task, "huge " + ("y" * 5000))
+        decided = self.board.decide_and_dispatch(
+            self.task, self.step, "short current",
+            {"adapter": "fake", "session_ref": "agent-1"}, event_id="click-huge",
+        )
+        attempt = self.board.get_intent(decided["intent_key"])["attempts"][0]
+        prompt = ContextPrompt(self.board)(attempt)
+        start = prompt.index("Earlier decisions on this card:")
+        end = prompt.index("Decision from the user (revision 2):")
+        section = prompt[start:end].rstrip("\n")
+        self.assertLessEqual(len(section), 4000)
+        self.assertIn("truncated", section.lower())
+        self.assertIn("- revision 1: huge ", section)
+        self.assertTrue(section.endswith("..."))
+
 
 class CliDispatchCommandsTest(TempDirTestCase):
     def run_cli(self, *args):

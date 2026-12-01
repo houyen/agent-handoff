@@ -411,12 +411,17 @@ class AgentHandoffService:
         if not event_id:
             raise InvalidInput("event_id is required: it is what makes a double click harmless")
         target = body.get("target") or {}
+        step_id = str(body.get("step_id", ""))
+        inputs = _parse_dispatch_inputs(body.get("inputs"))
         with self.lock:
             if target.get("adapter") == "orca-orchestration":
                 target = self._profile_target(task_id, target)
+            if inputs is None:
+                step_role = self.board.step_role(task_id, step_id)
+                inputs = self.board.default_dispatch_inputs(task_id, step_role=step_role)
             result = self.board.decide_and_dispatch(
-                task_id, str(body.get("step_id", "")), str(body.get("text", "")), target, event_id=event_id,
-                created_by="user", expected_revision=body.get("expected_revision"),
+                task_id, step_id, str(body.get("text", "")), target, event_id=event_id,
+                inputs=inputs, created_by="user", expected_revision=body.get("expected_revision"),
                 viewed_artifacts=body.get("viewed_artifacts"),
             )
         if self.auto_dispatch:
@@ -775,6 +780,33 @@ def _parse_step_acceptance(raw: object) -> list[dict]:
             raise InvalidInput(f"acceptance 'check' must be one of {ACCEPTANCE_CHECKS}")
         items.append({"text": text.strip(), "check": check})
     return items
+
+
+def _parse_dispatch_inputs(raw: object) -> list[dict] | None:
+    if raw is None:
+        return None
+    if not isinstance(raw, list):
+        raise InvalidInput("inputs must be a list of artifact references")
+    cleaned: list[dict] = []
+    for item in raw:
+        if not isinstance(item, dict):
+            raise InvalidInput("each input must be an object")
+        if "artifact_id" in item:
+            artifact_id = item.get("artifact_id")
+            version = item.get("version")
+            if not isinstance(artifact_id, str) or not artifact_id.strip():
+                raise InvalidInput("input artifact_id must be a non-empty string")
+            if isinstance(version, bool) or not isinstance(version, int) or version < 1:
+                raise InvalidInput("input version must be a positive integer")
+            cleaned.append({"artifact_id": artifact_id, "version": version})
+        elif "artifact_name" in item:
+            name = item.get("artifact_name")
+            if not isinstance(name, str) or not name.strip():
+                raise InvalidInput("input artifact_name must be a non-empty string")
+            cleaned.append({"artifact_name": name})
+        else:
+            raise InvalidInput("each input needs 'artifact_id'+'version' or 'artifact_name'")
+    return cleaned
 
 
 # What the card's worktree choice means to the orchestration transport (see worktree_manager.parse_isolated).

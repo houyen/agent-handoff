@@ -19,6 +19,7 @@ from .store import Store, utc_now
 
 ROLES = ("planner", "researcher", "implementer", "verifier", "recorder", "user")
 ARTIFACT_KINDS = ("plan", "research_note", "data_file", "diff", "verdict", "doc_update")
+DEFAULT_DISPATCH_INPUT_KINDS = ("plan", "research_note", "data_file")
 ACCEPTANCE_CHECKS = ("machine", "human")
 CHECK_DEFAULT_SECONDS = 300
 CHECK_MAX_SECONDS = 1800
@@ -522,6 +523,26 @@ class Board:
                 intents.mark_intent(conn, view["intent_key"], "blocked", check["reason"])
             return intents.attempt_view(conn, attempt_id)
 
+    def step_role(self, task_id: str, step_id: str) -> str | None:
+        row = self.store.conn.execute(
+            "SELECT role FROM steps WHERE task_id = ? AND step_id = ?", (task_id, step_id)
+        ).fetchone()
+        return row["role"] if row else None
+
+    def default_dispatch_inputs(self, task_id: str, step_role: str | None = None) -> list[dict]:
+        """Return latest versions of default card artifacts for a dispatch, ordered by artifacts.seq."""
+        self._require_task(task_id)
+        kinds = DEFAULT_DISPATCH_INPUT_KINDS + (("diff",) if step_role == "verifier" else ())
+        marks = ",".join("?" for _ in kinds)
+        rows = self.store.conn.execute(
+            f"SELECT a.artifact_id, MAX(v.version) AS latest_version FROM artifacts a"
+            f" JOIN artifact_versions v ON v.artifact_id = a.artifact_id"
+            f" WHERE a.task_id = ? AND a.kind IN ({marks})"
+            f" GROUP BY a.artifact_id ORDER BY a.seq",
+            (task_id, *kinds),
+        ).fetchall()
+        return [{"artifact_id": r["artifact_id"], "version": r["latest_version"]} for r in rows]
+
     def attempt_context(self, attempt_id: str) -> dict:
         """Everything a prompt for this attempt needs: task, step, decision text and pinned input versions."""
         view = intents.attempt_view(self.store.conn, attempt_id)
@@ -529,12 +550,18 @@ class Board:
         task = self._require_task(view["task_id"])
         step = conn.execute("SELECT * FROM steps WHERE step_id = ?", (view["step_id"],)).fetchone()
         decision = None
+        prior_decisions: list[dict] = []
         if view["decision_revision"] is not None:
             row = conn.execute(
                 "SELECT revision, text FROM decisions WHERE task_id = ? AND revision = ?",
                 (view["task_id"], view["decision_revision"]),
             ).fetchone()
             decision = {"revision": row["revision"], "text": row["text"]} if row else None
+            prior_rows = conn.execute(
+                "SELECT revision, text FROM decisions WHERE task_id = ? AND revision < ? ORDER BY revision",
+                (view["task_id"], view["decision_revision"]),
+            ).fetchall()
+            prior_decisions = [{"revision": r["revision"], "text": r["text"]} for r in prior_rows]
         return {
             "task_id": task["task_id"],
             "task_title": task["title"],
@@ -545,6 +572,7 @@ class Board:
                 "acceptance": json.loads(step["acceptance_json"]),
             },
             "decision": decision,
+            "prior_decisions": prior_decisions,
             "inputs": view["resolved_inputs"],
         }
 

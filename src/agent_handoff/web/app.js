@@ -730,6 +730,22 @@ function renderDecision(data, targetData) {
     tierRow.hidden = !(chosen?.kind === 'profile' && chosen.tiers);
     quotaBox.replaceChildren(...quotaLines(chosen || {}).map((line) => h('p', { className: 'note', text: line })));
   };
+  const inputBoxes = [];
+  const artifacts = data.artifacts || [];
+  const inputsRow = artifacts.length
+    ? h('fieldset', { className: 'decision-inputs' },
+      h('legend', { text: 'Inputs for this send' }),
+      artifacts.map((artifact) => {
+        const box = h('input', { type: 'checkbox' });
+        box.addEventListener('change', () => {
+          const current = selections.get(id) || {};
+          selections.set(id, { ...current, inputs: { ...(current.inputs || {}), [artifact.artifact_id]: box.checked } });
+        });
+        inputBoxes.push({ artifact, box });
+        return h('label', { className: 'checkbox decision-input-item' }, box,
+          h('span', { text: `${artifact.name} · ${artifact.kind} · v${artifact.latest_version}` }));
+      }))
+    : null;
   const save = h('button', { type: 'button', text: 'Save only' });
   const send = h('button', { type: 'button', className: 'primary', text: 'Save and send', disabled: true });
   const update = () => { send.disabled = !textarea.value.trim() || !step.value || target.value === '' || !targetData.available; save.disabled = !textarea.value.trim(); };
@@ -738,28 +754,44 @@ function renderDecision(data, targetData) {
   if (saved.step) step.value = saved.step;
   const savedTarget = targets.findIndex((item) => item.session_ref === saved.target);
   if (savedTarget >= 0) target.value = String(savedTarget);
-  const defaultFor = () => defaultIsolation(data.steps.find((item) => item.step_id === step.value)?.role);
+  const selectedRole = () => data.steps.find((item) => item.step_id === step.value)?.role;
+  const defaultFor = () => defaultIsolation(selectedRole());
   isolation.value = defaultFor();
-  step.addEventListener('change', () => { selections.set(id, { ...selections.get(id), step: step.value }); isolation.value = defaultFor(); syncSelectTitle(isolation); update(); });
+  const syncInputs = () => {
+    const role = selectedRole();
+    const overrides = selections.get(id)?.inputs || {};
+    for (const entry of inputBoxes) {
+      entry.box.checked = Object.prototype.hasOwnProperty.call(overrides, entry.artifact.artifact_id)
+        ? Boolean(overrides[entry.artifact.artifact_id])
+        : defaultInputChecked(entry.artifact, role);
+    }
+  };
+  step.addEventListener('change', () => { selections.set(id, { ...selections.get(id), step: step.value }); isolation.value = defaultFor(); syncSelectTitle(isolation); syncInputs(); update(); });
   target.addEventListener('change', () => { selections.set(id, { ...selections.get(id), target: targets[Number(target.value)]?.session_ref }); syncIsolation(); update(); });
   syncIsolation();
+  syncInputs();
   selects.forEach(syncSelectTitle);
   update();
-  save.addEventListener('click', () => submitDecision(false, data, textarea, step, target, isolation, tier, save, send));
-  send.addEventListener('click', () => submitDecision(true, data, textarea, step, target, isolation, tier, save, send));
+  save.addEventListener('click', () => submitDecision(false, data, textarea, step, target, isolation, tier, save, send, inputBoxes));
+  send.addEventListener('click', () => submitDecision(true, data, textarea, step, target, isolation, tier, save, send, inputBoxes));
   return h('section', { id: 'decision', className: 'decision' }, h('h3', { text: 'Decision' }),
     h('div', { className: 'composer' },
       h('div', { className: 'field' }, h('label', { htmlFor: 'decision-text', text: 'Decision text' }), textarea),
       h('div', { className: 'decision-fields' },
         h('div', { className: 'field' }, h('label', { htmlFor: 'decision-step', text: 'Step' }), step),
         h('div', { className: 'field' }, h('label', { htmlFor: 'decision-target', text: 'Target' }), target)),
-      renderPaused(targets), isolationRow, tierRow, quotaBox, !targetData.available ? h('p', { className: 'note', text: targetData.note }) : null,
+      inputsRow, renderPaused(targets), isolationRow, tierRow, quotaBox, !targetData.available ? h('p', { className: 'note', text: targetData.note }) : null,
       h('div', { className: 'composer-footer' }, h('p', { className: 'note', text: 'Only Save and send starts an agent.' }),
         h('div', { className: 'actions' }, save, send))));
 }
-async function submitDecision(dispatch, data, textarea, step, target, isolation, tier, save, send) {
+async function submitDecision(dispatch, data, textarea, step, target, isolation, tier, save, send, inputBoxes = []) {
   const payload = { text: textarea.value, expected_revision: data.task.revision, viewed_artifacts: data.artifacts.map((item) => ({ artifact_id: item.artifact_id, version: item.latest_version })) };
-  if (dispatch) { const selected = targets[Number(target.value)]; payload.step_id = step.value; payload.target = dispatchTarget(selected, isolation.value, tier.value); }
+  if (dispatch) {
+    const selected = targets[Number(target.value)];
+    payload.step_id = step.value;
+    payload.target = dispatchTarget(selected, isolation.value, tier.value);
+    payload.inputs = inputBoxes.filter((entry) => entry.box.checked).map((entry) => ({ artifact_id: entry.artifact.artifact_id, version: entry.artifact.latest_version }));
+  }
   const key = `decision:${data.task.task_id}:${dispatch}`;
   save.disabled = send.disabled = true;
   try {
@@ -777,6 +809,9 @@ async function submitDecision(dispatch, data, textarea, step, target, isolation,
       await loadDetail(data.task.task_id, message);
     } else { save.disabled = false; send.disabled = !textarea.value.trim() || !step.value || target.value === ''; }
   }
+}
+function defaultInputChecked(artifact, role) {
+  return artifact.kind === 'plan' || artifact.kind === 'research_note' || artifact.kind === 'data_file' || (artifact.kind === 'diff' && role === 'verifier');
 }
 function renderComments(id, comments) {
   const textarea = h('textarea', { id: 'comment-text' });
