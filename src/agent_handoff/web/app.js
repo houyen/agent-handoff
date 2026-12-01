@@ -373,7 +373,7 @@ function nullNode() { return document.createTextNode(''); }
 function renderStep(step) {
   const attempts = step.intent?.attempts || [];
   const latest = attempts[attempts.length - 1];
-  const status = attemptStatus(latest);
+  const status = step.role === 'user' ? (step.done ? ['done', 'Done'] : ['attention', 'Waiting for you']) : attemptStatus(latest);
   const children = [
     h('h4', { className: 'step-heading' }, h('span', { className: 'step-number', text: `${step.position}.` }), step.title),
     h('div', { className: 'step-meta' }, h('span', { className: 'badge', text: step.role }), statusLabel(status, 'status-badge')),
@@ -386,6 +386,18 @@ function renderStep(step) {
         h('span', { className: 'acceptance-text', text: item.text }),
         h('span', { className: 'acceptance-state', text: line.detail }), failedCheckOutput(check));
     })));
+  if (step.role === 'user') {
+    if (step.done) {
+      const details = [];
+      if (step.done.decision_revision != null) details.push(`Decision revision ${step.done.decision_revision}`);
+      if (step.done.note) details.push(step.done.note);
+      if (details.length) children.push(h('p', { className: 'note user-step-done-note', text: details.join(' · ') }));
+    } else {
+      const button = h('button', { type: 'button', className: 'secondary', text: 'Mark done',
+        onclick: () => completeUserStep(step.step_id, button) });
+      children.push(h('div', { className: 'actions' }, button));
+    }
+  }
   if (latest) {
     const event = latest.events?.[latest.events.length - 1];
     if (latest.state === 'failed' && event?.evidence) {
@@ -409,6 +421,23 @@ function renderStep(step) {
     if (latest.can_resend) children.push(h('button', { type: 'button', text: 'Send again', onclick: (event) => resend(step.intent.intent_key, false, event.currentTarget) }));
   }
   return h('li', { className: 'step' }, statusIcon(status[0], 'timeline-node'), h('div', { className: 'step-content' }, children));
+}
+async function completeUserStep(stepId, button) {
+  if (button.disabled) return;
+  const taskId = currentId;
+  const key = `step-done:${taskId}:${stepId}`;
+  const payload = {};
+  button.disabled = true;
+  try {
+    await api(`/api/tasks/${encodeURIComponent(taskId)}/steps/${encodeURIComponent(stepId)}/done`,
+      { method: 'POST', body: JSON.stringify({ ...payload, event_id: actionId(key, payload) }) });
+    pending.delete(key);
+    live('Step marked done');
+    await loadDetail(taskId);
+    refreshBoard();
+  } catch {
+    button.disabled = false;
+  }
 }
 function renderStalled(attempt) {
   const minutes = Math.max(1, Math.round(Number(attempt.stalled.idle_seconds || 0) / 60));
@@ -748,13 +777,19 @@ function renderDecision(data, targetData) {
     : null;
   const save = h('button', { type: 'button', text: 'Save only' });
   const send = h('button', { type: 'button', className: 'primary', text: 'Save and send', disabled: true });
-  const update = () => { send.disabled = !textarea.value.trim() || !step.value || target.value === '' || !targetData.available; save.disabled = !textarea.value.trim(); };
+  const userStepNote = h('p', { className: 'note', hidden: true, text: 'Save only records this decision and marks the user step done.' });
+  const selectedRole = () => data.steps.find((item) => item.step_id === step.value)?.role;
+  const update = () => {
+    const isUserStep = selectedRole() === 'user';
+    userStepNote.hidden = !isUserStep;
+    send.disabled = isUserStep || !textarea.value.trim() || !step.value || target.value === '' || !targetData.available;
+    save.disabled = !textarea.value.trim();
+  };
   textarea.addEventListener('input', () => { drafts.set(id, textarea.value); write('sessionStorage', draftKey, textarea.value); update(); });
   const saved = selections.get(id) || {};
   if (saved.step) step.value = saved.step;
   const savedTarget = targets.findIndex((item) => item.session_ref === saved.target);
   if (savedTarget >= 0) target.value = String(savedTarget);
-  const selectedRole = () => data.steps.find((item) => item.step_id === step.value)?.role;
   const defaultFor = () => defaultIsolation(selectedRole());
   isolation.value = defaultFor();
   const syncInputs = () => {
@@ -780,17 +815,21 @@ function renderDecision(data, targetData) {
       h('div', { className: 'decision-fields' },
         h('div', { className: 'field' }, h('label', { htmlFor: 'decision-step', text: 'Step' }), step),
         h('div', { className: 'field' }, h('label', { htmlFor: 'decision-target', text: 'Target' }), target)),
-      inputsRow, renderPaused(targets), isolationRow, tierRow, quotaBox, !targetData.available ? h('p', { className: 'note', text: targetData.note }) : null,
+      inputsRow, renderPaused(targets), isolationRow, tierRow, quotaBox, userStepNote, !targetData.available ? h('p', { className: 'note', text: targetData.note }) : null,
       h('div', { className: 'composer-footer' }, h('p', { className: 'note', text: 'Only Save and send starts an agent.' }),
         h('div', { className: 'actions' }, save, send))));
 }
 async function submitDecision(dispatch, data, textarea, step, target, isolation, tier, save, send, inputBoxes = []) {
+  const isUserStep = data.steps.find((item) => item.step_id === step.value)?.role === 'user';
+  if (dispatch && isUserStep) return;
   const payload = { text: textarea.value, expected_revision: data.task.revision, viewed_artifacts: data.artifacts.map((item) => ({ artifact_id: item.artifact_id, version: item.latest_version })) };
   if (dispatch) {
     const selected = targets[Number(target.value)];
     payload.step_id = step.value;
     payload.target = dispatchTarget(selected, isolation.value, tier.value);
     payload.inputs = inputBoxes.filter((entry) => entry.box.checked).map((entry) => ({ artifact_id: entry.artifact.artifact_id, version: entry.artifact.latest_version }));
+  } else if (isUserStep && step.value) {
+    payload.step_id = step.value;
   }
   const key = `decision:${data.task.task_id}:${dispatch}`;
   save.disabled = send.disabled = true;
@@ -807,7 +846,7 @@ async function submitDecision(dispatch, data, textarea, step, target, isolation,
         message = `An artifact changed while you were editing: ${name} v${change?.viewed_version} -> v${change?.current_version}`;
       }
       await loadDetail(data.task.task_id, message);
-    } else { save.disabled = false; send.disabled = !textarea.value.trim() || !step.value || target.value === ''; }
+    } else { save.disabled = false; send.disabled = isUserStep || !textarea.value.trim() || !step.value || target.value === ''; }
   }
 }
 function defaultInputChecked(artifact, role) {

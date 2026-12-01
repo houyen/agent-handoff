@@ -1,6 +1,7 @@
 import test_dispatch_recovery as base
 
 from agent_handoff import views
+from agent_handoff.errors import InvalidInput, NotFound
 
 
 class CardProgressTest(base.DispatchBase):
@@ -15,8 +16,8 @@ class CardProgressTest(base.DispatchBase):
         cards = [c for column in views.board_overview(self.board)["columns"].values() for c in column]
         return next(c for c in cards if c["task_id"] == self.task)
 
-    def send(self, step):
-        key = self.board.submit_intent(task_id=self.task, step_id=step, target=base.TARGET)["intent_key"]
+    def send(self, step, target=None, task=None):
+        key = self.board.submit_intent(task_id=task or self.task, step_id=step, target=target or base.TARGET)["intent_key"]
         self.dispatcher.run_once()
         return self.board.get_intent(key)["attempts"][-1]["attempt_id"]
 
@@ -54,3 +55,88 @@ class CardProgressTest(base.DispatchBase):
         self.assertEqual(label({"target": {"session_ref": "codex-sol@isolated:/r"}, "model_choice": None}), "codex-sol")
         self.assertEqual(label({"target": {"session_ref": "term_123"}, "model_choice": None}), "term_123")
         self.assertIsNone(label({"target": {"session_ref": "pool:antigravity"}, "model_choice": None}))  # not chosen yet
+
+    def test_card_with_agent_and_user_steps_reaches_done_when_user_step_is_marked_done(self):
+        from agent_handoff.transport import TargetKind
+
+        self.fake.add_target("verifier-1", TargetKind.CODEX_AGENT)
+        verifier_target = {"adapter": "fake", "session_ref": "verifier-1"}
+        user_step = self.board.add_step(self.task, "approve release", "user")["step_id"]
+        for step, target in ((self.step, None), (self.second, None), (self.third, verifier_target)):
+            attempt = self.send(step, target=target)
+            self.board.complete_attempt(attempt, "succeeded", {"via": "test"})
+        card = self.card()
+        self.assertEqual(card["status"], "needs_user")
+        self.assertEqual(card["step_states"], ["done", "done", "done", "attention"])
+
+        marked = self.board.complete_user_step(self.task, user_step, note="ship it", event_id="done-1")
+        self.assertEqual(marked["step_id"], user_step)
+        self.assertEqual(marked["done"]["note"], "ship it")
+        self.assertIsNone(marked["done"]["decision_revision"])
+        # Repeating is idempotent and preserves the first completion record.
+        again = self.board.complete_user_step(self.task, user_step, note="second note", event_id="done-2")
+        self.assertEqual(again["done"], marked["done"])
+
+        done_card = self.card()
+        self.assertEqual(done_card["status"], "done")
+        self.assertEqual(done_card["step_states"], ["done", "done", "done", "done"])
+        self.assertEqual(done_card["steps_done"], 4)
+        detail = views.card_detail(self.board, self.task)
+        self.assertEqual(detail["steps"][-1]["done"], marked["done"])
+        self.assertIsNone(detail["steps"][0]["done"])
+
+    def test_decision_without_step_id_does_not_complete_user_step_and_mid_card_gate_surfaces(self):
+        task = self.board.create_task(self.repo, "mid-card gate")["task_id"]
+        step1 = self.board.add_step(task, "draft", "implementer")["step_id"]
+        step2 = self.board.add_step(task, "review", "user")["step_id"]
+        step3 = self.board.add_step(task, "ship", "verifier")["step_id"]
+
+        # Save-and-send for step 1 creates a card-level decision without step_id.
+        decided = self.board.decide_and_dispatch(
+            task, step1, "start draft", base.TARGET, event_id="send-step1",
+        )
+        self.dispatcher.run_once()
+        attempt1 = decided["attempt_ids"][0]
+        during = views.derive_status(self.board.store.conn, task, self.board)
+        self.assertEqual(during["status"], "in_progress")
+        self.assertEqual(during["step_states"], ["running", "waiting", "waiting"])
+
+        # Once step 1 finishes, step 2 (user) must surface in needs_user even though a decision exists.
+        self.board.complete_attempt(attempt1, "succeeded", {"via": "test"})
+        after_step1 = views.derive_status(self.board.store.conn, task, self.board)
+        self.assertEqual(after_step1["status"], "needs_user")
+        self.assertEqual(after_step1["step_states"], ["done", "attention", "waiting"])
+        self.assertIn("step 2: a decision is needed", after_step1["reasons"])
+
+        # Recording a decision bound to step 2 completes the user step atomically and readies step 3.
+        saved = self.board.record_decision(task, "approved with minor tweak", step_id=step2, event_id="dec-step2")
+        self.assertEqual(saved["revision"], 2)
+        after_step2 = views.derive_status(self.board.store.conn, task, self.board)
+        self.assertEqual(after_step2["status"], "ready")
+        self.assertEqual(after_step2["step_states"], ["done", "done", "waiting"])
+        detail = views.card_detail(self.board, task)
+        self.assertEqual(detail["steps"][1]["done"]["decision_revision"], 2)
+
+        # Completing step 3 finishes the whole card.
+        from agent_handoff.transport import TargetKind
+
+        self.fake.add_target("verifier-1", TargetKind.CODEX_AGENT)
+        attempt3 = self.send(step3, target={"adapter": "fake", "session_ref": "verifier-1"}, task=task)
+        self.board.complete_attempt(attempt3, "succeeded", {"via": "test"})
+        final = views.derive_status(self.board.store.conn, task, self.board)
+        self.assertEqual(final["status"], "done")
+        self.assertEqual(final["step_states"], ["done", "done", "done"])
+
+    def test_completing_or_binding_decision_to_non_user_or_unknown_step_is_rejected(self):
+        with self.assertRaises(InvalidInput):
+            self.board.complete_user_step(self.task, self.step, event_id="bad-1")
+        with self.assertRaises(NotFound):
+            self.board.complete_user_step(self.task, f"{self.task}.S99", event_id="bad-2")
+
+        decisions_before = self.board.store.conn.execute("SELECT COUNT(*) FROM decisions").fetchone()[0]
+        with self.assertRaises(InvalidInput):
+            self.board.record_decision(self.task, "nope", step_id=self.step, event_id="bad-3")
+        with self.assertRaises(NotFound):
+            self.board.record_decision(self.task, "nope", step_id=f"{self.task}.S99", event_id="bad-4")
+        decisions_after = self.board.store.conn.execute("SELECT COUNT(*) FROM decisions").fetchone()[0]
+        self.assertEqual(decisions_after, decisions_before)

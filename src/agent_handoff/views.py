@@ -78,6 +78,11 @@ def agent_label(shown: dict) -> str | None:
     return None if not ref or ref.startswith("pool:") else ref
 
 
+def _step_done(conn: sqlite3.Connection, step_id: str) -> dict | None:
+    row = conn.execute("SELECT value FROM settings WHERE key = ?", (f"step_done:{step_id}",)).fetchone()
+    return json.loads(row["value"]) if row else None
+
+
 def derive_status(conn: sqlite3.Connection, task_id: str, board: Board | None = None) -> dict:
     steps = conn.execute("SELECT step_id, position, role FROM steps WHERE task_id = ? ORDER BY position", (task_id,)).fetchall()
     reasons: list[str] = []
@@ -88,20 +93,24 @@ def derive_status(conn: sqlite3.Connection, task_id: str, board: Board | None = 
     has_decision = conn.execute("SELECT 1 FROM decisions WHERE task_id = ?", (task_id,)).fetchone() is not None
 
     for step in steps:
+        position = step["position"]
+        if step["role"] == "user":
+            if _step_done(conn, step["step_id"]) is not None:
+                done_steps += 1
+                step_states.append("done")
+                continue
+            needs_decision = (not has_decision) or all(state == "done" for state in step_states)
+            if needs_decision:
+                reasons.append(f"step {position}: a decision is needed")
+            step_states.append("attention" if needs_decision else "waiting")
+            continue
         latest = conn.execute(
             "SELECT a.state, a.attempt_id, i.status AS intent_status FROM attempts a"
             " JOIN dispatch_intents i ON i.intent_key = a.intent_key WHERE i.step_id = ? ORDER BY a.seq DESC LIMIT 1",
             (step["step_id"],),
         ).fetchone()
-        position = step["position"]
         if latest is None:
-            waiting = conn.execute(
-                "SELECT status FROM dispatch_intents WHERE step_id = ? ORDER BY rowid DESC LIMIT 1", (step["step_id"],)
-            ).fetchone()
-            needs_decision = waiting is None and step["role"] == "user" and not has_decision
-            if needs_decision:
-                reasons.append(f"step {position}: a decision is needed")
-            step_states.append("attention" if needs_decision else "waiting")
+            step_states.append("waiting")
             continue
         state = latest["state"]
         if state in ACTIVE:
@@ -240,7 +249,11 @@ def card_detail(board: Board, task_id: str) -> dict:
         latest = conn.execute(
             "SELECT intent_key FROM dispatch_intents WHERE step_id = ? ORDER BY rowid DESC LIMIT 1", (step["step_id"],)
         ).fetchone()
-        steps.append({**step, "intent": intents.intent_view(conn, latest["intent_key"]) if latest else None})
+        steps.append({
+            **step,
+            "intent": intents.intent_view(conn, latest["intent_key"]) if latest else None,
+            "done": _step_done(conn, step["step_id"]),
+        })
 
     artifacts = []
     for artifact in task["artifacts"]:

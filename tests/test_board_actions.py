@@ -202,6 +202,88 @@ class ZeroDispatchTest(ServiceCase):
         self.assertEqual((after["dispatch_intents"], after["attempts"]), (before["dispatch_intents"], before["attempts"]))
         self.assertEqual(self.fake.delivered, {})
 
+    def test_marking_a_user_step_done_requires_user_and_event_id_is_idempotent_and_starts_no_agent(self):
+        task, (impl_step,) = self.make_card()
+        user_step = self.seed.add_step(task, "approve", "user")["step_id"]
+        token = self.seed.issue_capability(task, "comment", label="agent-worker")
+
+        # Capability tokens are forbidden; missing event_id or non-user step are rejected.
+        self.assertEqual(
+            self.error_code("POST", f"/api/tasks/{task}/steps/{user_step}/done", {"event_id": "u0"}, token=token, status=403),
+            "forbidden",
+        )
+        self.assertEqual(
+            self.error_code("POST", f"/api/tasks/{task}/steps/{user_step}/done", {}, status=400),
+            "invalid_input",
+        )
+        self.assertEqual(
+            self.error_code("POST", f"/api/tasks/{task}/steps/{impl_step}/done", {"event_id": "u-bad-role"}, status=400),
+            "invalid_input",
+        )
+        self.assertEqual(
+            self.error_code("POST", f"/api/tasks/{task}/steps/{task}.S99/done", {"event_id": "u-missing"}, status=404),
+            "not_found",
+        )
+        self.assertEqual(
+            self.error_code(
+                "POST", f"/api/tasks/{task}/steps/{user_step}/done",
+                {"event_id": "u-long", "note": "x" * 501}, status=400,
+            ),
+            "invalid_input",
+        )
+
+        before = self.counts()
+        first = self.result(
+            "POST", f"/api/tasks/{task}/steps/{user_step}/done", {"event_id": "u1", "note": "looks good"},
+        )
+        replay = self.result(
+            "POST", f"/api/tasks/{task}/steps/{user_step}/done", {"event_id": "u1", "note": "looks good"},
+        )
+        self.assertEqual(first["done"], replay["done"])
+        self.assertEqual(first["step_id"], user_step)
+        self.assertEqual(first["done"]["note"], "looks good")
+        self.assertIsNone(first["done"]["decision_revision"])
+
+        after = self.counts()
+        self.assertEqual((after["dispatch_intents"], after["attempts"]), (before["dispatch_intents"], before["attempts"]))
+        self.assertEqual(self.fake.delivered, {})
+        detail = self.result("GET", f"/api/tasks/{task}")
+        self.assertEqual(detail["steps"][1]["done"], first["done"])
+
+    def test_decision_with_user_step_id_marks_step_done_atomically_and_rejects_agent_step(self):
+        task, (impl_step,) = self.make_card()
+        user_step = self.seed.add_step(task, "decide", "user")["step_id"]
+        before = self.counts()
+
+        self.assertEqual(
+            self.error_code("POST", f"/api/tasks/{task}/decisions", {"text": "x", "step_id": impl_step}, status=400),
+            "invalid_input",
+        )
+        self.assertEqual(self.counts()["decisions"], before["decisions"])
+
+        saved = self.result(
+            "POST", f"/api/tasks/{task}/decisions",
+            {"text": "choose option A", "step_id": user_step, "event_id": "dec-u1"},
+        )
+        self.assertEqual(saved["revision"], 1)
+        after = self.counts()
+        self.assertEqual(after["decisions"], before["decisions"] + 1)
+        self.assertEqual((after["dispatch_intents"], after["attempts"]), (before["dispatch_intents"], before["attempts"]))
+        self.assertEqual(self.fake.delivered, {})
+        detail = self.result("GET", f"/api/tasks/{task}")
+        self.assertEqual(detail["steps"][1]["done"]["decision_revision"], 1)
+
+    def test_dispatch_rejects_user_step_without_starting_anything(self):
+        task, _ = self.make_card()
+        user_step = self.seed.add_step(task, "approve", "user")["step_id"]
+        before = self.counts()
+        code = self.error_code("POST", f"/api/tasks/{task}/dispatch", {
+            "step_id": user_step, "text": "approve", "target": TARGET, "event_id": "u-dispatch",
+        }, status=400)
+        self.assertEqual(code, "invalid_input")
+        self.assertEqual(self.counts(), before)
+        self.assertEqual(self.fake.delivered, {})
+
 
 class SaveAndSendTest(ServiceCase):
     def test_save_and_send_makes_one_decision_one_intent_and_no_delivery_until_the_dispatcher_runs(self):

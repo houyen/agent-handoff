@@ -40,6 +40,12 @@ def build_parser() -> argparse.ArgumentParser:
     add_step.add_argument("--accept-run", action="append", default=[],
                           help="'TEXT|COMMAND ARGS': a machine criterion the board runs itself after the attempt succeeds")
     add_step.add_argument("--max-loops", type=int, default=2)
+    done_step = step.add_parser("done")
+    done_step.add_argument("--task", required=True)
+    done_step.add_argument("--step", required=True)
+    done_step.add_argument("--note", default="")
+    done_step.add_argument("--by", default="user")
+    done_step.add_argument("--event-id")
 
     artifact = groups.add_parser("artifact").add_subparsers(dest="action", required=True)
     add = artifact.add_parser("add")
@@ -60,6 +66,7 @@ def build_parser() -> argparse.ArgumentParser:
     add_decision = decision.add_parser("add")
     add_decision.add_argument("--task", required=True)
     add_decision.add_argument("--text", required=True)
+    add_decision.add_argument("--step")
     add_decision.add_argument("--by", default="user")
     add_decision.add_argument("--event-id")
 
@@ -476,6 +483,10 @@ def _run_args(args: argparse.Namespace) -> dict:
                 args.task, args.title, args.role, _parse_acceptance(args.accept) + _parse_acceptance_run(args.accept_run),
                 max_loops=args.max_loops
             )
+        if (args.group, args.action) == ("step", "done"):
+            return board.complete_user_step(
+                args.task, args.step, created_by=args.by, note=args.note, event_id=args.event_id
+            )
         if (args.group, args.action) == ("artifact", "add"):
             return board.add_artifact(
                 args.task, args.file, args.kind, name=args.name, created_by=args.by, event_id=args.event_id
@@ -485,7 +496,9 @@ def _run_args(args: argparse.Namespace) -> dict:
         if (args.group, args.action) == ("artifact", "open"):
             return board.open_artifact(args.artifact, version=args.version)
         if (args.group, args.action) == ("decision", "add"):
-            return board.record_decision(args.task, args.text, created_by=args.by, event_id=args.event_id)
+            return board.record_decision(
+                args.task, args.text, created_by=args.by, event_id=args.event_id, step_id=args.step
+            )
         if (args.group, args.action) == ("intent", "submit"):
             target = {"adapter": args.adapter, "session_ref": args.session}
             if args.expect:

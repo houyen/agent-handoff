@@ -328,6 +328,67 @@ class Board:
             "UPDATE tasks SET revision = revision + 1, updated_at = ? WHERE task_id = ?", (utc_now(), task_id)
         )
 
+    def _require_user_step(self, task_id: str, step_id: str) -> None:
+        if not isinstance(step_id, str) or not step_id.strip():
+            raise InvalidInput("step_id must be a non-empty string")
+        step = self.store.conn.execute(
+            "SELECT task_id, role FROM steps WHERE step_id = ?", (step_id,)
+        ).fetchone()
+        if step is None or step["task_id"] != task_id:
+            raise NotFound(f"step {step_id} does not belong to task {task_id}")
+        if step["role"] != "user":
+            raise InvalidInput(f"step {step_id} has role {step['role']!r}; only user steps can be marked done")
+
+    def step_done(self, step_id: str) -> dict | None:
+        row = self.store.conn.execute(
+            "SELECT value FROM settings WHERE key = ?", (f"step_done:{step_id}",)
+        ).fetchone()
+        return json.loads(row["value"]) if row else None
+
+    def complete_user_step(
+        self,
+        task_id: str,
+        step_id: str,
+        created_by: str = "user",
+        note: str = "",
+        decision_revision: int | None = None,
+        event_id: str | None = None,
+    ) -> dict:
+        """Mark a user step done without starting any agent. Idempotent if already done."""
+        if not isinstance(created_by, str) or not created_by.strip() or len(created_by.strip()) > 80:
+            raise InvalidInput("created_by must be 1 to 80 characters")
+        if note is None:
+            note = ""
+        if not isinstance(note, str):
+            raise InvalidInput("note must be text")
+        clean_note = note.strip()
+        if len(clean_note) > 500:
+            raise InvalidInput("note must be at most 500 characters")
+        if decision_revision is not None and (isinstance(decision_revision, bool) or not isinstance(decision_revision, int)):
+            raise InvalidInput("decision_revision must be an integer")
+
+        def operation() -> dict:
+            self._require_task(task_id)
+            self._require_user_step(task_id, step_id)
+            existing = self.step_done(step_id)
+            if existing is not None:
+                return {"task_id": task_id, "step_id": step_id, "done": existing}
+            now = utc_now()
+            record = {
+                "at": now,
+                "by": created_by.strip(),
+                "decision_revision": decision_revision,
+                "note": clean_note,
+            }
+            self.store.conn.execute(
+                "INSERT INTO settings (key, value, updated_at) VALUES (?, ?, ?)",
+                (f"step_done:{step_id}", json.dumps(record, sort_keys=True), now),
+            )
+            self._touch_task(task_id)
+            return {"task_id": task_id, "step_id": step_id, "done": record}
+
+        return self.store.run_idempotent(event_id, "step.done", operation)
+
     # ---- decisions, intents, attempts (milestone 3) ---------------------------------------
 
     def record_decision(
@@ -338,11 +399,27 @@ class Board:
         event_id: str | None = None,
         expected_revision: int | None = None,
         viewed_artifacts: list[dict] | None = None,
+        step_id: str | None = None,
     ) -> dict:
         def operation() -> dict:
             self._require_task(task_id)
             self._check_view(task_id, expected_revision, viewed_artifacts)
+            if step_id is not None:
+                self._require_user_step(task_id, step_id)
             result = intents.record_decision(self.store.conn, task_id, text, created_by)
+            if step_id is not None:
+                now = utc_now()
+                record = {
+                    "at": now,
+                    "by": created_by.strip() or "user",
+                    "decision_revision": result["revision"],
+                    "note": "",
+                }
+                self.store.conn.execute(
+                    "INSERT INTO settings (key, value, updated_at) VALUES (?, ?, ?)"
+                    " ON CONFLICT (key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
+                    (f"step_done:{step_id}", json.dumps(record, sort_keys=True), now),
+                )
             self._touch_task(task_id)
             return result
 

@@ -233,3 +233,36 @@ class CliDispatchCommandsTest(TempDirTestCase):
         base = ["intent", "submit", "--task", task, "--step", step, "--adapter", "orca-terminal", "--session", "x"]
         self.assertEqual(self.run_cli(*base, "--expect", "novalue").returncode, 2)
         self.assertEqual(self.run_cli(*base, "--input", "garbage").returncode, 2)
+
+    def test_step_done_and_decision_add_with_step_cli_round_trip(self):
+        repo = make_git_repo(self.tmp, "book")
+        task = self.ok("task", "create", "--repo", str(repo), "--title", "user step cli")["task_id"]
+        impl_step = self.ok("step", "add", "--task", task, "--title", "code", "--role", "implementer")["step_id"]
+        user_step_a = self.ok("step", "add", "--task", task, "--title", "review a", "--role", "user")["step_id"]
+        user_step_b = self.ok("step", "add", "--task", task, "--title", "review b", "--role", "user")["step_id"]
+
+        # Rejecting non-user step with exit code 2.
+        self.assertEqual(self.run_cli("step", "done", "--task", task, "--step", impl_step).returncode, 2)
+        self.assertEqual(
+            self.run_cli("decision", "add", "--task", task, "--text", "nope", "--step", impl_step).returncode, 2
+        )
+
+        # Marking a user step done directly is idempotent.
+        done = self.ok(
+            "step", "done", "--task", task, "--step", user_step_a, "--note", "verified", "--by", "alice", "--event-id", "sd1",
+        )
+        again = self.ok(
+            "step", "done", "--task", task, "--step", user_step_a, "--note", "verified", "--by", "alice", "--event-id", "sd1",
+        )
+        self.assertEqual(done, again)
+        self.assertEqual(done["step_id"], user_step_a)
+        self.assertEqual(done["done"]["note"], "verified")
+        self.assertEqual(done["done"]["by"], "alice")
+
+        # Recording a decision bound to a user step completes that step too.
+        decided = self.ok("decision", "add", "--task", task, "--text", "ship option b", "--step", user_step_b)
+        self.assertEqual(decided["revision"], 1)
+        board = Board(self.home)
+        self.addCleanup(board.close)
+        self.assertEqual(board.step_done(user_step_a)["note"], "verified")
+        self.assertEqual(board.step_done(user_step_b)["decision_revision"], 1)

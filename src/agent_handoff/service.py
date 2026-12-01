@@ -223,6 +223,7 @@ class AgentHandoffService:
             ("POST", r"^/api/tasks$", self._post_task),
             ("GET", r"^/api/tasks/([^/]+)$", self._get_task),
             ("POST", r"^/api/tasks/([^/]+)/steps$", self._post_step),
+            ("POST", r"^/api/tasks/([^/]+)/steps/([^/]+)/done$", self._post_step_done),
             ("GET", r"^/api/artifacts/([^/]+)/versions/(\d+)/preview$", self._get_preview),
             ("GET", r"^/api/artifacts/([^/]+)/versions/(\d+)/content$", self._get_content),
             ("POST", r"^/api/tasks/([^/]+)/comments$", self._post_comment),
@@ -387,6 +388,23 @@ class AgentHandoffService:
         with self.lock:
             return self.board.add_step(task_id, title, role, acceptance=acceptance, event_id=event_id)
 
+    def _post_step_done(self, who, _query, body, task_id, step_id):
+        who.require_user()
+        event_id = _require_event_id(body)
+        raw_note = body.get("note", "")
+        if raw_note is None:
+            raw_note = ""
+        if not isinstance(raw_note, str):
+            raise InvalidInput("note must be text")
+        note = raw_note.strip()
+        if len(note) > 500:
+            raise InvalidInput("note must be at most 500 characters")
+        with self.lock:
+            result = self.board.complete_user_step(
+                task_id, step_id, created_by="user", note=note, event_id=event_id
+            )
+            return {**result, "task_revision": self.board.get_task(task_id)["revision"]}
+
     def _post_comment(self, who, _query, body, task_id):
         who.require_task(task_id)
         if not who.is_user and who.scope not in ("comment", "write"):
@@ -398,10 +416,15 @@ class AgentHandoffService:
 
     def _post_decision(self, who, _query, body, task_id):
         who.require_user()
+        raw_step_id = body.get("step_id")
+        if raw_step_id is not None and (not isinstance(raw_step_id, str) or not raw_step_id.strip()):
+            raise InvalidInput("step_id must be a non-empty string")
+        step_id = raw_step_id.strip() if isinstance(raw_step_id, str) else None
         with self.lock:
             decision = self.board.record_decision(
                 task_id, str(body.get("text", "")), created_by="user", event_id=body.get("event_id"),
                 expected_revision=body.get("expected_revision"), viewed_artifacts=body.get("viewed_artifacts"),
+                step_id=step_id,
             )
             return {**decision, "task_revision": self.board.get_task(task_id)["revision"]}
 
@@ -414,10 +437,12 @@ class AgentHandoffService:
         step_id = str(body.get("step_id", ""))
         inputs = _parse_dispatch_inputs(body.get("inputs"))
         with self.lock:
+            step_role = self.board.step_role(task_id, step_id)
+            if step_role == "user":
+                raise InvalidInput("a user step cannot be dispatched to an agent")
             if target.get("adapter") == "orca-orchestration":
                 target = self._profile_target(task_id, target)
             if inputs is None:
-                step_role = self.board.step_role(task_id, step_id)
                 inputs = self.board.default_dispatch_inputs(task_id, step_role=step_role)
             result = self.board.decide_and_dispatch(
                 task_id, step_id, str(body.get("text", "")), target, event_id=event_id,

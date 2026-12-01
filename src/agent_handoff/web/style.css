@@ -664,6 +664,7 @@ button, input, select, textarea {
 .acceptance { margin-bottom: 0; padding-left: 20px; }
 
 .meta, .note, .acceptance { color: var(--muted); font-size: 13px; }
+.user-step-done-note { overflow-wrap: anywhere; }
 .alert > * + *, .session-controls > * + *, .worktree > * + *, .artifact > * + *, .comment > * + * { margin-top: var(--space-2); }
 
 .worktree, .artifact, .comment, .history-group {
