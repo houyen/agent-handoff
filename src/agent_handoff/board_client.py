@@ -11,6 +11,7 @@ import hashlib
 import json
 import os
 import time
+from uuid import uuid4
 from pathlib import Path
 from typing import Callable
 from urllib.parse import quote
@@ -236,3 +237,24 @@ def accept_artifact(
         raise InvalidInput("--version must be a positive integer")
     path = f"/api/artifacts/{quote(artifact_id, safe='')}/versions/{version}/accept"
     return _post(url, home, "artifact-accept", path, {"note": note}, event_id=event_id)
+
+
+def update_check(
+    url: str | None,
+    home: Path | str,
+    attempt_id: str,
+    index: int,
+    action: str,
+    *,
+    note: str = "",
+    event_id: str | None = None,
+) -> dict:
+    if isinstance(index, bool) or not isinstance(index, int) or index < 0:
+        raise InvalidInput("--index must be a non-negative integer")
+    if action not in ("rerun", "accept"):
+        raise InvalidInput("unknown check action")
+    path = f"/api/attempts/{quote(attempt_id, safe='')}/checks/{index}/{action}"
+    body = {"note": note} if action == "accept" else {}
+    # The same command may act on a later check result after another run.
+    event = f"board-check-{action}-{uuid4().hex}" if event_id is None else event_id
+    return _post(url, home, f"check-{action}", path, body, event_id=event)

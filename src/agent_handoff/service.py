@@ -236,6 +236,7 @@ class AgentHandoffService:
             ("POST", r"^/api/tasks/([^/]+)/dispatch$", self._post_dispatch),
             ("POST", r"^/api/intents/([^/]+)/resend$", self._post_resend),
             ("GET", r"^/api/attempts/([^/]+)$", self._get_attempt),
+            ("POST", r"^/api/attempts/([^/]+)/checks/([0-9]+)/(rerun|accept)$", self._post_check_action),
             ("POST", r"^/api/attempts/([^/]+)/artifacts$", self._post_attempt_artifact),
             ("POST", r"^/api/attempts/([^/]+)/complete$", self._post_attempt_complete),
             ("POST", r"^/api/agents/([^/]+)/unblock$", self._post_unblock),
@@ -368,6 +369,15 @@ class AgentHandoffService:
             return self.board.accept_verdict(artifact_id, int(version), note=body.get("note", ""), event_id=event_id)
 
     # ---- write handlers -------------------------------------------------------------------
+
+    def _post_check_action(self, who, _query, body, attempt_id, index, action):
+        who.require_user()
+        event_id = _require_event_id(body)
+        with self.lock:
+            return self.board.update_machine_check(
+                attempt_id, int(index), action, event_id=event_id,
+                note=body.get("note", "") if action == "accept" else "",
+            )
 
     def _checkout_for_repo(self, repo_id: str) -> str:
         conn = self.board.store.conn

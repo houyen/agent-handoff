@@ -306,6 +306,16 @@ def _add_board_parser(groups: argparse._SubParsersAction) -> None:
     art_accept.add_argument("--note", default="")
     _add_board_common_args(art_accept, write=True)
 
+    check = board_groups.add_parser("check").add_subparsers(dest="action", required=True)
+    rerun = check.add_parser("rerun", help="queue a machine check to run again")
+    accept = check.add_parser("accept", help="accept a failed machine check")
+    accept.add_argument("--note", default="")
+    for command in (rerun, accept):
+        command.add_argument("--attempt", required=True)
+        command.add_argument("--index", type=int, required=True, help="zero-based criterion index")
+        _add_board_common_args(command)
+        command.add_argument("--event-id", help="reuse this id when retrying the same action")
+
 
 def _read_text_arg(text: str | None, text_file: str | None) -> str:
     if text is not None and text_file is not None:
@@ -359,6 +369,11 @@ def _run_board(args: argparse.Namespace) -> dict:
     if args.board_group == "artifact" and args.action == "accept":
         return board_client.accept_artifact(
             args.url, args.home, args.artifact, args.version, note=args.note, event_id=args.event_id
+        )
+    if args.board_group == "check":
+        return board_client.update_check(
+            args.url, args.home, args.attempt, args.index, args.action,
+            note=getattr(args, "note", ""), event_id=args.event_id,
         )
     raise BoardError(f"unknown command: board {args.board_group}")
 

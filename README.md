@@ -127,7 +127,7 @@ agent-handoff board artifact apply --artifact A-1 --version 1
 agent-handoff board artifact accept --artifact A-2 --version 1 --note "Reviewed"
 ```
 
-Every write sends a deterministic `event_id` (overridable with `--event-id`) so retrying the same command is harmless. `board wait` exits `0` when the attempt finishes or has an open agent message, and `3` on timeout. Machine acceptance criteria with commands (`--accept-run`) remain CLI-only via `agent-handoff step add --accept-run`.
+Writes use a deterministic `event_id` by default. `board check rerun --attempt AT-n --index I` and `board check accept --attempt AT-n --index I [--note TEXT]` use a fresh ID for each invocation and a zero-based criterion index. Use `--event-id` to replay the same action. `board wait` exits `0` when the attempt finishes or has an open agent message, and `3` on timeout. Custom machine acceptance commands remain CLI-only via `agent-handoff step add --accept-run`.
 
 ### Model Usage Report
 View per-model attempts, outcomes, elapsed time, and quota usage:

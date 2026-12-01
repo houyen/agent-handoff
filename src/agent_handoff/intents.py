@@ -9,7 +9,9 @@ import hashlib
 import json
 import sqlite3
 from datetime import datetime
+from pathlib import Path
 
+from . import attempt_worktrees
 from .attempts import ACTIVE_STATES, DISPLAY, InvalidTransition, check_transition
 from .lifecycle import READ_ONLY_ROLES
 from .errors import BoardError, InvalidInput, NotFound, VerifierNotIndependent
@@ -390,14 +392,22 @@ def attempt_view(conn: sqlite3.Connection, attempt_id: str) -> dict:
     }
 
 
+def check_working_copy(conn: sqlite3.Connection, attempt_id: str) -> str | None:
+    row = attempt_worktrees.get(conn, attempt_id)
+    if row is not None and row["state"] != "removed" and Path(row["path"]).is_dir():
+        return row["path"]
+    return None
+
+
 def check_info(conn: sqlite3.Connection, attempt_id: str, step_id: str, attempt_state: str) -> list[dict]:
     """One entry per acceptance criterion of the step, saying whether the program has checked it.
 
     status: human (a person judges it), unchecked (marked machine but with no command, so nothing checks it),
-    waiting (the attempt has not succeeded yet), pending (succeeded, the board has not run it yet), passed or failed."""
+    waiting (the attempt has not succeeded yet), pending (ready to run), passed, failed, or accepted."""
     row = conn.execute("SELECT acceptance_json FROM steps WHERE step_id = ?", (step_id,)).fetchone()
     items = json.loads(row["acceptance_json"]) if row else []
     out = []
+    runs_in = None
     for index, item in enumerate(items):
         entry = {"text": item["text"], "check": item["check"]}
         if item["check"] == "human":
@@ -412,8 +422,13 @@ def check_info(conn: sqlite3.Connection, attempt_id: str, step_id: str, attempt_
                 entry.update(exit=result["exit"], seconds=result.get("seconds"), timed_out=result.get("timed_out", False),
                              tail=result.get("tail", ""))
                 entry["status"] = "passed" if result["exit"] == 0 and not result.get("timed_out") else "failed"
+                if "accepted" in result:
+                    entry.update(status="accepted", accepted=result["accepted"])
             else:
                 entry["status"] = "pending" if attempt_state == "succeeded" else "waiting"
+                if entry["status"] == "pending":
+                    runs_in = runs_in or ("working copy" if check_working_copy(conn, attempt_id) else "checkout")
+                    entry["runs_in"] = runs_in
         out.append(entry)
     return out
 

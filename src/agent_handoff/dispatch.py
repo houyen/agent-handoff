@@ -17,10 +17,9 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Callable, Mapping
 
-from . import attempt_worktrees
 from .acceptance_checks import run_check
 from .attempts import ACTIVE_STATES, InvalidTransition
-from .intents import AlreadyReplied, NotStalled, NotSupervised, SessionReleased
+from .intents import AlreadyReplied, NotStalled, NotSupervised, SessionReleased, check_working_copy
 from .board import CHECK_DEFAULT_SECONDS, Board
 from .errors import BoardError, EventConflict, InvalidInput, TransportError
 from .store import utc_now
@@ -422,10 +421,7 @@ class Dispatcher:
 
     def _check_cwd(self, view: dict) -> str | None:
         """Where a criterion runs: the attempt's own working copy if it still has one, else the repository checkout."""
-        row = attempt_worktrees.get(self.board.store.conn, view["attempt_id"])
-        if row is not None and row["state"] != "removed" and Path(row["path"]).is_dir():
-            return row["path"]
-        return self.board.repo_checkout_path(view["task_id"])
+        return check_working_copy(self.board.store.conn, view["attempt_id"]) or self.board.repo_checkout_path(view["task_id"])
 
     def pending_checks(self) -> list[dict]:
         """The commands to run now, as plain jobs, so a caller can run them without holding any lock of its own."""

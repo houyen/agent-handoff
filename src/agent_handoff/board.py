@@ -1152,6 +1152,57 @@ class Board:
                 (f"check:{attempt_id}:{index}", json.dumps(result, sort_keys=True), utc_now()),
             )
 
+    def update_machine_check(self, attempt_id: str, index: int, action: str, *,
+                             event_id: str, note: str = "") -> dict:
+        if action not in ("rerun", "accept"):
+            raise InvalidInput("unknown check action")
+        if not isinstance(note, str):
+            raise InvalidInput("note must be text")
+        note = note.strip()
+
+        def operation() -> dict:
+            attempt = self.get_attempt(attempt_id)
+            if attempt["state"] != "succeeded":
+                raise InvalidInput("only checks of succeeded attempts can be changed")
+            checks = attempt["checks"]
+            if not 0 <= index < len(checks):
+                raise NotFound("no such check on this attempt")
+            check = checks[index]
+            if check["check"] != "machine" or not check.get("run"):
+                raise InvalidInput("only machine criteria with a command can be changed")
+
+            conn = self.store.conn
+            key = f"check:{attempt_id}:{index}"
+            now = utc_now()
+            text = check["text"]
+            if action == "rerun":
+                if check["status"] not in ("failed", "passed", "accepted"):
+                    raise InvalidInput("only completed checks can be run again")
+                conn.execute("DELETE FROM settings WHERE key = ?", (key,))
+                author = "system"
+            else:
+                if check["status"] != "failed":
+                    raise InvalidInput("only failed checks can be accepted")
+                mark = self.check_mark(attempt_id, index)
+                mark["accepted"] = {"by": "user", "at": now, "note": note}
+                conn.execute("UPDATE settings SET value = ?, updated_at = ? WHERE key = ?",
+                             (json.dumps(mark, sort_keys=True), now, key))
+                body, author = f'Accepted the failed check "{text}"', "user"
+                if note:
+                    body += f"\n\n{note}"
+            updated = intents.check_info(conn, attempt_id, attempt["step_id"], attempt["state"])[index]
+            if action == "rerun":
+                body = f'Running "{text}" again (in the {updated["runs_in"]}).'
+            conn.execute(
+                "INSERT INTO comments (task_id, author, author_kind, body, created_at) VALUES (?, ?, ?, ?, ?)",
+                (attempt["task_id"], author, author, body, now),
+            )
+            self._touch_task(attempt["task_id"])
+            updated.pop("run", None)
+            return updated
+
+        return self.store.run_idempotent(event_id, f"check.{action}", operation)
+
     def quota_mark(self, attempt_id: str) -> dict | None:
         """What the account had left right after this attempt ended ({"unreadable": True} if it could not be read)."""
         row = self.store.conn.execute("SELECT value FROM settings WHERE key = ?", (f"quota:{attempt_id}",)).fetchone()

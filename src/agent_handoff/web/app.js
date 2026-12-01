@@ -349,6 +349,8 @@ async function loadDetail(id, banner = '', background = null) {
       return;
     }
     targets = targetData.targets || [];
+    if (drawer && data.steps?.some((step) =>
+      step.intent?.attempts?.at(-1)?.checks?.some((check) => check.status === 'pending'))) drawer.due = true;
     renderDetail(data, targetData, banner);
   } catch {
     if (currentId !== id || sequence !== detailSequence) return;
@@ -479,6 +481,9 @@ function nextAction(data) {
   if (stopped) return result(`Step ${stopped.step.position}: ${stopped.attempt.stalled ? 'the agent stopped' : 'check before sending again'}`, 'show', stopped.step);
   const failed = steps.find(({ step, attempt }) => step.role !== 'user' && failedAttempt(attempt));
   if (failed) return result(`Step ${failed.step.position} failed`, 'retry', failed.step);
+  const failedCheck = steps.find(({ attempt }) => attempt?.state === 'succeeded'
+    && attempt.checks?.some((check) => check.status === 'failed'));
+  if (failedCheck) return result(`Step ${failedCheck.step.position}: check failed`, 'show', failedCheck.step);
   const due = steps.find(({ done }) => !done);
   if (due?.step.role === 'user') return result(`Step ${due.step.position} is yours: ${due.step.title}`, 'done', due.step);
   const active = steps.find(({ running }) => running);
@@ -553,7 +558,8 @@ function renderNextAction(action, steps, chooseStep) {
 function renderStepSendLabel(step, due) {
   if (step.role === 'user') return null;
   if (failedAttempt(step.intent?.attempts?.at(-1))) return 'Change instructions';
-  if (due?.step === step && !due.running && due.attempt?.state !== 'unknown_sent' && due.attempt?.primary_action !== 'reconcile') {
+  if (due?.step === step && !due.running && !['succeeded', 'unknown_sent'].includes(due.attempt?.state)
+    && due.attempt?.primary_action !== 'reconcile') {
     return `Send step ${step.position}`;
   }
   return null;
@@ -572,10 +578,22 @@ function renderStep(step, chooseStep, sendLabel, results = [], openSteps = null,
   if (step.acceptance?.length) children.push(h('ul', { className: 'acceptance' },
     step.acceptance.map((item, index) => {
       const check = latest?.checks?.[index];
-      const line = acceptanceLine(item, check);
-      return h('li', { className: `acceptance-item acceptance-${line.status}` },
-        h('span', { className: 'acceptance-text', text: item.text }),
-        h('span', { className: 'acceptance-state', text: line.detail }), failedCheckOutput(check));
+      const row = h('li');
+      const showCheck = (result) => {
+        const state = acceptanceLine(item, result);
+        const canAct = state.status === 'failed' && item.check === 'machine' && item.run?.length
+          && latest.state === 'succeeded';
+        row.className = `acceptance-item acceptance-${state.status}`;
+        row.replaceChildren(...[
+          h('span', { className: 'acceptance-text', text: item.text }),
+          h('span', { className: 'acceptance-state', text: state.detail }),
+          canAct ? checkActions(latest.attempt_id, index, showCheck) : null,
+          result?.runs_in === 'checkout' ? h('span', { className: 'note', text: 'Runs in your checkout' }) : null,
+          failedCheckOutput(result),
+        ].filter(Boolean));
+      };
+      showCheck(check);
+      return row;
     })));
   if (step.role === 'user') {
     if (step.done) {
@@ -768,9 +786,54 @@ async function removeWorktree(attemptId, button) {
 
 // Round 3 attempt controls and check output
 function failedCheckOutput(check) {
-  if (check?.status !== 'failed' || !check.tail) return null;
+  if (!['failed', 'accepted'].includes(check?.status) || !check.tail) return null;
   return h('details', { className: 'check-output' },
     h('summary', { text: 'Output' }), h('pre', { className: 'note', text: check.tail }));
+}
+function checkActions(attemptId, index, showCheck) {
+  const base = `/api/attempts/${encodeURIComponent(attemptId)}/checks/${index}`;
+  async function post(action, payload, buttons) {
+    if (buttons.some((button) => button.disabled)) return;
+    const key = `check-${action}:${base}`;
+    const drawer = drawerRefresh;
+    buttons.forEach((button) => { button.disabled = true; });
+    try {
+      const result = await api(`${base}/${action}`, {
+        method: 'POST', body: JSON.stringify({ ...payload, event_id: actionId(key, payload) }),
+      });
+      pending.delete(key);
+      if (drawer && drawer === drawerRefresh) {
+        showCheck(result);
+        drawer.due = true;
+        live(action === 'rerun' ? 'Checking again' : 'Check accepted');
+      }
+      refreshBoard();
+    } catch {
+      buttons.forEach((button) => { button.disabled = false; });
+    }
+  }
+  const rerun = h('button', { type: 'button', className: 'secondary', text: 'Run again',
+    onclick: () => post('rerun', {}, [rerun, review]) });
+  const review = h('button', { type: 'button', className: 'secondary', text: 'Accept', onclick: () => {
+    actions.hidden = true;
+    form.hidden = false;
+    note.focus();
+  } });
+  const actions = h('div', { className: 'actions' }, rerun, review);
+  const note = h('input', { type: 'text', value: '', 'aria-label': 'Optional note', placeholder: 'Optional note' });
+  const accept = h('button', { type: 'submit', text: 'Accept' });
+  const cancel = h('button', { type: 'button', className: 'secondary', text: 'Cancel', onclick: () => {
+    form.hidden = true;
+    actions.hidden = false;
+    note.value = '';
+    review.focus();
+  } });
+  const form = h('form', { className: 'check-accept-form', onsubmit: (event) => {
+    event.preventDefault();
+    return post('accept', { note: note.value.trim() }, [accept, cancel]);
+  } }, note, h('div', { className: 'actions' }, accept, cancel));
+  form.hidden = true;
+  return h('div', { className: 'check-actions' }, actions, form);
 }
 function closeSessionControls(attemptId) {
   const close = h('button', { type: 'button', className: 'danger', text: 'Close session', onclick: () => {
@@ -1060,10 +1123,12 @@ function acceptanceLine(item, check) {
   const status = check?.status || (item.check === 'human' ? 'human' : item.run ? 'waiting' : 'unchecked');
   const labels = {
     passed: '✓ Passed', failed: '× Failed', pending: '… Checking', waiting: '… Runs after the attempt succeeds',
+    accepted: '✓ Accepted',
     human: 'A person judges this', unchecked: 'Not checked by the program',
   };
   let detail = labels[status] || '';
   if (status === 'failed' && check) detail += check.timed_out ? ' (timed out)' : ` (exit ${check.exit})`;
+  if (status === 'accepted') detail += ` (failed, exit ${check.exit})`;
   return { status, detail };
 }
 function modelChoiceText(attempt) { return attempt.model_choice ? `Model: ${attempt.model_choice.reason}` : null; }
