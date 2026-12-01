@@ -82,8 +82,12 @@ class FakeOrchestration:
     def read_calls(self) -> list[list[str]]:
         return [c for c in self.calls if c[1:3] == ["orchestration", "worker-read"]]
 
-    def set_state(self, dispatch_id: str, state: str) -> None:
+    def set_state(self, dispatch_id: str, state: str, stage: str | None = None) -> None:
         self.dispatches[dispatch_id]["state"] = state
+        if stage is not None:
+            self.dispatches[dispatch_id]["stage"] = stage
+        else:
+            self.dispatches[dispatch_id].pop("stage", None)
 
     def start_calls(self) -> list[list[str]]:
         return [c for c in self.calls if c[1:3] == ["orchestration", "worker-start"]]
@@ -287,10 +291,11 @@ class FakeOrchestration:
 
     def _worker_show(self, o: dict) -> RunResult:
         dispatch = self.dispatches[o["dispatch"]]
+        default_stage = "settled" if dispatch["state"] in ("succeeded", "failed") else None
         return self._ok({"dispatchId": dispatch["id"], "taskId": dispatch["task_id"], "runId": dispatch["run_id"],
                          "state": dispatch["state"], "terminalState": dispatch["terminal_state"],
                          "activity": dispatch["activity"], "liveness": dispatch["liveness"],
-                         "stage": "settled" if dispatch["state"] in ("succeeded", "failed") else None})
+                         "stage": dispatch.get("stage", default_stage)})
 
     def _worktree_list(self, _o: dict) -> RunResult:
         return self._ok({"worktrees": [dict(w) for w in self.worktrees]})

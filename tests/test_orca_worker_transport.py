@@ -228,6 +228,49 @@ class WorkerTransportTest(TempDirTestCase):
         self.assertNotIn("terminal_tail", evidence)
         self.assertEqual(evidence["reason"], "worker failed on host with no terminal output")
 
+    def test_completion_treats_abandoned_and_cancelled_as_failed_with_host_forensics(self):
+        for idx, (host_state, stage) in enumerate(
+            (("abandoned", "terminal_missing"), ("cancelled", "user_cancelled")), start=1
+        ):
+            with self.subTest(host_state=host_state):
+                req = f"r-{idx}"
+                receipt = self.transport.send("codex-main", "do it", req)
+                dispatch_id = receipt.ref["dispatch_id"]
+                self.fake.set_state(dispatch_id, host_state, stage=stage)
+                self.fake.set_tail(dispatch_id, ["starting", "\x1b[31mworker gone\x1b[0m"])
+                state, evidence = self.transport.completion("codex-main", req, receipt.ref)
+                self.assertEqual(state, "failed")
+                self.assertEqual(evidence["via"], "orca_worker_status")
+                self.assertEqual(evidence["host_state"], host_state)
+                self.assertEqual(evidence["stage"], stage)
+                self.assertEqual(evidence["reason"], f"worker {host_state} on host (stage: {stage})")
+                self.assertEqual(evidence["terminal_tail"], "starting\nworker gone")
+
+                self.fake.set_state(dispatch_id, host_state)
+                self.fake.set_tail(dispatch_id, [])
+                state, evidence = self.transport.completion("codex-main", req, receipt.ref)
+                self.assertEqual(state, "failed")
+                self.assertEqual(evidence["host_state"], host_state)
+                self.assertIsNone(evidence["stage"])
+                self.assertEqual(evidence["reason"], f"worker {host_state} on host")
+                self.assertNotIn("terminal_tail", evidence)
+
+        receipt = self.transport.send("codex-main", "do it", "r-quota")
+        dispatch_id = receipt.ref["dispatch_id"]
+        self.fake.set_state(dispatch_id, "abandoned", stage="terminal_missing")
+        self.fake.set_tail(dispatch_id, ["Error: quota reached. Resets in 10m."])
+        state, evidence = self.transport.completion("codex-main", "r-quota", receipt.ref)
+        self.assertEqual(state, "failed")
+        self.assertEqual(evidence["cause"], "quota")
+        self.assertEqual(evidence["reason"], "Error: quota reached. Resets in 10m.")
+        self.assertIn("gpt-6-luna", self.registry.get("codex-main").blocks)
+
+    def test_completion_returns_none_for_ready_and_unrecognised_host_states(self):
+        receipt = self.transport.send("codex-main", "do it", "r1")
+        self.assertIsNone(self.transport.completion("codex-main", "r1", receipt.ref))
+        self.fake.set_state(receipt.ref["dispatch_id"], "paused", stage="manual")
+        self.assertIsNone(self.transport.completion("codex-main", "r1", receipt.ref))
+
     def test_ambiguous_send_carries_ref_and_tail_on_non_started_state_and_stays_backward_compatible(self):
         plain = AmbiguousSend("lost reply", "r0")
         self.assertEqual(plain.request_id, "r0")

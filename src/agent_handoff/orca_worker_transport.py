@@ -57,6 +57,8 @@ KIND_BY_ORCA_AGENT = {
 }
 # Host dispatch states in which the prompt is known to have reached a started worker.
 STARTED_STATES = frozenset({"ready", "running", "succeeded"})
+# Host dispatch states in which the worker finished without succeeding.
+FAILED_STATES = frozenset({"failed", "abandoned", "cancelled"})
 # A terminal counts as settled (ready to type into, not busy) after this many reads in a row show no new
 # output. Observed: a start-up spinner prints constantly, an idle agent only redraws now and then.
 SETTLE_READS = 3
@@ -643,6 +645,17 @@ class OrcaWorkerTransport:
 
     # ---- completion ----------------------------------------------------------------------
 
+    @staticmethod
+    def _failed_reason(state: str, stage: str | None, has_tail: bool) -> str:
+        if state == "failed":
+            return (
+                "worker failed on host without reporting"
+                if has_tail
+                else "worker failed on host with no terminal output"
+            )
+        base = f"worker {state} on host"
+        return f"{base} (stage: {stage})" if stage else base
+
     def completion(self, session_ref: str, request_id: str, ref: dict) -> tuple[str, dict] | None:
         """Report running, succeeded or failed from durable dispatch state, or None while nothing is settled."""
         dispatch_id = ref.get("dispatch_id")
@@ -660,7 +673,7 @@ class OrcaWorkerTransport:
         evidence = {"via": "orca_worker_status", "ref": ref, "host_state": status.state, "stage": status.stage}
         if status.state == "succeeded":
             return "succeeded", evidence
-        if status.state == "failed":
+        if status.state in FAILED_STATES:
             rows = self._read_worker_tail(dispatch_id, limit=30)
             tail = format_tail(rows)
             if tail:
@@ -671,11 +684,7 @@ class OrcaWorkerTransport:
                 evidence["reason"] = cause["excerpt"]
                 self._apply_stop_cause(session_ref, ref, cause)
             else:
-                evidence["reason"] = (
-                    "worker failed on host without reporting"
-                    if tail
-                    else "worker failed on host with no terminal output"
-                )
+                evidence["reason"] = self._failed_reason(status.state, status.stage, bool(tail))
             return "failed", evidence
         if status.state == "running":
             return "running", evidence

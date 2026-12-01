@@ -135,6 +135,55 @@ class OrchestrationDispatchTest(OrchestrationBase):
         self.assertIn("usage limit reached", evidence["terminal_tail"])
         self.assertIn("gpt-6-luna", self.registry.get("codex-main").blocks)
 
+    def test_an_abandoned_worker_ends_failed_can_be_sent_again_and_keeps_its_untouched_worktree(self):
+        from pathlib import Path
+
+        from agent_handoff import attempt_worktrees as store
+        from agent_handoff import views
+        from agent_handoff.worktree_manager import WorktreeManager
+
+        self.orca.workspaces = self.tmp / "workspaces"
+        self.orca.workspaces.mkdir()
+        cli = OrcaCli(binary="/fake/orca", runner=self.orca)
+        transport = OrcaWorkerTransport(cli, self.registry, namespace="ns")
+        manager = WorktreeManager(self.board, cli, "ns")
+        dispatcher = Dispatcher(self.board, {"orca-orchestration": transport}, worker_id="w1", worktrees=manager)
+        target = {"adapter": "orca-orchestration", "session_ref": f"codex-main@isolated:{self.repo}"}
+
+        intent = self.submit(target=target)
+        dispatcher.run_once()
+        first = self.board.get_intent(intent["intent_key"])["attempts"][-1]
+        self.assertEqual(first["state"], "accepted")
+        row = store.get(self.board.store.conn, first["attempt_id"])
+        self.assertTrue(Path(row["path"]).is_dir())
+
+        dispatch_id = first["events"][-1]["evidence"]["ref"]["dispatch_id"]
+        self.orca.set_state(dispatch_id, "abandoned", stage="terminal_missing")
+        moved = dispatcher.collect_completions()
+        self.assertEqual([v["state"] for v in moved], ["failed"])
+
+        failed = self.attempt(first["attempt_id"])
+        self.assertEqual(failed["state"], "failed")
+        self.assertTrue(failed["can_resend"])
+        evidence = failed["events"][-1]["evidence"]
+        self.assertEqual(evidence["via"], "orca_worker_status")
+        self.assertEqual(evidence["host_state"], "abandoned")
+        self.assertEqual(evidence["stage"], "terminal_missing")
+        self.assertEqual(evidence["reason"], "worker abandoned on host (stage: terminal_missing)")
+        self.assertEqual(views.derive_status(self.board.store.conn, self.task, self.board)["status"], "needs_user")
+
+        self.assertEqual(dispatcher.manage_worktrees(), [])
+        self.assertTrue(Path(row["path"]).is_dir())
+        self.assertEqual(len(self.orca.worktrees), 1)
+        self.assertEqual(store.get(self.board.store.conn, first["attempt_id"])["state"], "captured")
+
+        self.board.resend(intent["intent_key"])
+        dispatcher.run_once()
+        attempts = self.board.get_intent(intent["intent_key"])["attempts"]
+        self.assertEqual(len(attempts), 2)
+        self.assertEqual(attempts[-1]["state"], "accepted")
+        self.assertEqual(len(self.orca.start_calls()), 2)
+
 
 class SessionLifecycleTest(OrchestrationBase):
     """The board starts every worker kept open and releases it itself, only after the result is stored."""
