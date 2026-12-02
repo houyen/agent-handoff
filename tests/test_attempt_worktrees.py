@@ -50,7 +50,10 @@ class AttemptWorktreesTest(TempDirTestCase):
         return aw.register(self.conn, attempt or self.at, *ARGS)
 
     def test_schema_version_is_current_and_table_exists(self):
-        self.assertEqual(SCHEMA_VERSION, 8)
+        from agent_handoff.store import MIGRATIONS_DIR
+
+        newest = max(int(path.name[:3]) for path in MIGRATIONS_DIR.glob("[0-9][0-9][0-9]_*.sql"))
+        self.assertEqual(SCHEMA_VERSION, newest)
         self.assertEqual(self.conn.execute("PRAGMA user_version").fetchone()[0], SCHEMA_VERSION)
         cols = [r[1] for r in self.conn.execute("PRAGMA table_info(attempt_worktrees)")]
         self.assertEqual(

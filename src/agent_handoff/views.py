@@ -164,7 +164,7 @@ def _message_preview(message: dict, limit: int = 90) -> str:
 
 
 def derive_status(conn: sqlite3.Connection, task_id: str, board: Board | None = None) -> dict:
-    steps = conn.execute("SELECT step_id, position, role FROM steps WHERE task_id = ? ORDER BY position", (task_id,)).fetchall()
+    steps = conn.execute("SELECT step_id, position, role FROM steps WHERE task_id = ? AND voided_at IS NULL ORDER BY position", (task_id,)).fetchall()
     reasons: list[str] = []
     active_label: str | None = None
     active_agent: str | None = None

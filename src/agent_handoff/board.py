@@ -171,6 +171,8 @@ class Board:
                 "role": r["role"],
                 "acceptance": json.loads(r["acceptance_json"]),
                 "max_loops": r["max_loops"],
+                "voided_at": r["voided_at"],
+                "void_reason": r["void_reason"],
             }
             for r in conn.execute("SELECT * FROM steps WHERE task_id = ? ORDER BY position", (task_id,))
         ]
