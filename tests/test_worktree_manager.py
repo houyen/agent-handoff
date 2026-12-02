@@ -206,16 +206,23 @@ class SweepTest(ManagerBase):
         self.assertEqual(self.manager.sweep(), [])
         self.assertEqual(self.row(self.attempt)["state"], "created")
 
-    def test_a_succeeded_attempt_is_saved_then_removed_once_the_card_is_done(self):
-        self.board.add_step(self.task, "second step", "implementer")  # card is not done while a step has no attempt
+    def test_a_succeeded_attempt_is_saved_then_removed_once_its_step_is_done(self):
+        self.board.add_step(self.task, "second step", "implementer")  # the card stays open; this step does not
+        self.assertEqual(self.manager.sweep(), [])  # still running: nothing happens
         self.finish(self.attempt)
-        self.assertEqual(self.manager.sweep(), [])
-        self.assertEqual(self.row(self.attempt)["state"], "captured")
-        self.assertTrue(Path(self.row(self.attempt)["path"]).is_dir())
-        self.board.store.conn.execute("DELETE FROM steps WHERE position = 2")
         removed = self.manager.sweep()
         self.assertEqual([r["attempt_id"] for r in removed], [self.attempt])
         self.assertEqual(self.orca.worktrees, [])
+        self.assertIsNotNone(removed[0]["diff_artifact_id"])  # what the agent wrote stays on the card
+
+    def test_a_copy_whose_step_is_not_done_yet_is_saved_and_kept(self):
+        self.finish(self.attempt)
+        self.board.store.conn.execute(
+            "UPDATE steps SET acceptance_json = ? WHERE step_id = ?",
+            ('[{"text": "tests pass", "check": "machine", "run": ["true"]}]', self.step))
+        self.assertEqual(self.manager.sweep(), [])  # the check has not run: the step is not done
+        self.assertEqual(self.row(self.attempt)["state"], "captured")
+        self.assertTrue(Path(self.row(self.attempt)["path"]).is_dir())
 
     def test_a_failed_attempt_with_changes_keeps_its_worktree_as_evidence(self):
         self.finish(self.attempt, "failed")

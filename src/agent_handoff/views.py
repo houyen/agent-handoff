@@ -270,6 +270,15 @@ def derive_status(conn: sqlite3.Connection, task_id: str, board: Board | None = 
     }
 
 
+def step_is_done(conn: sqlite3.Connection, task_id: str, step_id: str, board: Board | None = None) -> bool:
+    """True when the step counts as done on its card: its latest attempt succeeded and no check failed or is pending."""
+    live = [r["step_id"] for r in conn.execute(
+        "SELECT step_id FROM steps WHERE task_id = ? AND voided_at IS NULL ORDER BY position", (task_id,))]
+    if step_id not in live:
+        return False
+    return derive_status(conn, task_id, board)["step_states"][live.index(step_id)] == "done"
+
+
 def board_overview(
     board: Board, repo_id: str | None = None, needs_user_only: bool = False, query: str | None = None
 ) -> dict:

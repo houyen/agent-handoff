@@ -400,7 +400,12 @@ class WorktreeManager:
                         if ready is None or ready(view):
                             removed.append(self.remove(attempt_id))
                     continue
-                if views.derive_status(conn, view["task_id"], self._board)["status"] == "done":
+                # The saved diff is on the card, so the copy is not needed once its own step is done; the card
+                # may wait on later steps (often a person's review) for days. Keeping it open is the user's call.
+                if self._board.keep_open_requested(attempt_id):
+                    continue
+                step_done = views.step_is_done(conn, view["task_id"], view["step_id"], self._board)
+                if step_done or views.derive_status(conn, view["task_id"], self._board)["status"] == "done":
                     if ready is None or ready(view):
                         removed.append(self.remove(attempt_id))
             except (WorktreeChanged, WorktreeNotRemovable, TransportError, GitError, BoardError):

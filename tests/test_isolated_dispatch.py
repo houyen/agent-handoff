@@ -208,3 +208,39 @@ class WorktreeApiTest(ServiceCase):
         self.assertEqual(self.error_code("POST", "/api/attempts/AT-999/worktree/remove", {}, status=404), "not_found")
         token = self.seed.issue_capability(task, "comment", label="codex-worker")
         self.assertEqual(self.error_code("POST", f"/api/attempts/{attempt}/worktree/remove", {}, token=token, status=403), "forbidden")
+
+
+class StepDoneRemovalTest(IsolatedBase):
+    """A working copy goes once its own step is done; the card does not have to be finished first."""
+
+    def setUp(self):
+        super().setUp()
+        self.board.add_step(self.task, "look at it", "user")  # keeps the card open after the first step
+
+    def finish(self, attempt):
+        dispatch_id = next(iter(self.orca.dispatches))
+        self.board.complete_attempt(attempt["attempt_id"], "succeeded", {"via": "cli"})
+        self.orca.set_state(dispatch_id, "succeeded")
+
+    def test_the_copy_is_removed_when_its_step_is_done_though_the_card_is_not(self):
+        attempt = self.send()
+        row = store.get(self.board.store.conn, attempt["attempt_id"])
+        (Path(row["path"]) / "feature.py").write_text("print('hi')\n", encoding="utf-8")
+        self.finish(attempt)
+        removed = self.dispatcher.manage_worktrees()
+        self.assertEqual([r["attempt_id"] for r in removed], [attempt["attempt_id"]])
+        self.assertFalse(Path(row["path"]).exists())
+        shown = self.board.get_attempt(attempt["attempt_id"])["worktree"]
+        self.assertIn(b"feature.py", Path(self.board.open_artifact(shown["diff_artifact_id"])["path"]).read_bytes())
+
+    def test_a_copy_the_user_asked_to_keep_is_never_removed(self):
+        attempt = self.send()
+        self.board.request_keep_open(attempt["attempt_id"])
+        self.finish(attempt)
+        self.assertEqual(self.dispatcher.manage_worktrees(), [])
+        self.assertEqual(len(self.orca.worktrees), 1)
+
+    def test_a_step_that_failed_keeps_its_copy(self):
+        attempt = self.send()
+        self.board.complete_attempt(attempt["attempt_id"], "failed", {"via": "cli"})
+        self.assertEqual(self.dispatcher.manage_worktrees(), [])
