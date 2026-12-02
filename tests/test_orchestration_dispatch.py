@@ -449,6 +449,19 @@ class StalledAttemptTest(OrchestrationBase):
         self.assertEqual(self.dispatcher.watch_stalls(), [])
         self.assertIsNone(self.view()["stalled"])
 
+    def test_a_worker_whose_terminal_is_gone_is_stalled_even_without_an_idle_reading(self):
+        self.orca.set_activity(self.dispatch_id, "unknown", liveness="unverifiable")
+        self.dispatcher.watch_stalls()
+        self.advance(self.AFTER + 1)
+        self.assertEqual([v["attempt_id"] for v in self.dispatcher.watch_stalls()], [self.attempt])
+        self.assertIsNotNone(self.view()["stalled"])
+
+    def test_an_unverifiable_worker_that_still_works_is_not_stalled(self):
+        self.orca.set_activity(self.dispatch_id, "working", liveness="unverifiable")
+        self.dispatcher.watch_stalls()
+        self.advance(self.AFTER * 3)
+        self.assertEqual(self.dispatcher.watch_stalls(), [])
+
     def test_a_finished_attempt_drops_the_signal(self):
         self.orca.set_activity(self.dispatch_id, "idle")
         self.dispatcher.watch_stalls()

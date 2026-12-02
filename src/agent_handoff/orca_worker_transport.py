@@ -512,13 +512,15 @@ class OrcaWorkerTransport:
     def observe(self, ref: dict) -> dict:
         """What the host shows for an unsettled worker: state, stage, and whether nothing is running.
 
-        `idle` is True when the agent is idle or its process is gone. A worker the host calls `running` is never
+        `idle` is True when the agent is idle or its process is gone (exited, or the host can no longer verify it and
+        sees no work). A worker the host calls `running` is never
         idle, however quiet its output."""
         dispatch_id = ref.get("dispatch_id")
         if not dispatch_id:
             return {"idle": False, "state": None, "stage": None}
         status = self._orchestration.worker_status(dispatch_id)
-        idle = status.state != "running" and (status.activity == "idle" or status.liveness == "exited")
+        gone = status.liveness == "exited" or (status.liveness == "unverifiable" and status.activity != "working")
+        idle = status.state != "running" and (status.activity == "idle" or gone)
         return {"idle": idle, "state": status.state, "stage": status.stage}
 
     def _read_worker_tail(self, dispatch_id: str, limit: int = 30) -> list:

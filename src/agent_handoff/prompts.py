@@ -136,6 +136,8 @@ class ContextPrompt:
                 f"2. Report the result: {self._prefix} attempt complete --attempt {view['attempt_id']} "
                 "--outcome succeeded --note \"<one line>\"",
             ]
+        if step["role"] == "implementer":
+            lines.append("The board captures the repository diff itself: do not attach a diff or patch file of your changes.")
         lines += [
             "If the step does not say where to write a file, write it under a temporary directory, not in the repository.",
             "If you cannot finish, use --outcome failed with a one-line note. Do nothing outside this step.",

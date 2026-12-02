@@ -59,6 +59,10 @@ class PromptLoopTest(TempDirTestCase):
         _, prompt = self.dispatch()
         self.assertIn("temporary directory, not in the repository", prompt)
 
+    def test_an_implementer_prompt_says_the_board_captures_the_diff(self):
+        _, prompt = self.dispatch()
+        self.assertIn("do not attach a diff", prompt)
+
     def test_the_input_command_in_the_prompt_exports_a_named_verified_copy(self):
         _, prompt = self.dispatch()
         self.assertIn("table.csv (", prompt)
