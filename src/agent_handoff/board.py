@@ -132,7 +132,13 @@ class Board:
             position = conn.execute(
                 "SELECT COALESCE(MAX(position), 0) + 1 FROM steps WHERE task_id = ?", (task_id,)
             ).fetchone()[0]
-            step_id = f"{task_id}.S{position}"
+            # Ids are never reused after a removal renumbers positions, so take the highest suffix in use.
+            suffixes = [
+                int(row["step_id"].rsplit(".S", 1)[1])
+                for row in conn.execute("SELECT step_id FROM steps WHERE task_id = ?", (task_id,))
+                if row["step_id"].rsplit(".S", 1)[1].isdigit()
+            ]
+            step_id = f"{task_id}.S{max(suffixes, default=0) + 1}"
             conn.execute(
                 "INSERT INTO steps (step_id, task_id, position, title, role, acceptance_json, max_loops, created_at)"
                 " VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
@@ -142,6 +148,148 @@ class Board:
             return {"step_id": step_id, "position": position, "role": role}
 
         return self.store.run_idempotent(event_id, "step.add", operation)
+
+    def rename_task(self, task_id: str, title: str, event_id: str | None = None) -> dict:
+        if not isinstance(title, str) or not title.strip():
+            raise InvalidInput("title must not be empty")
+
+        def operation() -> dict:
+            self._require_task(task_id)
+            self.store.conn.execute("UPDATE tasks SET title = ? WHERE task_id = ?", (title.strip(), task_id))
+            self._touch_task(task_id)
+            return {"task_id": task_id, "title": title.strip()}
+
+        return self.store.run_idempotent(event_id, "task.rename", operation)
+
+    def _require_step(self, task_id: str, step_id: str):
+        row = self.store.conn.execute(
+            "SELECT * FROM steps WHERE step_id = ? AND task_id = ?", (step_id, task_id)
+        ).fetchone()
+        if row is None:
+            raise NotFound(f"step {step_id} not found in task {task_id}")
+        return row
+
+    def _step_has_history(self, step_id: str) -> bool:
+        """True once the step was sent, or (for a user step) marked done. Such a step is never erased or reshaped."""
+        conn = self.store.conn
+        sent = conn.execute("SELECT 1 FROM dispatch_intents WHERE step_id = ? LIMIT 1", (step_id,)).fetchone()
+        done = conn.execute("SELECT 1 FROM settings WHERE key = ?", (f"step_done:{step_id}",)).fetchone()
+        return bool(sent or done)
+
+    def _step_has_active_attempt(self, step_id: str) -> bool:
+        marks = ",".join("?" for _ in ACTIVE_STATES)
+        row = self.store.conn.execute(
+            "SELECT 1 FROM attempts a JOIN dispatch_intents i ON i.intent_key = a.intent_key"
+            f" WHERE i.step_id = ? AND a.state IN ({marks}) LIMIT 1",
+            (step_id, *sorted(ACTIVE_STATES)),
+        ).fetchone()
+        return row is not None
+
+    def update_step(
+        self,
+        task_id: str,
+        step_id: str,
+        title: str | None = None,
+        role: str | None = None,
+        acceptance: list[dict] | None = None,
+        event_id: str | None = None,
+    ) -> dict:
+        """Change a step. A step that was sent (or marked done) only takes a new title."""
+        if title is None and role is None and acceptance is None:
+            raise InvalidInput("give a title, role or acceptance to change")
+        if title is not None and not (isinstance(title, str) and title.strip()):
+            raise InvalidInput("title must not be empty")
+        if role is not None and role not in ROLES:
+            raise InvalidInput(f"role must be one of {ROLES}")
+        items = _validate_acceptance(acceptance) if acceptance is not None else None
+
+        def operation() -> dict:
+            conn = self.store.conn
+            self._require_task(task_id)
+            step = self._require_step(task_id, step_id)
+            if step["voided_at"]:
+                raise InvalidInput(f"step {step_id} is voided")
+            if (role is not None or items is not None) and self._step_has_history(step_id):
+                raise InvalidInput(f"step {step_id} was already used: only its title can change")
+            conn.execute(
+                "UPDATE steps SET title = ?, role = ?, acceptance_json = ? WHERE step_id = ?",
+                (
+                    title.strip() if title is not None else step["title"],
+                    role if role is not None else step["role"],
+                    json.dumps(items) if items is not None else step["acceptance_json"],
+                    step_id,
+                ),
+            )
+            self._touch_task(task_id)
+            return {"step_id": step_id}
+
+        return self.store.run_idempotent(event_id, "step.update", operation)
+
+    def remove_step(self, task_id: str, step_id: str, reason: str = "", event_id: str | None = None) -> dict:
+        """Erase a step that was never used (later positions close the gap); void one that has history."""
+
+        def operation() -> dict:
+            conn = self.store.conn
+            self._require_task(task_id)
+            step = self._require_step(task_id, step_id)
+            if step["voided_at"]:
+                return {"step_id": step_id, "mode": "voided"}
+            if self._step_has_active_attempt(step_id):
+                raise InvalidInput(f"step {step_id} has an attempt in progress: cancel it first")
+            if self._step_has_history(step_id):
+                conn.execute(
+                    "UPDATE steps SET voided_at = ?, void_reason = ? WHERE step_id = ?",
+                    (utc_now(), (reason or "").strip() or "removed", step_id),
+                )
+                conn.execute(
+                    "UPDATE dispatch_intents SET status = 'cancelled', status_reason = 'step voided', updated_at = ?"
+                    " WHERE step_id = ? AND status IN ('waiting', 'ready')",
+                    (utc_now(), step_id),
+                )
+                mode = "voided"
+            else:
+                conn.execute("DELETE FROM steps WHERE step_id = ?", (step_id,))
+                # Two phases: positions are UNIQUE, so shift through negative numbers.
+                conn.execute(
+                    "UPDATE steps SET position = -(position - 1) WHERE task_id = ? AND position > ?",
+                    (task_id, step["position"]),
+                )
+                conn.execute("UPDATE steps SET position = -position WHERE task_id = ? AND position < 0", (task_id,))
+                mode = "deleted"
+            self._touch_task(task_id)
+            return {"step_id": step_id, "mode": mode}
+
+        return self.store.run_idempotent(event_id, "step.remove", operation)
+
+    def move_step(self, task_id: str, step_id: str, direction: str, event_id: str | None = None) -> dict:
+        """Swap an unused step with its live neighbour. Neither may have been sent."""
+        if direction not in ("up", "down"):
+            raise InvalidInput("direction must be up or down")
+
+        def operation() -> dict:
+            conn = self.store.conn
+            self._require_task(task_id)
+            step = self._require_step(task_id, step_id)
+            if step["voided_at"]:
+                raise InvalidInput(f"step {step_id} is voided")
+            compare, order = ("<", "DESC") if direction == "up" else (">", "ASC")
+            neighbour = conn.execute(
+                f"SELECT * FROM steps WHERE task_id = ? AND voided_at IS NULL AND position {compare} ?"
+                f" ORDER BY position {order} LIMIT 1",
+                (task_id, step["position"]),
+            ).fetchone()
+            if neighbour is None:
+                raise InvalidInput(f"step {step_id} is already the {'first' if direction == 'up' else 'last'} step")
+            for row in (step, neighbour):
+                if self._step_has_history(row["step_id"]):
+                    raise InvalidInput(f"step {row['step_id']} was already used and cannot change place")
+            conn.execute("UPDATE steps SET position = 0 WHERE step_id = ?", (step_id,))
+            conn.execute("UPDATE steps SET position = ? WHERE step_id = ?", (step["position"], neighbour["step_id"]))
+            conn.execute("UPDATE steps SET position = ? WHERE step_id = ?", (neighbour["position"], step_id))
+            self._touch_task(task_id)
+            return {"step_id": step_id, "position": neighbour["position"]}
+
+        return self.store.run_idempotent(event_id, "step.move", operation)
 
     def bind_session(self, task_id: str, adapter: str, session_ref: str) -> dict:
         """Link a task to a session. Repeating the same binding returns the same row."""

@@ -109,11 +109,13 @@ class AgentHandoffService:
         agent_registry=None,
         sessions_provider=None,
         persistent_token: bool = False,
+        quota_reader=None,
     ):
         self._home = Path(home).expanduser()
         self._dispatcher_lock: DispatcherLock | None = None
         self.board = Board(home, shared_across_threads=True)
         self._agent_registry = agent_registry
+        self._quota_reader = quota_reader
         self._sessions_provider = sessions_provider or (lambda: {"available": False, "note": "no host connected", "sessions": []})
         self.lock = threading.RLock()  # one writer at a time; SQLite stays behind this lock
         # A long-running board keeps its token in the data folder so a bookmarked URL survives restarts.
@@ -143,6 +145,11 @@ class AgentHandoffService:
     def launch_url(self) -> str:
         """The token rides in the fragment: browsers never send it to the server or to other sites."""
         return f"{self.origin}/#token={self.user_token}"
+
+    @property
+    def quota_launch_url(self) -> str:
+        """Direct URL to the standalone quota page carrying the user token in its fragment."""
+        return f"{self.origin}/quota#token={self.user_token}"
 
     def start(self) -> None:
         # A service that dispatches is the only process that does: it holds the dispatcher lock until it stops.
@@ -221,12 +228,17 @@ class AgentHandoffService:
         return [
             ("GET", r"^/api/board$", self._get_board),
             ("GET", r"^/api/targets$", self._get_targets),
+            ("GET", r"^/api/quota$", self._get_quota),
             ("GET", r"^/api/sessions$", self._get_sessions),
             ("POST", r"^/api/sessions/card$", self._post_session_card),
             ("POST", r"^/api/tasks$", self._post_task),
             ("GET", r"^/api/tasks/([^/]+)$", self._get_task),
             ("POST", r"^/api/tasks/([^/]+)/steps$", self._post_step),
             ("POST", r"^/api/tasks/([^/]+)/steps/([^/]+)/done$", self._post_step_done),
+            ("POST", r"^/api/tasks/([^/]+)/steps/([^/]+)/update$", self._post_step_update),
+            ("POST", r"^/api/tasks/([^/]+)/steps/([^/]+)/remove$", self._post_step_remove),
+            ("POST", r"^/api/tasks/([^/]+)/steps/([^/]+)/move$", self._post_step_move),
+            ("POST", r"^/api/tasks/([^/]+)/rename$", self._post_task_rename),
             ("GET", r"^/api/artifacts/([^/]+)/versions/(\d+)/preview$", self._get_preview),
             ("GET", r"^/api/artifacts/([^/]+)/versions/(\d+)/content$", self._get_content),
             ("POST", r"^/api/artifacts/([^/]+)/versions/(\d+)/apply$", self._post_artifact_apply),
@@ -271,6 +283,11 @@ class AgentHandoffService:
     def _get_targets(self, who, _query, _body):
         who.require_user()
         return self._targets_provider()
+
+    def _get_quota(self, who, query, _body):
+        who.require_user()
+        fresh = _first(query, "fresh") in ("1", "true")
+        return quota_overview(self._agent_registry, self._quota_reader, fresh=fresh, registry_lock=self.lock)
 
     def _board_started_terminals(self) -> set:
         """Terminals the board opened for its own agents (one per model of a profile), which are not hand-driven sessions."""
@@ -425,15 +442,62 @@ class AgentHandoffService:
             raise InvalidInput(f"role must be one of {ROLES}")
         acceptance = _parse_step_acceptance(body.get("acceptance"))
         with self.lock:
-            resolved = []
-            for item in acceptance:
-                command_key = item.get("command")
-                if command_key is not None:
-                    argv = self.board.resolve_repo_check(task_id, command_key)
-                    resolved.append({"text": item["text"], "check": "machine", "run": argv})
-                else:
-                    resolved.append(item)
+            resolved = self._resolve_acceptance(task_id, acceptance)
             return self.board.add_step(task_id, title, role, acceptance=resolved, event_id=event_id)
+
+    def _resolve_acceptance(self, task_id, acceptance):
+        """Turn approved-command keys into the argv the board will run; HTTP never carries a raw command."""
+        resolved = []
+        for item in acceptance:
+            command_key = item.get("command")
+            if command_key is not None:
+                argv = self.board.resolve_repo_check(task_id, command_key)
+                resolved.append({"text": item["text"], "check": "machine", "run": argv})
+            else:
+                resolved.append(item)
+        return resolved
+
+    def _post_step_update(self, who, _query, body, task_id, step_id):
+        who.require_user()
+        event_id = _require_event_id(body)
+        title = _require_title(body["title"]) if body.get("title") is not None else None
+        role = body.get("role")
+        if role is not None and (not isinstance(role, str) or role not in ROLES):
+            raise InvalidInput(f"role must be one of {ROLES}")
+        with self.lock:
+            acceptance = None
+            if body.get("acceptance") is not None:
+                acceptance = self._resolve_acceptance(task_id, _parse_step_acceptance(body["acceptance"]))
+            self.board.update_step(task_id, step_id, title=title, role=role, acceptance=acceptance, event_id=event_id)
+            return {"step_id": step_id, "task_revision": self.board.get_task(task_id)["revision"]}
+
+    def _post_step_remove(self, who, _query, body, task_id, step_id):
+        who.require_user()
+        event_id = _require_event_id(body)
+        reason = body.get("reason", "")
+        if reason is not None and not isinstance(reason, str):
+            raise InvalidInput("reason must be text")
+        with self.lock:
+            result = self.board.remove_step(task_id, step_id, reason=(reason or "")[:200], event_id=event_id)
+            return {**result, "task_revision": self.board.get_task(task_id)["revision"]}
+
+    def _post_step_move(self, who, _query, body, task_id, step_id):
+        who.require_user()
+        event_id = _require_event_id(body)
+        direction = body.get("direction")
+        if not isinstance(direction, str):
+            raise InvalidInput("direction must be up or down")
+        with self.lock:
+            result = self.board.move_step(task_id, step_id, direction, event_id=event_id)
+            return {**result, "task_revision": self.board.get_task(task_id)["revision"]}
+
+    def _post_task_rename(self, who, _query, body, task_id):
+        who.require_user()
+        event_id = _require_event_id(body)
+        title = _require_title(body.get("title"))
+        with self.lock:
+            self.board.rename_task(task_id, title, event_id=event_id)
+            return {"task_id": task_id, "title": title, "task_revision": self.board.get_task(task_id)["revision"]}
 
     def _post_step_done(self, who, _query, body, task_id, step_id):
         who.require_user()
@@ -581,12 +645,15 @@ class AgentHandoffService:
         with self.lock:
             return self.board.complete_attempt(attempt_id, outcome, evidence)
 
-    def _post_unblock(self, who, _query, _body, name):
+    def _post_unblock(self, who, _query, body, name):
         who.require_user()
         if self._agent_registry is None:
             raise ApiError(409, "no_registry", "no agent registry is configured")
+        model = body.get("model") if isinstance(body, dict) else None
+        if model is not None and (not isinstance(model, str) or not model.strip()):
+            raise InvalidInput("model must be a non-empty string")
         with self.lock:
-            self._agent_registry.clear_blocked(name)
+            self._agent_registry.clear_blocked(name, model=model)
         return {"agent": name, "unblocked": True}
 
     def _post_resend(self, who, _query, body, intent_key):
@@ -757,7 +824,7 @@ class AgentHandoffService:
                 try:
                     self._check_host_and_origin()
                     parsed = urlparse(self.path)
-                    if method == "GET" and parsed.path in ("/", "/index.html", "/app.js", "/style.css"):
+                    if method == "GET" and parsed.path in ("/", "/index.html", "/quota", "/quota/", "/app.js", "/style.css"):
                         return self._static(parsed.path)
                     if not parsed.path.startswith("/api/"):
                         raise ApiError(404, "not_found", "no such path")
@@ -794,7 +861,7 @@ class AgentHandoffService:
                     self._fail(500, "internal_error", "internal error")
 
             def _static(self, path: str):
-                name = "index.html" if path in ("/", "/index.html") else path.lstrip("/")
+                name = "index.html" if path in ("/", "/index.html", "/quota", "/quota/") else path.lstrip("/")
                 file = WEB_DIR / name
                 if not file.is_file():
                     raise ApiError(404, "not_found", "page is not installed")
@@ -977,6 +1044,112 @@ def orca_sessions_provider() -> Callable[[], dict]:
         return {"available": True, "note": "", "sessions": rows}
 
     return provide
+
+
+def quota_overview(registry, reader, *, fresh: bool = False, now=None, registry_lock=None) -> dict:
+    """Detailed remaining quota per configured account and model group, for the Quota drawer and /quota page."""
+    from concurrent.futures import ThreadPoolExecutor
+    from contextlib import nullcontext
+    from datetime import datetime, timezone
+
+    from .agent_quota import group_headroom, window_left
+    from .agents import BLOCK_ALL, quota_command_of
+    from .errors import TransportError
+
+    clock = getattr(reader, "_clock", None)
+    moment = now or (clock() if callable(clock) else datetime.now(timezone.utc))
+    if registry is None or reader is None:
+        return {
+            "available": False,
+            "note": "No quota reader is configured.",
+            "checked_at": moment.isoformat(),
+            "accounts": [],
+        }
+
+    guard = registry_lock if registry_lock is not None else nullcontext()
+    with guard:
+        tracked = [(profile, cmd) for profile in registry.list() if (cmd := quota_command_of(profile))]
+
+    if not tracked:
+        return {"available": True, "note": "", "checked_at": moment.isoformat(), "accounts": []}
+
+    commands = sorted({command for _, command in tracked})
+    if len(commands) == 1:
+        snapshots = {commands[0]: reader.read(commands[0], fresh=fresh)}
+    else:
+        with ThreadPoolExecutor(max_workers=min(4, len(commands))) as pool:
+            snapshots = dict(zip(commands, pool.map(lambda cmd: reader.read(cmd, fresh=fresh), commands)))
+
+    accounts = []
+    with guard:
+        for profile, command in tracked:
+            active = registry.active_blocks(profile.name, now=moment)
+            paused = [
+                {
+                    "target": key,
+                    "label": "whole account" if key == BLOCK_ALL else key,
+                    "cause": str(block.get("cause") or ""),
+                    "at": block.get("at"),
+                    "until": block.get("until"),
+                }
+                for key, block in sorted(active.items())
+            ]
+            try:
+                _, model = registry.usable_model(profile.name, today=moment.date(), now=moment)
+                usable, status_note = True, ""
+                if paused and model:
+                    paused_names = ", ".join(p["label"] for p in paused if p["target"] != BLOCK_ALL)
+                    if paused_names:
+                        status_note = f"paused: {paused_names}; fallback {model}"
+            except TransportError as error:
+                usable = False
+                status_note = f"expired on {profile.expires_on}" if error.code == "agent_expired" else (
+                    "disabled" if error.code == "agent_disabled" else str(error))
+
+            snapshot = snapshots.get(command)
+            groups = []
+            if snapshot is not None:
+                for group in snapshot.groups:
+                    five_started = bool(group.five_hour and group.five_hour.resets_at and moment < group.five_hour.resets_at)
+                    week_started = bool(group.weekly and group.weekly.resets_at and moment < group.weekly.resets_at)
+                    groups.append({
+                        "name": group.name,
+                        "models": list(group.models),
+                        "headroom": round(group_headroom(group, moment) * 100),
+                        "five_hour": {
+                            "remaining": round(window_left(group.five_hour, moment) * 100),
+                            "resets_at": group.five_hour.resets_at.isoformat() if five_started else None,
+                            "started": five_started,
+                        },
+                        "weekly": {
+                            "remaining": round(window_left(group.weekly, moment) * 100),
+                            "resets_at": group.weekly.resets_at.isoformat() if week_started else None,
+                            "started": week_started,
+                        },
+                    })
+
+            accounts.append({
+                "name": profile.name,
+                "account": profile.account or "",
+                "pool": profile.pool,
+                "command": command,
+                "enabled": profile.enabled,
+                "usable": usable,
+                "status_note": status_note,
+                "paused": paused,
+                "reserve_five_hour": round(profile.reserve_five_hour * 100),
+                "reserve_weekly": round(profile.reserve_weekly * 100),
+                "read_at": snapshot.read_at.isoformat() if snapshot and snapshot.read_at else None,
+                "error": reader.last_error(command) if snapshot is None else None,
+                "groups": groups,
+            })
+
+    return {
+        "available": True,
+        "note": "",
+        "checked_at": moment.isoformat(),
+        "accounts": accounts,
+    }
 
 
 def _quota_summary(profile, reader) -> list[dict]:

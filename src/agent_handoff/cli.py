@@ -30,8 +30,30 @@ def build_parser() -> argparse.ArgumentParser:
     bind.add_argument("--session", required=True)
     show = task.add_parser("show")
     show.add_argument("--task", required=True)
+    rename = task.add_parser("rename", help="change a card's title")
+    rename.add_argument("--task", required=True)
+    rename.add_argument("--title", required=True)
+    rename.add_argument("--event-id")
 
     step = groups.add_parser("step").add_subparsers(dest="action", required=True)
+    edit_step = step.add_parser("edit", help="change a step's title; role and acceptance too while it was never sent")
+    edit_step.add_argument("--task", required=True)
+    edit_step.add_argument("--step", required=True)
+    edit_step.add_argument("--title")
+    edit_step.add_argument("--role", choices=ROLES)
+    edit_step.add_argument("--accept", action="append", default=None, help="TEXT:human (replaces the list)")
+    edit_step.add_argument("--accept-run", action="append", default=None, help="replaces the list, with machine commands")
+    edit_step.add_argument("--event-id")
+    remove_step = step.add_parser("remove", help="erase a never-sent step, or void one that was sent")
+    remove_step.add_argument("--task", required=True)
+    remove_step.add_argument("--step", required=True)
+    remove_step.add_argument("--reason", default="")
+    remove_step.add_argument("--event-id")
+    move_step = step.add_parser("move", help="swap a never-sent step with its neighbour")
+    move_step.add_argument("--task", required=True)
+    move_step.add_argument("--step", required=True)
+    move_step.add_argument("--direction", required=True, choices=("up", "down"))
+    move_step.add_argument("--event-id")
     add_step = step.add_parser("add")
     add_step.add_argument("--task", required=True)
     add_step.add_argument("--title", required=True)
@@ -232,6 +254,10 @@ def _add_board_parser(groups: argparse._SubParsersAction) -> None:
     card_create.add_argument("--repo", required=True, help="path inside the repo or folder (resolved to absolute)")
     card_create.add_argument("--title", required=True)
     _add_board_common_args(card_create, write=True)
+    card_rename = card.add_parser("rename", help="change a card's title")
+    card_rename.add_argument("--task", required=True)
+    card_rename.add_argument("--title", required=True)
+    _add_board_common_args(card_rename, write=True)
     card_show = card.add_parser("show", help="show a card detail view")
     card_show.add_argument("--task", required=True)
     _add_board_common_args(card_show)
@@ -257,6 +283,24 @@ def _add_board_parser(groups: argparse._SubParsersAction) -> None:
         help="'TEXT|check:NAME': a machine criterion using an approved repo check command",
     )
     _add_board_common_args(step_add, write=True)
+    step_edit = step.add_parser("edit", help="change a step's title; role and acceptance too while it was never sent")
+    step_edit.add_argument("--task", required=True)
+    step_edit.add_argument("--step", required=True)
+    step_edit.add_argument("--title")
+    step_edit.add_argument("--role", choices=ROLES)
+    step_edit.add_argument("--accept", action="append", default=None, help="TEXT:human (replaces the list)")
+    step_edit.add_argument("--accept-check", action="append", default=None, help="'TEXT|check:NAME' (replaces the list)")
+    _add_board_common_args(step_edit, write=True)
+    step_remove = step.add_parser("remove", help="erase a never-sent step, or void one that was sent")
+    step_remove.add_argument("--task", required=True)
+    step_remove.add_argument("--step", required=True)
+    step_remove.add_argument("--reason", default="")
+    _add_board_common_args(step_remove, write=True)
+    step_move = step.add_parser("move", help="swap a never-sent step with its neighbour")
+    step_move.add_argument("--task", required=True)
+    step_move.add_argument("--step", required=True)
+    step_move.add_argument("--direction", required=True, choices=("up", "down"))
+    _add_board_common_args(step_move, write=True)
     step_done = step.add_parser("done", help="mark a user step done")
     step_done.add_argument("--task", required=True)
     step_done.add_argument("--step", required=True)
@@ -337,6 +381,8 @@ def _run_board(args: argparse.Namespace) -> dict:
     if args.board_group == "card":
         if args.action == "create":
             return board_client.create_card(args.url, args.home, args.repo, args.title, event_id=args.event_id)
+        if args.action == "rename":
+            return board_client.rename_card(args.url, args.home, args.task, args.title, event_id=args.event_id)
         return board_client.show_card(args.url, args.home, args.task)
     if args.board_group == "step":
         if args.action == "add":
@@ -345,6 +391,16 @@ def _run_board(args: argparse.Namespace) -> dict:
                 _parse_acceptance(args.accept) + _parse_acceptance_check(args.accept_check),
                 event_id=args.event_id,
             )
+        if args.action == "edit":
+            acceptance = None
+            if args.accept is not None or args.accept_check is not None:
+                acceptance = _parse_acceptance(args.accept or []) + _parse_acceptance_check(args.accept_check or [])
+            return board_client.update_step(args.url, args.home, args.task, args.step, title=args.title,
+                                            role=args.role, acceptance=acceptance, event_id=args.event_id)
+        if args.action == "remove":
+            return board_client.remove_step(args.url, args.home, args.task, args.step, args.reason, event_id=args.event_id)
+        if args.action == "move":
+            return board_client.move_step(args.url, args.home, args.task, args.step, args.direction, event_id=args.event_id)
         return board_client.done_step(args.url, args.home, args.task, args.step, note=args.note, event_id=args.event_id)
     if args.board_group == "send":
         if args.no_inputs and args.input:
@@ -566,7 +622,11 @@ def _run_serve(args: argparse.Namespace) -> dict:
         from . import board_signin
 
         token = board_signin.load_or_create(args.home)
-        return {"url": f"http://127.0.0.1:{args.port}/#token={token}", "port": args.port}
+        return {
+            "url": f"http://127.0.0.1:{args.port}/#token={token}",
+            "quota_url": f"http://127.0.0.1:{args.port}/quota#token={token}",
+            "port": args.port,
+        }
 
     from .orca_cli import OrcaCli
     from .sender_terminal import SenderTerminal
@@ -591,13 +651,18 @@ def _run_serve(args: argparse.Namespace) -> dict:
             registry, quota=quota, repo_for_path=lambda path: service.repo_id_for_path(path)
         ),
         agent_registry=registry,
+        quota_reader=quota,
         sessions_provider=orca_sessions_provider(),
         dispatcher_factory=make_dispatcher, auto_dispatch=not args.no_dispatch,
         collect_interval=0.0 if args.no_dispatch else 15.0, persistent_token=True,
     )
     service.start()
-    print(json.dumps({"ok": True, "result": {"url": service.launch_url, "port": service.port,
-                                              "sending": not args.no_dispatch}}), flush=True)
+    print(json.dumps({"ok": True, "result": {
+        "url": service.launch_url,
+        "quota_url": service.quota_launch_url,
+        "port": service.port,
+        "sending": not args.no_dispatch,
+    }}), flush=True)
     stop = threading.Event()
     for sig in (signal.SIGINT, signal.SIGTERM):
         signal.signal(sig, lambda *_: stop.set())
@@ -670,6 +735,18 @@ def _run_args(args: argparse.Namespace) -> dict:
                 args.task, args.title, args.role, _parse_acceptance(args.accept) + _parse_acceptance_run(args.accept_run),
                 max_loops=args.max_loops
             )
+        if (args.group, args.action) == ("task", "rename"):
+            return board.rename_task(args.task, args.title, event_id=args.event_id)
+        if (args.group, args.action) == ("step", "edit"):
+            acceptance = None
+            if args.accept is not None or args.accept_run is not None:
+                acceptance = _parse_acceptance(args.accept or []) + _parse_acceptance_run(args.accept_run or [])
+            return board.update_step(args.task, args.step, title=args.title, role=args.role,
+                                     acceptance=acceptance, event_id=args.event_id)
+        if (args.group, args.action) == ("step", "remove"):
+            return board.remove_step(args.task, args.step, reason=args.reason, event_id=args.event_id)
+        if (args.group, args.action) == ("step", "move"):
+            return board.move_step(args.task, args.step, args.direction, event_id=args.event_id)
         if (args.group, args.action) == ("step", "done"):
             return board.complete_user_step(
                 args.task, args.step, created_by=args.by, note=args.note, event_id=args.event_id

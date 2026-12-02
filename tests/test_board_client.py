@@ -218,6 +218,24 @@ class BoardClientCliTest(TempDirTestCase):
         self.assertTrue(payload["ok"])
         return payload["result"]
 
+    def test_a_coordinator_can_fix_steps_and_rename_a_card_over_http(self):
+        url = self.service.origin
+        task_id = self.ok("board", "card", "create", "--url", url, "--repo", str(self.repo), "--title", "Typo titel")["task_id"]
+        ids = [
+            self.ok("board", "step", "add", "--url", url, "--task", task_id, "--title", name, "--role", "implementer")["step_id"]
+            for name in ("one", "two", "three")
+        ]
+        self.ok("board", "card", "rename", "--url", url, "--task", task_id, "--title", "Fixed title")
+        self.ok("board", "step", "edit", "--url", url, "--task", task_id, "--step", ids[1], "--title", "second", "--role", "verifier")
+        self.ok("board", "step", "move", "--url", url, "--task", task_id, "--step", ids[2], "--direction", "up")
+        self.ok("board", "step", "move", "--url", url, "--task", task_id, "--step", ids[2], "--direction", "up")
+        removed = self.ok("board", "step", "remove", "--url", url, "--task", task_id, "--step", ids[0])
+        self.assertEqual(removed["mode"], "deleted")
+        shown = self.ok("board", "card", "show", "--url", url, "--task", task_id)
+        self.assertEqual(shown["task"]["title"], "Fixed title")
+        self.assertEqual([(s["step_id"], s["title"], s["role"]) for s in shown["steps"]],
+                         [(ids[2], "three", "implementer"), (ids[1], "second", "verifier")])
+
     def test_full_coordinator_flow_over_http(self):
         url = self.service.origin
 

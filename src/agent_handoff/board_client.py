@@ -126,6 +126,43 @@ def done_step(
     return _post(url, home, "step-done", path, {"note": note}, event_id=event_id)
 
 
+def _step_path(task_id: str, step_id: str, action: str) -> str:
+    return f"/api/tasks/{quote(task_id, safe='')}/steps/{quote(step_id, safe='')}/{action}"
+
+
+def update_step(
+    url: str | None,
+    home: Path | str,
+    task_id: str,
+    step_id: str,
+    *,
+    title: str | None = None,
+    role: str | None = None,
+    acceptance: list[dict] | None = None,
+    event_id: str | None = None,
+) -> dict:
+    body = {key: value for key, value in (("title", title), ("role", role), ("acceptance", acceptance)) if value is not None}
+    return _post(url, home, "step-update", _step_path(task_id, step_id, "update"), body, event_id=event_id)
+
+
+def remove_step(
+    url: str | None, home: Path | str, task_id: str, step_id: str, reason: str = "", *, event_id: str | None = None
+) -> dict:
+    return _post(url, home, "step-remove", _step_path(task_id, step_id, "remove"), {"reason": reason}, event_id=event_id)
+
+
+def move_step(
+    url: str | None, home: Path | str, task_id: str, step_id: str, direction: str, *, event_id: str | None = None
+) -> dict:
+    # Moving the same way twice is two real moves, so an unset event id is random, not derived from the body.
+    return _post(url, home, "step-move", _step_path(task_id, step_id, "move"), {"direction": direction},
+                 event_id=event_id or f"board-step-move-{uuid4().hex[:16]}")
+
+
+def rename_card(url: str | None, home: Path | str, task_id: str, title: str, *, event_id: str | None = None) -> dict:
+    return _post(url, home, "card-rename", f"/api/tasks/{quote(task_id, safe='')}/rename", {"title": title}, event_id=event_id)
+
+
 def send_step(
     url: str | None,
     home: Path | str,
