@@ -345,6 +345,7 @@ def card_detail(board: Board, task_id: str) -> dict:
     repo = conn.execute("SELECT display_name FROM repos WHERE repo_id = ?", (task["repo_id"],)).fetchone()
 
     steps = []
+    capabilities = board.step_capabilities(task_id)
     for step in task["steps"]:
         latest = conn.execute(
             "SELECT intent_key FROM dispatch_intents WHERE step_id = ? ORDER BY rowid DESC LIMIT 1", (step["step_id"],)
@@ -353,6 +354,7 @@ def card_detail(board: Board, task_id: str) -> dict:
             **step,
             "intent": intents.intent_view(conn, latest["intent_key"]) if latest else None,
             "done": _step_done(conn, step["step_id"]),
+            "edit": capabilities[step["step_id"]],
         })
 
     artifacts = []

@@ -185,6 +185,27 @@ class Board:
         ).fetchone()
         return row is not None
 
+    def step_capabilities(self, task_id: str) -> dict[str, dict]:
+        """What each step allows right now: full edit, how it would be removed (delete or void), and moves."""
+        rows = list(self.store.conn.execute("SELECT * FROM steps WHERE task_id = ? ORDER BY position", (task_id,)))
+        used = {row["step_id"]: self._step_has_history(row["step_id"]) for row in rows}
+        live = [row["step_id"] for row in rows if not row["voided_at"]]
+        caps: dict[str, dict] = {}
+        for row in rows:
+            step_id = row["step_id"]
+            if row["voided_at"]:
+                caps[step_id] = {"full": False, "remove": None, "up": False, "down": False}
+                continue
+            if self._step_has_active_attempt(step_id):
+                remove = None
+            else:
+                remove = "void" if used[step_id] else "delete"
+            index = live.index(step_id)
+            up = index > 0 and not used[step_id] and not used[live[index - 1]]
+            down = index < len(live) - 1 and not used[step_id] and not used[live[index + 1]]
+            caps[step_id] = {"full": not used[step_id], "remove": remove, "up": up, "down": down}
+        return caps
+
     def update_step(
         self,
         task_id: str,

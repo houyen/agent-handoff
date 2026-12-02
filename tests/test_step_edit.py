@@ -118,3 +118,37 @@ class StepEditTest(base.DispatchBase):
         s4 = self.board.add_step(self.task, "later", "verifier")["step_id"]
         self.board.move_step(self.task, s4, "up")
         self.assertEqual([s["step_id"] for s in self.steps()], [self.step, s4, self.s3])
+
+
+class StepCapabilitiesTest(base.DispatchBase):
+    """The card detail tells the UI what each step allows, so the page never guesses."""
+
+    def setUp(self):
+        super().setUp()
+        self.s2 = self.board.add_step(self.task, "second", "implementer")["step_id"]
+        self.s3 = self.board.add_step(self.task, "third", "user")["step_id"]
+
+    def caps(self):
+        from agent_handoff import views
+
+        return {s["step_id"]: s["edit"] for s in views.card_detail(self.board, self.task)["steps"]}
+
+    def test_unused_steps_allow_everything_that_fits_their_place(self):
+        caps = self.caps()
+        self.assertEqual(caps[self.step], {"full": True, "remove": "delete", "up": False, "down": True})
+        self.assertEqual(caps[self.s2], {"full": True, "remove": "delete", "up": True, "down": True})
+        self.assertEqual(caps[self.s3], {"full": True, "remove": "delete", "up": True, "down": False})
+
+    def test_a_sent_step_only_renames_and_voids_and_blocks_moves_around_it(self):
+        key = self.board.submit_intent(task_id=self.task, step_id=self.step, target=base.TARGET)["intent_key"]
+        self.dispatcher.run_once()
+        caps = self.caps()
+        self.assertEqual(caps[self.step], {"full": False, "remove": None, "up": False, "down": False})
+        self.assertFalse(caps[self.s2]["up"])
+        self.board.complete_attempt(self.board.get_intent(key)["attempts"][-1]["attempt_id"], "succeeded", {"via": "test"})
+        self.assertEqual(self.caps()[self.step]["remove"], "void")
+
+    def test_a_voided_step_allows_nothing(self):
+        self.board.complete_user_step(self.task, self.s3)
+        self.board.remove_step(self.task, self.s3)
+        self.assertEqual(self.caps()[self.s3], {"full": False, "remove": None, "up": False, "down": False})
