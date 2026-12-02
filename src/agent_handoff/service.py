@@ -153,6 +153,8 @@ class AgentHandoffService:
         return f"{self.origin}/quota#token={self.user_token}"
 
     def start(self) -> None:
+        with self.lock:
+            self.board.usage.prune()  # keeps the usage log to its default window (180 days)
         # A service that dispatches is the only process that does: it holds the dispatcher lock until it stops.
         if self._dispatcher_factory is not None and (self.auto_dispatch or self._collect_interval > 0):
             lock = DispatcherLock(self._home)

@@ -203,6 +203,9 @@ def build_parser() -> argparse.ArgumentParser:
     make_card.add_argument("--title")
     report = groups.add_parser("report").add_subparsers(dest="action", required=True)
     report.add_parser("models", help="per model: attempts, outcomes, time and the quota the work used")
+    usage_cmd = report.add_parser("usage", help="hand actions per card, attempt outcomes by role, turnaround and errors")
+    usage_cmd.add_argument("--repo", help="only this repo id")
+    usage_cmd.add_argument("--since", help="only events from this UTC date or time on, for example 2026-12-01")
     agent = groups.add_parser("agent").add_subparsers(dest="action", required=True)
     agent.add_parser("list")
     add_agent = agent.add_parser("add")
@@ -721,6 +724,10 @@ def _run_args(args: argparse.Namespace) -> dict:
             if row is None:
                 raise BoardError(f"no such session: {args.handle!r}")
             return create_card_from_session(board, row, args.title)
+        if (args.group, args.action) == ("report", "usage"):
+            from .usage_report import usage_report
+
+            return usage_report(board, repo_id=args.repo, since=args.since)
         if (args.group, args.action) == ("report", "models"):
             from .model_report import model_report
 

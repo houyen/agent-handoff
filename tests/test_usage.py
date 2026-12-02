@@ -71,6 +71,20 @@ class UsageLogTest(unittest.TestCase):
         self.log.record("step_added")
         self.assertEqual([(r["actor"], r["surface"]) for r in self.rows()], [("coordinator", "cli")])
 
+    def test_a_backup_carries_the_usage_log_into_a_restored_board(self):
+        import sqlite3
+
+        from agent_handoff import backup
+
+        self.log.record("step_added", actor="user", surface="ui", task_id="T-1")
+        dest, home = Path(self._tmp.name) / "bk", Path(self._tmp.name) / "restored"
+        self.board.set_dispatch_enabled(False)
+        backup.create_backup(self.board, dest)
+        backup.restore_backup(dest, home, {})
+        copy = sqlite3.connect(home / "board.sqlite3")
+        self.addCleanup(copy.close)
+        self.assertEqual(copy.execute("SELECT event, task_id FROM usage_events").fetchall(), [("step_added", "T-1")])
+
     def test_prune_drops_only_old_rows(self):
         self.log.record("step_added", actor="user", surface="ui")
         self.board.store.conn.execute("UPDATE usage_events SET ts = '2020-01-01T00:00:00+00:00'")
