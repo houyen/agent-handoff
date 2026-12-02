@@ -35,9 +35,11 @@ def _settings(url: str | None, token: str | None) -> tuple[str, str]:
     return base, secret
 
 
-def _call(method: str, url: str, token: str, path: str, body: dict | None = None) -> tuple[bytes, str]:
+def _call(method: str, url: str, token: str, path: str, body: dict | None = None, client: str | None = None) -> tuple[bytes, str]:
     data = None if body is None else json.dumps(body).encode("utf-8")
     headers = {"X-Agent-Handoff-Token": token}
+    if client:
+        headers["X-Agent-Handoff-Client"] = client  # "ui" or "cli": lets the usage log tell a click from a command
     if data is not None:
         headers["Content-Type"] = "application/json"
     request = urllib.request.Request(url + path, data=data, method=method, headers=headers)

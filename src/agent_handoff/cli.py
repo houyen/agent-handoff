@@ -708,6 +708,7 @@ def _run_args(args: argparse.Namespace) -> dict:
         report = verify_backup(args.src)
         return {"ok": report["ok"], "problems": report["problems"]}
     board = Board(Path(args.home))
+    board.usage.default = ("coordinator", "cli")
     try:
         if args.group == "session":
             from .orca_cli import OrcaCli

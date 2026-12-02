@@ -446,7 +446,7 @@ class BoardWaitClockTest(TempDirTestCase):
         it = iter(responses)
         calls: list[tuple[str, str, str, str]] = []
 
-        def fake_call(method, url, token, path, body=None):
+        def fake_call(method, url, token, path, body=None, client=None):
             calls.append((method, url, token, path))
             payload = {"ok": True, "result": next(it)}
             return json.dumps(payload).encode("utf-8"), "application/json"

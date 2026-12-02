@@ -19,6 +19,7 @@ import hmac
 import io
 import json
 import re
+import time
 import secrets
 import sys
 import threading
@@ -833,12 +834,19 @@ class AgentHandoffService:
                         if match and route_method == method:
                             who = service._authenticate(self.headers.get("X-Agent-Handoff-Token"))
                             body = self._read_json() if method == "POST" else {}
-                            result = handler(who, parse_qs(parsed.query), body, *match.groups())
+                            actor, surface = _usage_origin(who, self.headers.get("X-Agent-Handoff-Client"))
+                            started = time.monotonic()
+                            with service.board.usage.acting(actor, surface):
+                                result = handler(who, parse_qs(parsed.query), body, *match.groups())
+                                if method == "POST":  # a click or command; polling reads are not counted
+                                    with service.lock:
+                                        _record_action(service.board, handler, parsed.path, started)
                             if isinstance(result, _Raw):
                                 return self._send(200, result.data, result.content_type, {"Content-Disposition": result.disposition})
                             return self._json(200, {"ok": True, "result": result})
                     raise ApiError(404, "not_found", "no such endpoint")
                 except ApiError as error:
+                    self._record_error(error.status, error.code)
                     self._fail(error.status, error.code, error.message, error.data)
                 except Forbidden as error:
                     self._fail(403, error.code, error.message)
@@ -855,10 +863,24 @@ class AgentHandoffService:
                 except (ArtifactMissing, ChecksumMismatch, AlreadyReplied, CheckoutNotClean, DiffDoesNotApply) as error:
                     self._fail(409, error.code, error.message)
                 except BoardError as error:
+                    self._record_error(400, error.code)
                     self._fail(400, error.code, error.message)
                 except Exception:  # noqa: BLE001 - never leak internals to the client
                     service._log(f"{method} {urlparse(self.path).path} -> internal error")
                     self._fail(500, "internal_error", "internal error")
+
+            def _record_error(self, status: int, code: object) -> None:
+                if self.command != "POST" or status == 401:
+                    return
+                try:
+                    actor, surface = _usage_origin(None, self.headers.get("X-Agent-Handoff-Client"))
+                    with service.lock:
+                        service.board.usage.record(
+                            "api_error", actor=actor, surface=surface, outcome=str(code or "error"),
+                            task_id=_path_id(urlparse(self.path).path, "tasks"),
+                            attempt_id=_path_id(urlparse(self.path).path, "attempts"), detail={"status": status})
+                except Exception:  # noqa: BLE001 - never let the log break an error answer
+                    pass
 
             def _static(self, path: str):
                 name = "index.html" if path in ("/", "/index.html", "/quota", "/quota/") else path.lstrip("/")
@@ -880,6 +902,37 @@ class AgentHandoffService:
             do_PUT = do_DELETE = do_PATCH = do_OPTIONS  # noqa: N815
 
         return Handler
+
+
+def _usage_origin(who, client: str | None) -> tuple[str, str]:
+    """Who acted and through what: a page click, a coordinator command, or an agent report."""
+    surface = client if client in ("ui", "cli") else "api"
+    if who is not None and not who.is_user:
+        return "agent", surface
+    return ("coordinator" if surface == "cli" else "user"), surface
+
+
+def _path_id(path: str, kind: str) -> str | None:
+    found = re.match(rf"^/api/{kind}/([^/]+)", path)
+    return found.group(1) if found else None
+
+
+def _record_action(board, handler, path: str, started: float) -> None:
+    name = handler.__name__.lstrip("_")
+    name = name[5:] if name.startswith("post_") else name
+    task_id = _path_id(path, "tasks")
+    attempt_id = _path_id(path, "attempts")
+    if task_id is None and attempt_id is not None:
+        try:
+            task_id = board.get_attempt(attempt_id)["task_id"]
+        except Exception:  # noqa: BLE001
+            task_id = None
+    repo = None
+    if task_id:
+        row = board.store.conn.execute("SELECT repo_id FROM tasks WHERE task_id = ?", (task_id,)).fetchone()
+        repo = row["repo_id"] if row else None
+    board.usage.record("action", repo_id=repo, task_id=task_id, attempt_id=attempt_id, outcome=name,
+                       duration_ms=int((time.monotonic() - started) * 1000))
 
 
 class _Raw:

@@ -25,6 +25,7 @@ from .errors import (
     RevisionConflict,
 )
 from .store import Store, utc_now
+from .usage import UsageLog
 
 ROLES = ("planner", "researcher", "implementer", "verifier", "recorder", "user")
 ARTIFACT_KINDS = ("plan", "research_note", "data_file", "diff", "verdict", "doc_update")
@@ -81,6 +82,7 @@ class Board:
     def __init__(self, home: Path | str, shared_across_threads: bool = False, roles_dir: Path | str | None = None):
         self.store = Store(home, shared_across_threads=shared_across_threads)
         self.briefs = RoleBriefs(roles_dir)
+        self.usage = UsageLog(self.store)
 
     def close(self) -> None:
         self.store.close()
@@ -107,6 +109,7 @@ class Board:
             )
             task_id = f"T-{cursor.lastrowid}"
             conn.execute("UPDATE tasks SET task_id = ? WHERE seq = ?", (task_id, cursor.lastrowid))
+            self._usage("task_created", task_id)
             return {"task_id": task_id, "repo_id": ref.repo_id, "title": title.strip(), "status": "ready"}
 
         return self.store.run_idempotent(event_id, "task.create", operation)
@@ -145,6 +148,7 @@ class Board:
                 (step_id, task_id, position, title.strip(), role, json.dumps(items), max_loops, utc_now()),
             )
             self._touch_task(task_id)
+            self._usage("step_added", task_id, step_id=step_id, detail={"criteria": len(items)})
             return {"step_id": step_id, "position": position, "role": role}
 
         return self.store.run_idempotent(event_id, "step.add", operation)
@@ -157,9 +161,22 @@ class Board:
             self._require_task(task_id)
             self.store.conn.execute("UPDATE tasks SET title = ? WHERE task_id = ?", (title.strip(), task_id))
             self._touch_task(task_id)
+            self._usage("task_renamed", task_id)
             return {"task_id": task_id, "title": title.strip()}
 
         return self.store.run_idempotent(event_id, "task.rename", operation)
+
+    def _usage(self, event: str, task_id: str, *, step_id: str | None = None, attempt_id: str | None = None,
+               outcome: str | None = None, detail: dict | None = None) -> None:
+        """Record one usage event for a task (its repo and the step's role are looked up). Never raises."""
+        try:
+            conn = self.store.conn
+            repo = conn.execute("SELECT repo_id FROM tasks WHERE task_id = ?", (task_id,)).fetchone()
+            role = conn.execute("SELECT role FROM steps WHERE step_id = ?", (step_id,)).fetchone() if step_id else None
+            self.usage.record(event, repo_id=repo["repo_id"] if repo else None, task_id=task_id,
+                              step_role=role["role"] if role else None, attempt_id=attempt_id, outcome=outcome, detail=detail)
+        except Exception:  # noqa: BLE001 - usage logging must never break a board action
+            pass
 
     def _require_step(self, task_id: str, step_id: str):
         row = self.store.conn.execute(
@@ -242,6 +259,8 @@ class Board:
                 ),
             )
             self._touch_task(task_id)
+            self._usage("step_updated", task_id, step_id=step_id,
+                        detail={"title": title is not None, "role": role is not None, "acceptance": items is not None})
             return {"step_id": step_id}
 
         return self.store.run_idempotent(event_id, "step.update", operation)
@@ -278,6 +297,7 @@ class Board:
                 conn.execute("UPDATE steps SET position = -position WHERE task_id = ? AND position < 0", (task_id,))
                 mode = "deleted"
             self._touch_task(task_id)
+            self._usage("step_removed", task_id, step_id=step_id if mode == "voided" else None, outcome=mode)
             return {"step_id": step_id, "mode": mode}
 
         return self.store.run_idempotent(event_id, "step.remove", operation)
@@ -308,6 +328,7 @@ class Board:
             conn.execute("UPDATE steps SET position = ? WHERE step_id = ?", (step["position"], neighbour["step_id"]))
             conn.execute("UPDATE steps SET position = ? WHERE step_id = ?", (neighbour["position"], step_id))
             self._touch_task(task_id)
+            self._usage("step_moved", task_id, step_id=step_id, outcome=direction)
             return {"step_id": step_id, "position": neighbour["position"]}
 
         return self.store.run_idempotent(event_id, "step.move", operation)
@@ -660,6 +681,7 @@ class Board:
                 (f"step_done:{step_id}", json.dumps(record, sort_keys=True), now),
             )
             self._touch_task(task_id)
+            self._usage("step_done", task_id, step_id=step_id)
             return {"task_id": task_id, "step_id": step_id, "done": record}
 
         return self.store.run_idempotent(event_id, "step.done", operation)
@@ -729,6 +751,8 @@ class Board:
                 inherit_producer_inputs=inherit_producer_inputs,
             )
             view = intents.intent_view(self.store.conn, created["intent_key"])
+            if created["created"]:
+                self._usage("dispatch_submitted", task_id, step_id=step_id)
             return {
                 "intent_key": created["intent_key"],
                 "created": created["created"],
@@ -775,6 +799,7 @@ class Board:
                 role_brief=self._brief_for_step(step_id),
             )
             view = intents.intent_view(conn, created["intent_key"])
+            self._usage("dispatch_submitted", task_id, step_id=step_id)
             return {
                 "decision_revision": decision["revision"],
                 "intent_key": created["intent_key"],
@@ -811,6 +836,7 @@ class Board:
             view = intents.attempt_view(conn, attempt_id)
             if to_state == "succeeded":
                 intents.release_waiting_for_task(conn, view["task_id"])
+            self._usage("attempt_state", view["task_id"], step_id=view["step_id"], attempt_id=attempt_id, outcome=to_state)
             return view
 
     def complete_attempt(self, attempt_id: str, outcome: str, evidence: dict) -> dict:

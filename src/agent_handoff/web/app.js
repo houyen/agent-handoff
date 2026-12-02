@@ -92,7 +92,7 @@ async function api(path, { quiet = false, ...options } = {}) {
     ? drawerRefresh : null;
   if (drawer) drawer.requests++;
   try {
-    const headers = { 'X-Agent-Handoff-Token': token };
+    const headers = { 'X-Agent-Handoff-Token': token, 'X-Agent-Handoff-Client': 'ui' };
     if (options.body) headers['Content-Type'] = 'application/json';
     const response = await fetch(path, { ...options, headers });
     if (response.status === 401) {

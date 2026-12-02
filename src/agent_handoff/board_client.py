@@ -74,12 +74,12 @@ def _post(
     base, token = _settings(url, home)
     ev = deterministic_event_id(action, path, body, override=event_id)
     payload = {**body, "event_id": ev}
-    return _result(_call("POST", base, token, path, payload)[0])
+    return _result(_call("POST", base, token, path, payload, client="cli")[0])
 
 
 def _get(url: str | None, home: Path | str, path: str) -> dict:
     base, token = _settings(url, home)
-    return _result(_call("GET", base, token, path)[0])
+    return _result(_call("GET", base, token, path, client="cli")[0])
 
 
 def create_card(
@@ -212,7 +212,7 @@ def wait_attempt(
     path = f"/api/attempts/{quote(attempt_id, safe='')}"
     deadline = clock() + timeout
     while True:
-        view = _result(_call("GET", base, token, path)[0])
+        view = _result(_call("GET", base, token, path, client="cli")[0])
         if view.get("state") in WAIT_TERMINAL_STATES:
             return {**view, "reason": "finished"}
         if view.get("messages"):
