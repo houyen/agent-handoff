@@ -184,6 +184,88 @@ def seed_demo(home: Path | str) -> dict:
         shutil.rmtree(seed_files, ignore_errors=True)
 
 
+def _seed_demo_quota(home_path: Path):
+    """Create sample Antigravity profiles and an in-memory QuotaReader for `agent-handoff demo`."""
+    from datetime import datetime, timedelta, timezone
+
+    from .agent_quota import QuotaReader
+    from .agents import ANTIGRAVITY_PRESET, AgentProfile, AgentRegistry
+
+    registry = AgentRegistry(home_path / "agents.json")
+    registry.add(AgentProfile.from_json({
+        "name": "agy",
+        "orca_agent": "antigravity",
+        "launch": "terminal",
+        "terminal_title": "agy",
+        "launch_command": "agy",
+        "account": "primary",
+        "pool": "antigravity",
+        **ANTIGRAVITY_PRESET,
+    }))
+    registry.add(AgentProfile.from_json({
+        "name": "agy2",
+        "orca_agent": "antigravity",
+        "launch": "terminal",
+        "terminal_title": "agy2",
+        "launch_command": "agy2",
+        "account": "secondary",
+        "pool": "antigravity",
+        **ANTIGRAVITY_PRESET,
+    }))
+    now = datetime.now(timezone.utc)
+    registry.block(
+        "agy2",
+        "quota",
+        model="claude-opus-5-5-high",
+        until=now + timedelta(hours=1, minutes=45),
+        when=now - timedelta(minutes=15),
+    )
+
+    def fake_run(argv: list, _timeout_s: float) -> tuple[int, str]:
+        moment = datetime.now(timezone.utc)
+        cmd = str(argv[0]) if argv else "agy"
+        if "/usage" not in argv:
+            return 0, "gemini-4-neon-high\tGemini 4 Neon (High)\nclaude-opus-5-5-high\tClaude Opus 5.5 (High)\n"
+        if cmd == "agy":
+            gemini_5h, gemini_wk = 0.86, 0.74
+            claude_5h, claude_wk = 0.62, 0.51
+            claude_5h_reset = (moment + timedelta(hours=2, minutes=18)).isoformat()
+        else:
+            gemini_5h, gemini_wk = 0.94, 0.89
+            claude_5h, claude_wk = 0.08, 0.34
+            claude_5h_reset = (moment + timedelta(hours=1, minutes=45)).isoformat()
+        payload = {
+            "status": "SUCCESS",
+            "num_turns": 0,
+            "command": {
+                "name": "usage",
+                "data": {
+                    "groups": [
+                        {
+                            "name": "Gemini Models",
+                            "description": "Models within this group: Gemini 4 Neon, Gemini 4 Hydrogen, Orchestrator (Carbon), Gemini 3.8 Flash",
+                            "buckets": [
+                                {"window": "weekly", "remaining_fraction": gemini_wk, "reset_time": (moment + timedelta(days=4, hours=6)).isoformat()},
+                                {"window": "5h", "remaining_fraction": gemini_5h, "reset_time": (moment + timedelta(hours=3, minutes=40)).isoformat()},
+                            ],
+                        },
+                        {
+                            "name": "Claude and GPT models",
+                            "description": "Models within this group: Claude Opus 5.5, Claude Sonnet 5.5, GPT-OSS 120B",
+                            "buckets": [
+                                {"window": "weekly", "remaining_fraction": claude_wk, "reset_time": (moment + timedelta(days=5, hours=2)).isoformat()},
+                                {"window": "5h", "remaining_fraction": claude_5h, "reset_time": claude_5h_reset},
+                            ],
+                        },
+                    ],
+                },
+            },
+        }
+        return 0, json.dumps(payload)
+
+    return registry, QuotaReader(run=fake_run, ttl_seconds=600.0)
+
+
 def run_demo(
     port: int = 8765,
     stop_event: threading.Event | None = None,
@@ -192,9 +274,12 @@ def run_demo(
     """Start a throwaway recording-only web service in a temp directory; Ctrl+C stops and deletes it."""
     with tempfile.TemporaryDirectory(prefix="agent-handoff-demo-") as tmp_dir:
         seed_demo(tmp_dir)
+        registry, quota = _seed_demo_quota(Path(tmp_dir))
         service = AgentHandoffService(
             tmp_dir,
             port=port,
+            agent_registry=registry,
+            quota_reader=quota,
             dispatcher_factory=None,
             auto_dispatch=False,
             collect_interval=0.0,
@@ -209,7 +294,15 @@ def run_demo(
                 signal.signal(sig, lambda *_: stop.set())
         try:
             ready_line = json.dumps(
-                {"ok": True, "result": {"url": service.launch_url, "port": service.port, "sending": False}},
+                {
+                    "ok": True,
+                    "result": {
+                        "url": service.launch_url,
+                        "quota_url": service.quota_launch_url,
+                        "port": service.port,
+                        "sending": False,
+                    },
+                },
                 sort_keys=True,
             )
             print(ready_line, flush=True)

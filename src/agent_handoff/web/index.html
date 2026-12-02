@@ -10,8 +10,8 @@
 <body>
   <a class="skip-link" href="#board">Skip to board</a>
   <header class="topbar">
-    <h1><span class="brand-mark" aria-hidden="true"></span>agent-handoff</h1>
-    <div class="board-controls">
+    <h1><span class="brand-mark" aria-hidden="true"></span><span id="brand-title">agent-handoff</span></h1>
+    <div id="board-controls" class="board-controls">
       <div class="segmented" role="group" aria-label="Cards to show">
         <button id="all" type="button" aria-pressed="true">All</button>
         <button id="needs" type="button" aria-pressed="false">Needs me <span id="needs-count" class="count">0</span></button>
@@ -28,8 +28,13 @@
         <span class="search-icon" aria-hidden="true"></span>
         <input id="search" type="search" placeholder="Search cards">
       </label>
+      <button id="quota-open" class="secondary" type="button" aria-haspopup="dialog" aria-controls="quota">Quota</button>
       <button id="sessions-open" class="secondary" type="button" aria-haspopup="dialog" aria-controls="sessions">Sessions</button>
       <button id="new-card-open" class="primary" type="button" aria-haspopup="dialog" aria-controls="new-card">New card</button>
+    </div>
+    <div id="quota-standalone-controls" class="board-controls quota-standalone-controls" hidden>
+      <a id="quota-board-link" class="button-link secondary" href="/">Board</a>
+      <button id="quota-standalone-refresh" class="primary" type="button">Refresh</button>
     </div>
   </header>
   <p id="auth-message" class="notice" hidden></p>
@@ -58,6 +63,18 @@
     </header>
     <div id="sessions-live" class="live" role="status" aria-live="polite" aria-atomic="true"></div>
     <div id="sessions-content" class="detail-content"></div>
+  </dialog>
+  <dialog id="quota" class="detail" aria-labelledby="quota-title">
+    <header class="detail-header sessions-header">
+      <h2 id="quota-title">Quota</h2>
+      <div class="detail-controls">
+        <a id="quota-page-link" class="button-link secondary" href="/quota">Open /quota</a>
+        <button id="quota-refresh" class="secondary" type="button">Refresh</button>
+        <button id="quota-close" class="secondary" type="button" autofocus>Close</button>
+      </div>
+    </header>
+    <div id="quota-live" class="live" role="status" aria-live="polite" aria-atomic="true"></div>
+    <div id="quota-content" class="detail-content"></div>
   </dialog>
   <dialog id="new-card" class="detail" aria-labelledby="new-card-heading">
     <header class="detail-header sessions-header">

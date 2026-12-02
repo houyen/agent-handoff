@@ -42,6 +42,7 @@ if (new URLSearchParams(location.hash.slice(1)).has('token')) {
   history.replaceState(null, '', location.pathname + location.search);
 }
 let signedOut = false;
+const standaloneQuota = /^\/quota\/?$/.test(location.pathname);
 let currentId = null;
 let targets = [];
 let openerId = null;
@@ -59,7 +60,7 @@ const columns = [
 const statusIcons = { waiting: '○', running: '▶', attention: '◆', done: '✓', failed: '×', stalled: 'Ⅱ' };
 const liveTimers = new Map();
 const live = (message, { persistent = false } = {}) => {
-  const region = $(currentId ? 'detail-live' : $('sessions').open ? 'sessions-live' : 'live');
+  const region = $(currentId ? 'detail-live' : $('sessions').open ? 'sessions-live' : $('quota').open ? 'quota-live' : 'live');
   clearTimeout(liveTimers.get(region));
   liveTimers.delete(region);
   region.classList.toggle('toast', !persistent);
@@ -139,7 +140,7 @@ $('needs').addEventListener('click', () => setNeedsFilter(true));
 $('search').addEventListener('input', (event) => { filters.q = event.target.value; saveFilters(); refreshBoard(); });
 document.addEventListener('keydown', (event) => {
   if (event.key !== '/' || event.defaultPrevented || event.ctrlKey || event.metaKey ||
-      event.altKey || event.isComposing || $('detail').open || $('sessions').open || $('new-card').open) return;
+      event.altKey || event.isComposing || $('board-controls').hidden || $('detail').open || $('sessions').open || $('quota').open || $('new-card').open) return;
   if (event.target.isContentEditable || event.target.closest?.('input, textarea, select, [role="textbox"]')) return;
   event.preventDefault();
   $('search').focus();
@@ -1525,6 +1526,267 @@ $('sessions').addEventListener('click', (event) => {
 });
 // End Sessions drawer
 
+// Quota drawer and standalone page
+function isQuotaPath(pathname) {
+  return /^\/quota\/?$/.test(String(pathname || ''));
+}
+function quotaTone(remaining, reserve = 10) {
+  if (!Number.isFinite(remaining)) return 'waiting';
+  if (remaining <= reserve) return 'failed';
+  if (remaining <= 25) return 'attention';
+  return 'done';
+}
+function resetCountdown(iso, nowMs, started = true) {
+  if (!started || !iso) return 'Window not started';
+  const targetMs = Date.parse(iso);
+  if (!Number.isFinite(targetMs) || !Number.isFinite(nowMs)) return '';
+  const diffMs = targetMs - nowMs;
+  if (diffMs <= 0) return 'Resetting soon';
+  const totalMinutes = Math.ceil(diffMs / 60000);
+  if (totalMinutes < 60) return `Resets in ${totalMinutes}m`;
+  if (totalMinutes < 1440) {
+    const hours = Math.floor(totalMinutes / 60);
+    const minutes = totalMinutes % 60;
+    return minutes ? `Resets in ${hours}h ${minutes}m` : `Resets in ${hours}h`;
+  }
+  const days = Math.floor(totalMinutes / 1440);
+  const hours = Math.floor((totalMinutes % 1440) / 60);
+  return hours ? `Resets in ${days}d ${hours}h` : `Resets in ${days}d`;
+}
+function renderQuotaWindow(label, bucket, reserve, groupName, nowMs) {
+  const remaining = Number.isFinite(bucket?.remaining) ? bucket.remaining : 0;
+  const started = Boolean(bucket?.started && bucket?.resets_at);
+  const tone = quotaTone(remaining, reserve);
+  const resetText = resetCountdown(bucket?.resets_at, nowMs, started);
+  const resetNode = started
+    ? h('time', { className: 'quota-reset', dateTime: bucket.resets_at, title: bucket.resets_at, text: resetText })
+    : h('span', { className: 'quota-reset', text: resetText });
+  return h('div', { className: 'quota-window' },
+    h('div', { className: 'quota-window-header' },
+      h('span', { className: 'quota-window-label', text: label }),
+      h('span', { className: 'quota-window-values' },
+        h('strong', { className: `quota-percent tone-${tone}`, text: `${remaining}%` }),
+        resetNode)),
+    h('progress', {
+      className: `quota-meter tone-${tone}`,
+      max: 100,
+      value: remaining,
+      'aria-label': `${groupName} ${label} remaining quota`,
+    }));
+}
+function renderQuotaGroup(group, account, nowMs) {
+  const reserveFiveHour = Number.isFinite(account.reserve_five_hour) ? account.reserve_five_hour : 10;
+  const reserveWeekly = Number.isFinite(account.reserve_weekly) ? account.reserve_weekly : 10;
+  const headroom = Number.isFinite(group.headroom) ? group.headroom : 0;
+  const headTone = quotaTone(headroom, Math.max(reserveFiveHour, reserveWeekly));
+  const models = Array.isArray(group.models) && group.models.length ? group.models.join(' · ') : '';
+  return h('section', { className: 'quota-group' },
+    h('div', { className: 'quota-group-header' },
+      h('h4', { text: group.name }),
+      h('span', { className: `status-badge tone-${headTone}`, text: `Available ${headroom}%` })),
+    renderQuotaWindow('5-hour window', group.five_hour, reserveFiveHour, group.name, nowMs),
+    renderQuotaWindow('Weekly window', group.weekly, reserveWeekly, group.name, nowMs),
+    models ? h('p', { className: 'note quota-models', text: models }) : null);
+}
+async function unblockQuotaAccount(name, model, button, onDone) {
+  if (button.disabled) return;
+  button.disabled = true;
+  const body = model && model !== '*' ? { model } : {};
+  try {
+    await api(`/api/agents/${encodeURIComponent(name)}/unblock`, { method: 'POST', body: JSON.stringify(body) });
+    live(`Lifted pause on ${name}`);
+    await onDone();
+  } catch {
+    button.disabled = false;
+  }
+}
+function renderQuotaAccount(account, nowMs, onRefresh) {
+  const paused = Array.isArray(account.paused) ? account.paused : [];
+  const state = !account.usable
+    ? ['failed', !account.enabled ? 'Disabled' : 'Unavailable']
+    : paused.length ? ['attention', 'Model paused'] : ['done', 'Ready'];
+  const readAge = account.read_at ? relativeTime(account.read_at, nowMs) : '';
+  const readNode = account.read_at
+    ? h('time', {
+      className: 'card-time',
+      dateTime: account.read_at,
+      title: account.read_at,
+      text: readAge ? `Read ${readAge}` : account.read_at,
+    })
+    : null;
+  const pauseSection = paused.length
+    ? h('div', { className: 'quota-pause-box' },
+      paused.map((item) => {
+        const untilText = item.until ? resetCountdown(item.until, nowMs, true) : 'Until lifted';
+        const detail = [item.label || item.target, item.cause, untilText].filter(Boolean).join(' · ');
+        const button = h('button', {
+          type: 'button',
+          className: 'secondary',
+          text: 'Lift pause',
+          'aria-label': `Lift pause on ${account.name} ${item.label || item.target}`,
+          onclick: () => unblockQuotaAccount(account.name, item.target, button, onRefresh),
+        });
+        return h('div', { className: 'quota-pause-row' },
+          h('span', { className: 'note', text: detail }),
+          button);
+      }),
+      account.status_note ? h('p', { className: 'note', text: account.status_note }) : null)
+    : null;
+  const unusableAlert = !account.usable && !paused.length && account.status_note
+    ? h('p', { className: 'alert', text: account.status_note })
+    : null;
+  const groups = Array.isArray(account.groups) ? account.groups : [];
+  const body = groups.length
+    ? groups.map((group) => renderQuotaGroup(group, account, nowMs))
+    : [h('p', {
+      className: 'note quota-empty-note',
+      text: account.error
+        ? `Quota could not be read (${account.error}). Use Refresh to try again.`
+        : 'No quota reading yet. Use Refresh to read this account.',
+    })];
+  return h('article', { className: 'quota-card' },
+    h('header', { className: 'quota-card-header' },
+      h('div', { className: 'quota-card-heading' },
+        h('h3', { text: account.name }),
+        h('div', { className: 'step-meta' },
+          account.account ? h('span', { className: 'repo-chip', text: account.account }) : null,
+          account.pool ? h('span', { className: 'id-chip', text: `pool:${account.pool}` }) : null,
+          account.command ? h('span', { className: 'agent-chip', text: account.command }) : null,
+          statusLabel(state, 'status-badge'))),
+      readNode),
+    pauseSection,
+    unusableAlert,
+    ...body);
+}
+function renderQuotaView(data, { standalone = false, onRefresh = () => {} } = {}) {
+  if (!data?.available) {
+    return [h('p', { className: 'note', text: data?.note || 'No quota reader is configured.' })];
+  }
+  const accounts = Array.isArray(data.accounts) ? data.accounts : [];
+  if (!accounts.length) {
+    return [h('p', { className: 'empty', text: 'No Antigravity accounts are configured in agents.json.' })];
+  }
+  const parsedNow = Date.parse(data.checked_at);
+  const nowMs = Number.isFinite(parsedNow) ? parsedNow : Date.now();
+  const countLabel = `${accounts.length} ${accounts.length === 1 ? 'account' : 'accounts'}`;
+  const summary = h('p', {
+    className: 'note quota-summary',
+    text: `${countLabel} · Cached for 10 min; Refresh reads live usage with zero model tokens.`,
+  });
+  const grid = h('div', { className: standalone ? 'quota-grid quota-grid-standalone' : 'quota-grid' },
+    accounts.map((account) => renderQuotaAccount(account, nowMs, onRefresh)));
+  return [summary, grid];
+}
+function quotaSkeleton() {
+  return h('div', { className: 'loading-skeleton', role: 'status' },
+    h('span', { className: 'sr-only', text: 'Loading quota…' }),
+    Array.from({ length: 4 }, () => h('span', { className: 'skeleton-line', 'aria-hidden': 'true' })));
+}
+let quotaSequence = 0;
+async function openQuota() {
+  $('quota-live').textContent = '';
+  const panel = $('quota-content');
+  panel.replaceChildren(quotaSkeleton());
+  panel.scrollTop = 0;
+  $('quota').showModal();
+  await loadQuota();
+}
+function closeQuota() {
+  ++quotaSequence;
+  $('quota').close();
+  $('quota-open').focus({ preventScroll: true });
+}
+async function loadQuota({ fresh = false } = {}) {
+  const sequence = ++quotaSequence;
+  const panel = $('quota-content');
+  const refreshButton = $('quota-refresh');
+  if (fresh) {
+    refreshButton.disabled = true;
+    refreshButton.textContent = 'Refreshing…';
+  }
+  try {
+    const data = await api(fresh ? '/api/quota?fresh=1' : '/api/quota');
+    if (sequence !== quotaSequence || !$('quota').open) return;
+    panel.replaceChildren(...renderQuotaView(data, {
+      standalone: false,
+      onRefresh: async () => {
+        await loadQuota();
+        if (currentId) await loadDetail(currentId);
+        await refreshBoard();
+      },
+    }));
+    if (fresh) live('Quota updated');
+  } catch {
+    if (sequence === quotaSequence && $('quota').open) {
+      panel.replaceChildren(h('button', { className: 'secondary', type: 'button', text: 'Retry', onclick: () => {
+        $('quota-live').textContent = '';
+        $('quota-close').focus();
+        loadQuota({ fresh });
+      } }));
+    }
+  } finally {
+    if (fresh) {
+      refreshButton.disabled = false;
+      refreshButton.textContent = 'Refresh';
+    }
+  }
+}
+async function loadStandaloneQuota({ fresh = false } = {}) {
+  if (signedOut) return;
+  const sequence = ++quotaSequence;
+  const container = $('board');
+  const refreshButton = $('quota-standalone-refresh');
+  if (fresh) {
+    refreshButton.disabled = true;
+    refreshButton.textContent = 'Refreshing…';
+  } else if (!container.children.length) {
+    container.replaceChildren(quotaSkeleton());
+  }
+  try {
+    const data = await api(fresh ? '/api/quota?fresh=1' : '/api/quota');
+    if (sequence !== quotaSequence) return;
+    container.replaceChildren(...renderQuotaView(data, {
+      standalone: true,
+      onRefresh: () => loadStandaloneQuota(),
+    }));
+    if (fresh) live('Quota updated');
+  } catch {
+    if (sequence === quotaSequence) {
+      container.replaceChildren(h('button', { className: 'secondary', type: 'button', text: 'Retry', onclick: () => {
+        $('live').textContent = '';
+        loadStandaloneQuota({ fresh });
+      } }));
+    }
+  } finally {
+    if (fresh) {
+      refreshButton.disabled = false;
+      refreshButton.textContent = 'Refresh';
+    }
+  }
+}
+function initStandaloneQuota() {
+  document.title = 'Quota · agent-handoff';
+  $('brand-title').textContent = 'agent-handoff · Quota';
+  $('board-controls').hidden = true;
+  $('quota-standalone-controls').hidden = false;
+  const container = $('board');
+  container.className = 'quota-standalone-main';
+  container.setAttribute('aria-label', 'Account quota');
+  loadStandaloneQuota();
+}
+$('quota-open').addEventListener('click', openQuota);
+$('quota-close').addEventListener('click', closeQuota);
+$('quota-refresh').addEventListener('click', () => loadQuota({ fresh: true }));
+$('quota-standalone-refresh').addEventListener('click', () => loadStandaloneQuota({ fresh: true }));
+$('quota').addEventListener('cancel', (event) => { event.preventDefault(); closeQuota(); });
+let quotaBackdropPress = false;
+$('quota').addEventListener('pointerdown', (event) => { quotaBackdropPress = onBackdrop(event); });
+$('quota').addEventListener('click', (event) => {
+  if (quotaBackdropPress && onBackdrop(event)) closeQuota();
+  quotaBackdropPress = false;
+});
+// End Quota drawer and standalone page
+
 // Card form helpers
 function acceptanceCriteria(value) {
   return value.split(/\r\n|\n|\r/).map((line) => line.trim()).filter(Boolean)
@@ -1621,7 +1883,7 @@ async function submitNewCard(event) {
     if (stillOpen) closeNewCard();
     const closedSequence = newCardSequence;
     await refreshBoard();
-    if (stillOpen && closedSequence === newCardSequence && !$('new-card').open && !$('sessions').open && !$('detail').open) {
+    if (stillOpen && closedSequence === newCardSequence && !$('new-card').open && !$('sessions').open && !$('quota').open && !$('detail').open) {
       await openDetail(card.task_id, card.title, findCard(card.task_id) ? null : $('new-card-open'));
     }
   } catch (error) {
@@ -1769,6 +2031,14 @@ async function submitQuickSend(event) {
 $('quick-send').addEventListener('submit', submitQuickSend);
 // End Quick send from the board toolbar
 
-document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible') refreshBoard(); });
-refreshBoard();
-setInterval(() => { if (!signedOut && document.visibilityState === 'visible') refreshBoard(); }, 5000);
+document.addEventListener('visibilitychange', () => {
+  if (document.visibilityState !== 'visible') return;
+  if (standaloneQuota) loadStandaloneQuota();
+  else refreshBoard();
+});
+if (standaloneQuota) {
+  initStandaloneQuota();
+} else {
+  refreshBoard();
+  setInterval(() => { if (!signedOut && document.visibilityState === 'visible') refreshBoard(); }, 5000);
+}
