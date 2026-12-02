@@ -345,6 +345,9 @@ button, input, select, textarea {
   background: var(--attention-surface);
 }
 
+.column.drop-ok { outline: 2px solid var(--accent); outline-offset: -2px; }
+.drop-note { margin: var(--space-2) var(--space-1); color: var(--muted); font-size: 13px; }
+
 .column-heading {
   display: flex;
   align-items: center;
@@ -397,6 +400,7 @@ button, input, select, textarea {
 }
 
 .card + .card { margin-top: var(--space-2); }
+.card.dragging { opacity: .5; }
 
 @media (hover: hover) {
   .card:hover:not(:active) { transform: translateY(-1px); box-shadow: var(--card-shadow); }
@@ -556,6 +560,21 @@ button, input, select, textarea {
 .detail-meta:not(:empty) { margin-top: var(--space-2); }
 .detail-controls { display: flex; flex-shrink: 0; gap: var(--space-2); }
 .decision-jump { color: var(--accent); white-space: nowrap; }
+
+.move-card-control {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-2);
+}
+
+.finish-move {
+  padding: var(--space-3);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-panel);
+  background: var(--surface);
+}
+.finish-move .actions { margin-top: var(--space-2); }
 
 .detail-content {
   flex: 1;

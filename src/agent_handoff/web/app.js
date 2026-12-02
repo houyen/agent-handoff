@@ -153,6 +153,7 @@ document.addEventListener('keydown', (event) => {
 });
 async function refreshBoard() {
   if (signedOut || document.visibilityState !== 'visible') return;
+  if (deferBoardDuringDrag()) return;
   const sequence = ++boardSequence;
   const query = new URLSearchParams();
   if (filters.repo) query.set('repo', filters.repo);
@@ -160,12 +161,12 @@ async function refreshBoard() {
   if (filters.q) query.set('q', filters.q);
   try {
     const data = await api(`/api/board?${query}`);
-    if (sequence !== boardSequence) return;
+    if (sequence !== boardSequence || deferBoardDuringDrag()) return;
     const noMatches = Object.values(data.counts).every((count) => count === 0);
     // A filter can hide the open card when its status or reasons change.
     const unfiltered = query.size && (noMatches || (currentId && !boardEntry(data, currentId)))
       ? await api('/api/board') : data;
-    if (sequence !== boardSequence) return;
+    if (sequence !== boardSequence || deferBoardDuringDrag()) return;
     const totals = noMatches ? unfiltered.counts : data.counts;
     const emptyBoard = Object.values(totals).every((count) => count === 0);
     const nowMs = Date.now();
@@ -183,7 +184,8 @@ async function refreshBoard() {
       const heading = h('h2', { className: 'column-heading' },
         h('span', { className: 'column-dot', 'aria-hidden': 'true' }), title,
         h('span', { className: 'count', text: String(data.counts[key]) }));
-      return h('section', { className: `column tone-${tone}`, 'aria-label': title }, heading,
+      return h('section', { className: `column tone-${tone}`, 'aria-label': title, ...columnDropHandlers(key) }, heading,
+        dropNote?.column === key ? dropNote.node : null,
         cards.length ? cards.map((card) => cardButton(card, key, nowMs)) : h('p', { className: 'empty', text: 'Nothing here' }));
     });
     const board = $('board');
@@ -202,6 +204,222 @@ async function refreshBoard() {
     await refreshOpenDetail(boardEntry(unfiltered, currentId));
   } catch { /* The request reports its own error. */ }
 }
+
+// Kanban drag and drop
+let dragging = null;
+let dragCard = null;
+let dropTarget = null;
+let leaveTimer;
+let refreshAfterDrag = false;
+let dropNote = null;
+
+function dropAction(card, from, to) {
+  const refuse = (reason) => ({ allowed: false, action: null, reason });
+  if (from === to) return refuse('Already in this column');
+  if (from === 'ready' && to === 'in_progress') return { allowed: true, action: 'send', reason: '' };
+  if (from === 'needs_user' && to === 'done') {
+    if (card.step_states?.some((state) => ['running', 'stalled', 'failed'].includes(state))) {
+      return refuse('A step is still running or failed');
+    }
+    return { allowed: true, action: 'finish', reason: '' };
+  }
+  if (to === 'needs_user') return refuse('This column is set by the board, not by you');
+  if (from === 'in_progress' && to === 'ready') {
+    return refuse('To stop an agent that has stopped, open the card and use Stop waiting');
+  }
+  if (from === 'done') return refuse('Add a step to reopen a card');
+  return refuse('Not a move the board supports');
+}
+
+function deferBoardDuringDrag() {
+  if (!dragging) return false;
+  refreshAfterDrag = true;
+  return true;
+}
+
+function clearDropNote() {
+  if (!dropNote) return;
+  clearTimeout(dropNote.timer);
+  dropNote.node.remove();
+  dropNote = null;
+}
+
+function showDropNote({ section, column, result }) {
+  clearDropNote();
+  live(result.reason);
+  const node = h('p', { className: 'drop-note', text: result.reason });
+  section.append(node);
+  dropNote = { column, node, timer: setTimeout(clearDropNote, 4000) };
+}
+
+function clearDropHighlight(section) {
+  section.classList.toggle('drop-ok', false);
+  section.classList.toggle('drop-no', false);
+}
+
+function startCardDrag(event, card, from, button) {
+  event.dataTransfer.setData('text/plain', card.task_id);
+  event.dataTransfer.effectAllowed = 'move';
+  clearDropNote();
+  dragging = card.task_id;
+  dragCard = { card, from };
+  button.classList.toggle('dragging', true);
+}
+
+function endCardDrag(button) {
+  dragging = null;
+  dragCard = null;
+  button.classList.toggle('dragging', false);
+  clearTimeout(leaveTimer);
+  if (dropTarget) {
+    clearDropHighlight(dropTarget.section);
+    // A refused native drop does not dispatch a drop event.
+    if (!dropTarget.result.allowed) showDropNote(dropTarget);
+    dropTarget = null;
+  }
+  if (refreshAfterDrag) {
+    refreshAfterDrag = false;
+    refreshBoard();
+  }
+}
+
+function columnDropHandlers(column) {
+  return {
+    ondragover(event) {
+      if (!dragCard) return;
+      clearTimeout(leaveTimer);
+      const section = event.currentTarget;
+      if (dropTarget && dropTarget.section !== section) clearDropHighlight(dropTarget.section);
+      const result = dropAction(dragCard.card, dragCard.from, column);
+      dropTarget = { section, column, result };
+      section.classList.toggle('drop-ok', result.allowed);
+      section.classList.toggle('drop-no', !result.allowed);
+      if (result.allowed) event.preventDefault();
+      event.dataTransfer.dropEffect = result.allowed ? 'move' : 'none';
+    },
+    ondragleave(event) {
+      const section = event.currentTarget;
+      if (event.relatedTarget && section.contains(event.relatedTarget)) return;
+      clearDropHighlight(section);
+      if (dropTarget?.section === section) {
+        // Native dragleave on a refused release can arrive just before dragend.
+        clearTimeout(leaveTimer);
+        leaveTimer = setTimeout(() => { dropTarget = null; }, 0);
+      }
+    },
+    ondrop(event) {
+      if (!dragCard) return;
+      event.preventDefault();
+      clearTimeout(leaveTimer);
+      if (dropTarget) clearDropHighlight(dropTarget.section);
+      dropTarget = null;
+      const { card, from } = dragCard;
+      const result = dropAction(card, from, column);
+      if (result.allowed) return openDetail(card.task_id, card.title, null, result.action);
+      showDropNote({ section: event.currentTarget, column, result });
+    },
+  };
+}
+
+function mountCardMove(data, { nextActionInfo, progress, chooseStep }, drawer) {
+  const { task } = data;
+  const run = (action) => {
+    if (action === 'send') {
+      if (nextActionInfo.kind === 'send') chooseStep(nextActionInfo.stepId);
+      else live(`The next action is unavailable for sending. ${nextActionInfo.text}`);
+    } else if (action === 'finish') {
+      showFinishMove(task.task_id, progress, drawer);
+    }
+  };
+  const stepStates = progress.map(({ running, attempt }) => {
+    // Match the board summary's treatment of active attempts with outstanding mail.
+    if (running && attempt?.messages?.some(({ type }) => type === 'question')) return 'attention';
+    if (attempt?.stalled) return 'stalled';
+    if (running && attempt?.messages?.some(({ type }) => type === 'escalation')) return 'attention';
+    if (running) return 'running';
+    return failedAttempt(attempt) ? 'failed' : null;
+  });
+  const allowed = new Map();
+  for (const [key, title] of columns) {
+    const result = dropAction({ step_states: stepStates }, task.status, key);
+    if (result.allowed) allowed.set(key, { title, action: result.action });
+  }
+  if (allowed.size) {
+    const select = h('select', { id: 'move-card', 'aria-label': 'Move card',
+      onchange: () => { move.disabled = !allowed.has(select.value); } },
+      h('option', { value: '', text: 'Move to...' }),
+      [...allowed].map(([value, { title }]) => h('option', { value, text: title })));
+    const move = h('button', { type: 'button', className: 'secondary', disabled: true, text: 'Move',
+      onclick: () => run(allowed.get(select.value)?.action) });
+    $('detail-meta').append(h('div', { className: 'move-card-control' }, select, move));
+  }
+  const action = drawer.moveAction;
+  drawer.moveAction = null;
+  run(action);
+}
+
+function showFinishMove(taskId, progress, drawer) {
+  if (drawer.movePanel) {
+    drawer.movePanel.focus();
+    return;
+  }
+  const finishable = progress.filter(({ step, done }) => step.role === 'user' && !done).map(({ step }) => step);
+  const unfinishedAgent = progress.find(({ step, done }) => step.role !== 'user' && !done);
+  let refusal = '';
+  if (unfinishedAgent) {
+    const { running, attempt, step } = unfinishedAgent;
+    refusal = running || attempt?.stalled || failedAttempt(attempt)
+      ? 'A step is still running or failed' : `Step ${step.position} must be done first`;
+  } else if (!finishable.length) {
+    refusal = 'No user step to finish';
+  }
+  const confirmationText = (start) => `Mark ${finishable.slice(start).map(({ position }) => `step ${position}`).join(', ')} done?`;
+  const message = h('p', { id: 'finish-move-text', text: refusal || confirmationText(0) });
+  const panel = h('section', { className: 'finish-move', tabIndex: -1, 'aria-labelledby': 'finish-move-text' },
+    message);
+  drawer.movePanel = panel;
+  $('detail-content').prepend(panel);
+  if (!refusal) {
+    drawer.editors.add(panel);
+    let completed = 0;
+    const dismiss = () => {
+      drawer.movePanel = null;
+      drawer.editors.delete(panel);
+      panel.remove();
+      if (drawer === drawerRefresh) ($('move-card') || $('decision-jump')).focus({ preventScroll: true });
+    };
+    const cancel = h('button', { type: 'button', className: 'secondary', text: 'Cancel', onclick: async () => {
+      dismiss();
+      if (completed) {
+        if (drawer === drawerRefresh) await loadDetail(taskId);
+        refreshBoard();
+      }
+    } });
+    const confirm = h('button', { type: 'button', className: 'primary', text: 'Confirm', onclick: async () => {
+      if (confirm.disabled || drawer !== drawerRefresh || drawer.movePanel !== panel) return;
+      confirm.disabled = cancel.disabled = true;
+      try {
+        for (; completed < finishable.length; completed++) {
+          await postUserStepDone(taskId, finishable[completed].step_id);
+        }
+        dismiss();
+        if (drawer === drawerRefresh) {
+          live('Steps marked done');
+          await loadDetail(taskId);
+        }
+        refreshBoard();
+      } catch {
+        message.textContent = confirmationText(completed);
+        confirm.disabled = cancel.disabled = false;
+      }
+    } });
+    panel.append(h('div', { className: 'actions' }, confirm, cancel));
+  }
+  panel.scrollIntoView({ block: 'start' });
+  panel.focus({ preventScroll: true });
+}
+// End Kanban drag and drop
+
 function findCard(id) { return [...$('board').querySelectorAll('button[data-task-id]')].find((button) => button.dataset.taskId === id); }
 function reasonStatus(reason) {
   if (/usage limit/i.test(reason)) return ['stalled', 'Usage limit'];
@@ -275,6 +493,8 @@ function cardButton(card, column, nowMs) {
   const time = relativeTime(card.updated_at, nowMs);
   const button = h('button', { type: 'button', className: `card tone-${status[0]}`, title: card.title,
     'aria-haspopup': 'dialog', 'aria-controls': 'detail', 'aria-expanded': String(currentId === card.task_id),
+    ondragstart: (event) => startCardDrag(event, card, column, button),
+    ondragend: () => endCardDrag(button),
     onclick: () => openDetail(card.task_id, card.title) },
     h('strong', { className: 'card-title', text: card.title }),
     h('span', { className: 'card-meta' },
@@ -291,6 +511,7 @@ function cardButton(card, column, nowMs) {
         h('span', { 'aria-hidden': 'true', text: `+${reasons.length - 1}` }),
         h('span', { className: 'sr-only', text: `${reasons.length - 1} more ${reasons.length === 2 ? 'reason' : 'reasons'}` })) : null));
   button.dataset.taskId = card.task_id;
+  button.draggable = true;
   return button;
 }
 // Open drawer refresh
@@ -303,7 +524,9 @@ function boardEntry(data, id) {
 function drawerBusy(drawer) {
   if (drawer.loading || drawer.requests || drawer.editors.size) return true;
   const active = document.activeElement;
-  if (!active || !$('detail-content').contains(active)) return false;
+  if (!active) return false;
+  if (active.id === 'move-card') return true;
+  if (!$('detail-content').contains(active)) return false;
   const tag = active.tagName.toLowerCase();
   return tag === 'textarea' || tag === 'select' || (tag === 'input' && active.type === 'text');
 }
@@ -323,10 +546,10 @@ async function refreshOpenDetail(card) {
 }
 // End Open drawer refresh
 
-async function openDetail(id, title, returnFocus = null) {
+async function openDetail(id, title, returnFocus = null, moveAction = null) {
   openerId = returnFocus || id;
   currentId = id;
-  drawerRefresh = { id, fingerprint: null, due: false, loading: false, requests: 0, editors: new Set() };
+  drawerRefresh = { id, fingerprint: null, due: false, loading: false, requests: 0, editors: new Set(), moveAction };
   if (!returnFocus) findCard(id)?.setAttribute('aria-expanded', 'true');
   $('detail-title').textContent = title;
   $('detail-title').title = title;
@@ -360,7 +583,9 @@ async function loadDetail(id, banner = '', background = null) {
     if (drawer && activeSteps.some((step) =>
       step.intent?.attempts?.at(-1)?.checks?.some((check) => check.status === 'pending'))) drawer.due = true;
     drawer?.editors.clear();
-    renderDetail(data, targetData, banner, activeSteps);
+    if (drawer) drawer.movePanel = null;
+    const rendered = renderDetail(data, targetData, banner, activeSteps);
+    if (drawer && rendered) mountCardMove(data, rendered, drawer);
   } catch {
     if (currentId !== id || sequence !== detailSequence) return;
     if (background) {
@@ -424,7 +649,8 @@ function renderDetail(data, targetData, banner, activeSteps = liveSteps(data)) {
     focusDrawerField('decision-text', 'decision');
   };
   const progress = activeSteps.map(stepProgress);
-  const next = renderNextAction(nextAction(data, progress), activeSteps, chooseStep);
+  const nextActionInfo = nextAction(data, progress);
+  const next = renderNextAction(nextActionInfo, activeSteps, chooseStep);
   const progressById = new Map(progress.map((item) => [item.step.step_id, item]));
   const due = progress.find(({ done }) => !done);
   const { resultsByStep, unlinked } = stepResults(activeSteps, artifacts);
@@ -460,6 +686,7 @@ function renderDetail(data, targetData, banner, activeSteps = liveSteps(data)) {
     const replacement = active.id && $(active.id);
     (replacement && !replacement.disabled ? replacement : $('decision-jump')).focus({ preventScroll: true });
   }
+  return { nextActionInfo, progress, chooseStep };
 }
 
 function renderRename(task) {
@@ -696,16 +923,20 @@ function renderStep(step, chooseStep, sendLabel, results = [], openSteps = null,
   return h('li', { id, className: 'step' }, statusIcon(status[0], 'timeline-node'),
     step.edit ? h('div', { className: 'step-content' }, body, renderStepEdit(step, cardData?.task?.task_id || currentId)) : body);
 }
+async function postUserStepDone(taskId, stepId) {
+  const key = `step-done:${taskId}:${stepId}`;
+  const payload = {};
+  await api(`/api/tasks/${encodeURIComponent(taskId)}/steps/${encodeURIComponent(stepId)}/done`,
+    { method: 'POST', body: JSON.stringify({ ...payload, event_id: actionId(key, payload) }) });
+  pending.delete(key);
+}
+
 async function completeUserStep(stepId, button) {
   if (button.disabled) return;
   const taskId = currentId;
-  const key = `step-done:${taskId}:${stepId}`;
-  const payload = {};
   button.disabled = true;
   try {
-    await api(`/api/tasks/${encodeURIComponent(taskId)}/steps/${encodeURIComponent(stepId)}/done`,
-      { method: 'POST', body: JSON.stringify({ ...payload, event_id: actionId(key, payload) }) });
-    pending.delete(key);
+    await postUserStepDone(taskId, stepId);
     live('Step marked done');
     await loadDetail(taskId);
     refreshBoard();
