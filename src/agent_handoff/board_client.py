@@ -89,9 +89,13 @@ def create_card(
     title: str,
     *,
     event_id: str | None = None,
+    open_workspace: bool = True,
 ) -> dict:
     repo_path = str(Path(repo).expanduser().resolve())
-    return _post(url, home, "card-create", "/api/tasks", {"repo_path": repo_path, "title": title}, event_id=event_id)
+    body = {"repo_path": repo_path, "title": title}
+    if not open_workspace:
+        body["open_workspace"] = False
+    return _post(url, home, "card-create", "/api/tasks", body, event_id=event_id)
 
 
 def show_card(url: str | None, home: Path | str, task_id: str) -> dict:

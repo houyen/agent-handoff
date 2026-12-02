@@ -2,11 +2,15 @@
 
 from __future__ import annotations
 
+import os
 import subprocess
 import sys
 import tempfile
 import unittest
 from pathlib import Path
+
+# Tests must never register throwaway repos in a real Orca: the CLI skips workspace opening under this flag.
+os.environ.setdefault("AGENT_HANDOFF_NO_WORKSPACE", "1")
 
 SRC = Path(__file__).resolve().parents[1] / "src"
 if str(SRC) not in sys.path:

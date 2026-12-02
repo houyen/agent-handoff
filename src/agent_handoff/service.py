@@ -111,7 +111,9 @@ class AgentHandoffService:
         sessions_provider=None,
         persistent_token: bool = False,
         quota_reader=None,
+        workspace_opener: Callable[[str], dict] | None = None,
     ):
+        self.workspace_opener = workspace_opener  # opens a card's repo as an Orca workspace; None leaves Orca alone
         self._home = Path(home).expanduser()
         self._dispatcher_lock: DispatcherLock | None = None
         self.board = Board(home, shared_across_threads=True)
@@ -434,7 +436,13 @@ class AgentHandoffService:
                 if not is_dir:
                     raise InvalidInput(f"repo_path must be an existing directory: {repo_path}")
                 target_path = candidate
-            return self.board.create_task(target_path, title, event_id=event_id)
+            created = self.board.create_task(target_path, title, event_id=event_id)
+            if self.workspace_opener is not None and body.get("open_workspace", True) is not False:
+                try:
+                    created = {**created, "workspace": self.workspace_opener(created["repo_id"])}
+                except Exception:  # noqa: BLE001 - a card is never lost because Orca could not be reached
+                    created = {**created, "workspace": {"status": "unavailable", "code": "error"}}
+            return created
 
     def _post_step(self, who, _query, body, task_id):
         who.require_user()

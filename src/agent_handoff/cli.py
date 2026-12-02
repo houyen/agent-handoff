@@ -24,6 +24,7 @@ def build_parser() -> argparse.ArgumentParser:
     create.add_argument("--repo", required=True, help="any path inside the repo or folder")
     create.add_argument("--title", required=True)
     create.add_argument("--event-id")
+    create.add_argument("--no-workspace", action="store_true", help="do not open the repo as an Orca workspace")
     bind = task.add_parser("bind")
     bind.add_argument("--task", required=True)
     bind.add_argument("--adapter", required=True)
@@ -158,6 +159,7 @@ def build_parser() -> argparse.ArgumentParser:
     serve = groups.add_parser("serve")
     serve.add_argument("--port", type=int, default=8765, help="0 picks a free port")
     serve.add_argument("--no-dispatch", action="store_true", help="only record intents; never send")
+    serve.add_argument("--no-workspace", action="store_true", help="do not open a card's repo as an Orca workspace")
     serve.add_argument("--print-url", action="store_true",
                        help="print the board URL for --port with the stored token, then exit without starting")
 
@@ -256,6 +258,7 @@ def _add_board_parser(groups: argparse._SubParsersAction) -> None:
     card_create = card.add_parser("create", help="create a card through the service")
     card_create.add_argument("--repo", required=True, help="path inside the repo or folder (resolved to absolute)")
     card_create.add_argument("--title", required=True)
+    card_create.add_argument("--no-workspace", action="store_true", help="do not open the repo as an Orca workspace")
     _add_board_common_args(card_create, write=True)
     card_rename = card.add_parser("rename", help="change a card's title")
     card_rename.add_argument("--task", required=True)
@@ -364,6 +367,17 @@ def _add_board_parser(groups: argparse._SubParsersAction) -> None:
         command.add_argument("--event-id", help="reuse this id when retrying the same action")
 
 
+def _open_workspace(board: Board, repo_id: str) -> dict:
+    """Open the card's repo in Orca. Orca missing or failing is a status in the answer, never an error."""
+    from .orca_cli import OrcaCli
+    from .workspace import WorkspaceOpener
+
+    try:
+        return WorkspaceOpener(board, OrcaCli()).ensure(repo_id)
+    except Exception as error:  # noqa: BLE001
+        return {"status": "unavailable", "repo_id": repo_id, "code": getattr(error, "code", "error")}
+
+
 def _read_text_arg(text: str | None, text_file: str | None) -> str:
     if text is not None and text_file is not None:
         raise InvalidInput("give either --text or --text-file, not both")
@@ -383,7 +397,8 @@ def _run_board(args: argparse.Namespace) -> dict:
 
     if args.board_group == "card":
         if args.action == "create":
-            return board_client.create_card(args.url, args.home, args.repo, args.title, event_id=args.event_id)
+            return board_client.create_card(args.url, args.home, args.repo, args.title, event_id=args.event_id,
+                                            open_workspace=not args.no_workspace)
         if args.action == "rename":
             return board_client.rename_card(args.url, args.home, args.task, args.title, event_id=args.event_id)
         return board_client.show_card(args.url, args.home, args.task)
@@ -658,6 +673,8 @@ def _run_serve(args: argparse.Namespace) -> dict:
         sessions_provider=orca_sessions_provider(),
         dispatcher_factory=make_dispatcher, auto_dispatch=not args.no_dispatch,
         collect_interval=0.0 if args.no_dispatch else 15.0, persistent_token=True,
+        workspace_opener=None if args.no_workspace or os.environ.get("AGENT_HANDOFF_NO_WORKSPACE")
+        else (lambda repo_id: _open_workspace(service.board, repo_id)),
     )
     service.start()
     print(json.dumps({"ok": True, "result": {
@@ -733,7 +750,10 @@ def _run_args(args: argparse.Namespace) -> dict:
 
             return model_report(board)
         if (args.group, args.action) == ("task", "create"):
-            return board.create_task(args.repo, args.title, event_id=args.event_id)
+            created = board.create_task(args.repo, args.title, event_id=args.event_id)
+            if not args.no_workspace and not os.environ.get("AGENT_HANDOFF_NO_WORKSPACE"):
+                created["workspace"] = _open_workspace(board, created["repo_id"])
+            return created
         if (args.group, args.action) == ("task", "bind"):
             return board.bind_session(args.task, args.adapter, args.session)
         if (args.group, args.action) == ("task", "show"):
