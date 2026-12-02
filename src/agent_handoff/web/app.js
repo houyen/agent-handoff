@@ -13,6 +13,12 @@ function h(tag, attrs = {}, ...children) {
   for (const child of children.flat()) if (child != null) node.append(child instanceof Node ? child : document.createTextNode(String(child)));
   return node;
 }
+
+const stepRoles = ['planner', 'researcher', 'implementer', 'verifier', 'recorder', 'user'];
+
+function liveSteps({ steps = [] }) {
+  return steps.filter((step) => !step.voided_at);
+}
 // Reading window.localStorage itself can throw (blocked site data), so the lookup is guarded too.
 function storage(name) { try { return window[name]; } catch { return null; } }
 function read(name, key, fallback = '') { try { return storage(name).getItem(key) ?? fallback; } catch { return fallback; } }
@@ -295,7 +301,7 @@ function boardEntry(data, id) {
 }
 
 function drawerBusy(drawer) {
-  if (drawer.loading || drawer.requests) return true;
+  if (drawer.loading || drawer.requests || drawer.editors.size) return true;
   const active = document.activeElement;
   if (!active || !$('detail-content').contains(active)) return false;
   const tag = active.tagName.toLowerCase();
@@ -320,7 +326,7 @@ async function refreshOpenDetail(card) {
 async function openDetail(id, title, returnFocus = null) {
   openerId = returnFocus || id;
   currentId = id;
-  drawerRefresh = { id, fingerprint: null, due: false, loading: false, requests: 0 };
+  drawerRefresh = { id, fingerprint: null, due: false, loading: false, requests: 0, editors: new Set() };
   if (!returnFocus) findCard(id)?.setAttribute('aria-expanded', 'true');
   $('detail-title').textContent = title;
   $('detail-title').title = title;
@@ -350,9 +356,11 @@ async function loadDetail(id, banner = '', background = null) {
       return;
     }
     targets = targetData.targets || [];
-    if (drawer && data.steps?.some((step) =>
+    const activeSteps = liveSteps(data);
+    if (drawer && activeSteps.some((step) =>
       step.intent?.attempts?.at(-1)?.checks?.some((check) => check.status === 'pending'))) drawer.due = true;
-    renderDetail(data, targetData, banner);
+    drawer?.editors.clear();
+    renderDetail(data, targetData, banner, activeSteps);
   } catch {
     if (currentId !== id || sequence !== detailSequence) return;
     if (background) {
@@ -396,7 +404,7 @@ $('decision-jump').addEventListener('click', () => {
   $('decision').scrollIntoView({ block: 'start' });
   $('decision-text').focus({ preventScroll: true });
 });
-function renderDetail(data, targetData, banner) {
+function renderDetail(data, targetData, banner, activeSteps = liveSteps(data)) {
   const { task, steps, artifacts, comments } = data;
   const panel = $('detail-content');
   const active = document.activeElement;
@@ -406,22 +414,27 @@ function renderDetail(data, targetData, banner) {
     statusLabel(taskStatus(task.status, task.reasons), 'status-badge'));
   const repo = repoChip(task.repo_name);
   if (repo) $('detail-meta').append(repo);
+  $('detail-meta').append(renderRename(task));
   const attention = task.reasons?.length ? h('section', { className: 'attention-summary' },
     h('h3', {}, statusIcon('attention'), 'Needs your attention'), reasonList(task.reasons)) : null;
   let selectStep;
-  const decision = renderDecision(data, targetData, (select) => { selectStep = select; });
+  const decision = renderDecision(data, targetData, (select) => { selectStep = select; }, activeSteps);
   const chooseStep = (stepId) => {
     selectStep(stepId);
     focusDrawerField('decision-text', 'decision');
   };
-  const next = renderNextAction(nextAction(data), steps, chooseStep);
-  const progress = steps.map(stepProgress);
+  const progress = activeSteps.map(stepProgress);
+  const next = renderNextAction(nextAction(data, progress), activeSteps, chooseStep);
+  const progressById = new Map(progress.map((item) => [item.step.step_id, item]));
   const due = progress.find(({ done }) => !done);
-  const { resultsByStep, unlinked } = stepResults(steps, artifacts);
+  const { resultsByStep, unlinked } = stepResults(activeSteps, artifacts);
   const openSteps = openFinishedSteps.get(task.task_id) || new Set();
   openFinishedSteps.set(task.task_id, openSteps);
   const stepSection = h('section', {}, h('h3', { text: 'Steps' }), steps.length
-    ? h('ol', { className: 'timeline', role: 'list' }, progress.map(({ step, attempt, done }) => {
+    ? h('ol', { className: 'timeline', role: 'list' }, steps.map((step) => {
+      const item = progressById.get(step.step_id);
+      if (!item) return renderStep(step);
+      const { attempt, done } = item;
       const label = renderStepSendLabel(step, due);
       const fold = done && attempt?.state === 'succeeded' && !attempt.messages?.length
         && !attempt.stalled && attempt.primary_action !== 'reconcile';
@@ -448,6 +461,25 @@ function renderDetail(data, targetData, banner) {
     (replacement && !replacement.disabled ? replacement : $('decision-jump')).focus({ preventScroll: true });
   }
 }
+
+function renderRename(task) {
+  const container = h('div', { className: 'drawer-rename' });
+  const rename = h('button', { type: 'button', className: 'secondary', text: 'Rename', onclick: () => {
+    const title = h('input', { type: 'text', value: task.title, required: true });
+    const { form } = drawerMutationForm([h('label', { className: 'field' }, 'Card title', title)],
+      () => {
+        const value = title.value.trim();
+        if (value && value !== task.title) {
+          return postDrawerChange(task.task_id, 'rename', { title: value }, 'Card renamed');
+        }
+      },
+      () => { container.replaceChildren(rename); rename.focus(); });
+    container.replaceChildren(form);
+    title.focus();
+  } });
+  container.append(rename);
+  return container;
+}
 // Next action derivation
 function stepProgress(step) {
   const attempt = step.intent?.attempts?.at(-1);
@@ -464,7 +496,7 @@ function failedAttempt(attempt) {
   return ['failed', 'cancelled'].includes(attempt?.state);
 }
 
-function nextAction(data) {
+function nextAction(data, steps = liveSteps(data).map(stepProgress)) {
   const result = (text, kind = null, step = null, messageId = null) =>
     ({ text, kind, stepId: step?.step_id ?? null, messageId });
   const reasons = data.task?.reasons || [];
@@ -474,7 +506,6 @@ function nextAction(data) {
     const artifact = verdicts[0];
     return { ...result(`Verdict ${artifact.name} needs your review`, 'review'), artifactId: artifact.artifact_id };
   }
-  const steps = data.steps.map(stepProgress);
   if (!steps.length) return result('Add a step to start', 'add');
   const asking = steps.find(({ message }) => message);
   if (asking) return result(`Step ${asking.step.position}: the agent is asking you`, 'answer', asking.step, asking.message.message_id);
@@ -569,10 +600,19 @@ function renderStepSendLabel(step, due) {
 
 function nullNode() { return document.createTextNode(''); }
 function renderStep(step, chooseStep, sendLabel, results = [], openSteps = null, cardData) {
+  const id = `step-${step.step_id}`;
+  const number = h('span', { className: 'step-number', text: `${step.position}.` });
+  if (step.voided_at) {
+    return h('li', { id, className: 'step step-voided' },
+      h('span', { className: 'timeline-node', 'aria-hidden': 'true', text: '–' }),
+      h('div', { className: 'step-content' },
+        h('h4', { className: 'step-heading' }, number, h('span', { className: 'step-voided-title', text: step.title }),
+          h('span', { className: 'badge', text: 'Voided' })),
+        step.void_reason ? h('p', { className: 'note', text: step.void_reason }) : null));
+  }
   const attempts = step.intent?.attempts || [];
   const latest = attempts[attempts.length - 1];
   const status = step.role === 'user' ? (step.done ? ['done', 'Done'] : ['attention', 'Waiting for you']) : attemptStatus(latest);
-  const number = h('span', { className: 'step-number', text: `${step.position}.` });
   const heading = openSteps ? null : h('h4', { className: 'step-heading' }, number, step.title);
   const children = [heading, h('div', { className: 'step-meta' }, h('span', { className: 'badge', text: step.role }),
     openSteps ? null : statusLabel(status, 'status-badge'))];
@@ -653,7 +693,8 @@ function renderStep(step, chooseStep, sendLabel, results = [], openSteps = null,
       else openSteps.delete(step.step_id);
     });
   }
-  return h('li', { id: `step-${step.step_id}`, className: 'step' }, statusIcon(status[0], 'timeline-node'), body);
+  return h('li', { id, className: 'step' }, statusIcon(status[0], 'timeline-node'),
+    step.edit ? h('div', { className: 'step-content' }, body, renderStepEdit(step, cardData?.task?.task_id || currentId)) : body);
 }
 async function completeUserStep(stepId, button) {
   if (button.disabled) return;
@@ -671,6 +712,112 @@ async function completeUserStep(stepId, button) {
   } catch {
     button.disabled = false;
   }
+}
+
+function renderStepEdit(step, taskId) {
+  const edit = step.edit;
+  const path = `steps/${encodeURIComponent(step.step_id)}`;
+  const id = `step-actions-${step.step_id}`;
+  const toggle = h('button', { id: `edit-${step.step_id}`, type: 'button', className: 'secondary',
+    text: 'Edit', 'aria-label': `Edit step ${step.position}`, 'aria-expanded': 'false', 'aria-controls': id,
+    onclick: () => {
+      options.hidden = !options.hidden;
+      toggle.setAttribute('aria-expanded', String(!options.hidden));
+    } });
+  const editor = h('div');
+  const showForm = (fields, submit, opener, focus, confirm = false) => {
+    const { form, cancel } = drawerMutationForm(fields, submit, () => {
+      editor.replaceChildren();
+      toggle.hidden = false;
+      options.hidden = false;
+      opener.focus();
+    }, confirm);
+    options.hidden = true;
+    toggle.hidden = true;
+    editor.replaceChildren(form);
+    (focus || cancel).focus();
+  };
+  const editDetails = h('button', { type: 'button', className: 'secondary', text: 'Edit details', onclick: () => {
+    const title = h('input', { type: 'text', value: step.title, required: true });
+    const role = edit.full ? h('select', {}, stepRoles.map((value) => h('option', { value, text: value }))) : null;
+    if (role) role.value = step.role;
+    showForm([h('label', { className: 'field' }, 'Step title', title),
+      role ? h('label', { className: 'field' }, 'Role', role) : null], () => {
+      const value = title.value.trim();
+      if (!value) return;
+      const payload = {};
+      if (value !== step.title) payload.title = value;
+      if (role && role.value !== step.role) payload.role = role.value;
+      if (Object.keys(payload).length) return postDrawerChange(taskId, `${path}/update`, payload, 'Step updated');
+    }, editDetails, title);
+  } });
+  const move = (direction) => h('button', { type: 'button', className: 'secondary', text: `Move ${direction}`,
+    'aria-label': `Move step ${step.position} ${direction}`, onclick: async () => {
+      if (options.disabled) return;
+      options.disabled = true;
+      try {
+        await postDrawerChange(taskId, `${path}/move`, { direction }, 'Step moved');
+      } finally {
+        options.disabled = false;
+      }
+    } });
+  const remove = edit.remove ? h('button', { type: 'button', className: 'danger', text: 'Remove', onclick: () => {
+    const reason = edit.remove === 'void' ? h('input', { type: 'text', maxLength: 200 }) : null;
+    showForm([
+      h('p', { className: 'note', text: reason
+        ? 'This step stays in the history and stops counting toward progress.' : 'This step is permanently erased.' }),
+      reason ? h('label', { className: 'field' }, 'Reason (optional)', reason) : null,
+    ], () => {
+      const value = reason?.value.trim();
+      return postDrawerChange(taskId, `${path}/remove`, value ? { reason: value } : {},
+        reason ? 'Step voided' : 'Step removed');
+    }, remove, reason, true);
+  } }) : null;
+  const options = h('fieldset', { id, className: 'actions drawer-mutation-fields', hidden: true },
+    editDetails, edit.up ? move('up') : null, edit.down ? move('down') : null, remove);
+  return h('div', { className: 'step-edit' }, toggle, options, editor);
+}
+
+function drawerMutationForm(fields, submit, close, confirm = false) {
+  const editors = drawerRefresh?.editors;
+  const run = async () => {
+    if (group.disabled) return;
+    group.disabled = true;
+    try {
+      if (await submit()) editors?.delete(form);
+    } finally {
+      group.disabled = false;
+    }
+  };
+  const save = confirm ? h('button', { type: 'button', className: 'danger', text: 'Confirm remove', onclick: run })
+    : h('button', { type: 'submit', className: 'primary', text: 'Save' });
+  const cancel = h('button', { type: 'button', className: 'secondary', text: 'Cancel', onclick: () => {
+    editors?.delete(form);
+    close();
+  } });
+  const group = h('fieldset', { className: 'drawer-mutation-fields' }, fields,
+    h('div', { className: 'actions' }, save, cancel));
+  const form = h('form', { className: 'drawer-mutation', onsubmit: (event) => {
+    event.preventDefault();
+    if (!confirm) return run();
+  } }, group);
+  editors?.add(form);
+  return { form, cancel };
+}
+
+async function postDrawerChange(taskId, path, payload, message) {
+  const url = `/api/tasks/${encodeURIComponent(taskId)}/${path}`;
+  try {
+    await api(url, { method: 'POST', quiet: true, body: JSON.stringify({ ...payload, event_id: actionId(url, payload) }) });
+  } catch (error) {
+    live(`Could not save: ${error.message}`, { persistent: true });
+    return;
+  }
+  pending.delete(url);
+  live(message);
+  await loadDetail(taskId);
+  refreshBoard();
+  return true;
 }
 function renderStalled(attempt) {
   const minutes = Math.max(1, Math.round(Number(attempt.stalled.idle_seconds || 0) / 60));
@@ -1222,11 +1369,11 @@ function instructionTemplate(step) {
 }
 // End Step instruction templates
 
-function renderDecision(data, targetData, registerStepSelection = () => {}) {
+function renderDecision(data, targetData, registerStepSelection = () => {}, steps = liveSteps(data)) {
   const id = data.task.task_id;
   const draftKey = `agent-handoff-draft:${id}`;
   const textarea = h('textarea', { id: 'decision-text', value: drafts.get(id) ?? read('sessionStorage', draftKey) });
-  const step = h('select', { id: 'decision-step' }, h('option', { value: '', text: 'Choose a step' }), data.steps.map((item) => h('option', { value: item.step_id, text: `${item.position}. ${item.title}` })));
+  const step = h('select', { id: 'decision-step' }, h('option', { value: '', text: 'Choose a step' }), steps.map((item) => h('option', { value: item.step_id, text: `${item.position}. ${item.title}` })));
   const target = h('select', { id: 'decision-target' });
   const selectedTarget = () => target.value === '' ? undefined : targets[Number(target.value)];
   const isolation = h('select', { id: 'decision-isolation' }, ISOLATION_MODES.map(([value, text]) => h('option', { value, text })));
@@ -1281,7 +1428,7 @@ function renderDecision(data, targetData, registerStepSelection = () => {}) {
   const send = h('button', { type: 'button', className: 'primary', text: 'Save and send', disabled: true });
   const userStepNote = h('p', { className: 'note', hidden: true, text: 'Save only records this decision and marks the user step done.' });
   const diffNote = h('p', { className: 'note', role: 'status', hidden: true, text: 'Check at least one diff under Options' });
-  const selectedStep = () => data.steps.find((item) => item.step_id === step.value);
+  const selectedStep = () => steps.find((item) => item.step_id === step.value);
   const selectedRole = () => selectedStep()?.role;
   const syncTargets = (value) => {
     target.replaceChildren(h('option', { value: '', text: 'Choose a target' }), ...decisionTargetGroups(targets, selectedRole(), data.task.repo_id));
@@ -1303,7 +1450,7 @@ function renderDecision(data, targetData, registerStepSelection = () => {}) {
   const storeDraft = () => { drafts.set(id, textarea.value); write('sessionStorage', draftKey, textarea.value); };
   textarea.addEventListener('input', () => { storeDraft(); update(); });
   const saved = selections.get(id) || {};
-  if (saved.step) step.value = saved.step;
+  if (steps.some((item) => item.step_id === saved.step)) step.value = saved.step;
   const savedTarget = targets.findIndex((item) => item.session_ref === saved.target);
   syncTargets(savedTarget >= 0 ? String(savedTarget) : '');
   const defaultFor = () => defaultIsolation(selectedRole(), hasBoardDiff);
@@ -1368,7 +1515,7 @@ function renderDecision(data, targetData, registerStepSelection = () => {}) {
     submitting = true;
     update();
     try {
-      await submitDecision(dispatch, data, textarea, step, target, isolation, tier, inputBoxes);
+      await submitDecision(dispatch, data, textarea, step, target, isolation, tier, inputBoxes, selectedRole());
     } finally {
       submitting = false;
       update();
@@ -1386,8 +1533,8 @@ function renderDecision(data, targetData, registerStepSelection = () => {}) {
       h('div', { className: 'composer-footer' }, h('p', { className: 'note', text: 'Only Save and send starts an agent.' }),
         h('div', { className: 'actions' }, save, send))));
 }
-async function submitDecision(dispatch, data, textarea, step, target, isolation, tier, inputBoxes = []) {
-  const isUserStep = data.steps.find((item) => item.step_id === step.value)?.role === 'user';
+async function submitDecision(dispatch, data, textarea, step, target, isolation, tier, inputBoxes = [], role) {
+  const isUserStep = role === 'user';
   if (dispatch && isUserStep) return;
   const payload = { text: textarea.value, expected_revision: data.task.revision, viewed_artifacts: data.artifacts.map((item) => ({ artifact_id: item.artifact_id, version: item.latest_version })) };
   if (dispatch) {
@@ -1918,7 +2065,7 @@ $('new-card').addEventListener('click', (event) => {
 function renderAddStep(id, checks = []) {
   const title = h('input', { id: 'add-step-title', required: true, 'aria-describedby': 'add-step-title-error' });
   const role = h('select', { id: 'add-step-role', 'aria-describedby': 'add-step-role-error' },
-    ['planner', 'researcher', 'implementer', 'verifier', 'recorder', 'user'].map((value) =>
+    stepRoles.map((value) =>
       h('option', { value, text: value })));
   const criteria = h('textarea', { id: 'add-step-acceptance', 'aria-describedby': 'add-step-acceptance-error' });
   const checkboxes = checks.map((check) => ({ check, box: h('input', { type: 'checkbox' }) }));
