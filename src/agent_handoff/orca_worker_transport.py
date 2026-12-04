@@ -238,31 +238,42 @@ class OrcaWorkerTransport:
             return self._receipt(request_id, existing, state=self._state(existing.dispatch_id),
                                  reused_terminal=ran is not None and ran.launch == "terminal")
 
-        if pooled:
-            profile, choice = self._resolve_pool(name, hints)
-            model = choice.model
-            if hints is not None:
-                hints["choice"] = self._choice_record(profile, choice, pooled=True)
-        else:
-            model = self._choose_model(profile, active, hints)
+        timings = hints.get("timings_ms") if hints is not None else None
+        routing_started = time.monotonic()
+        try:
+            if pooled:
+                profile, choice = self._resolve_pool(name, hints)
+                model = choice.model
+                if hints is not None:
+                    hints["choice"] = self._choice_record(profile, choice, pooled=True)
+            else:
+                model = self._choose_model(profile, active, hints)
+        finally:
+            if timings is not None:
+                timings["model_routing"] = int((time.monotonic() - routing_started) * 1000)
         terminal = None
         if profile.launch == "terminal":
             lane, lane_key = self._lane(profile, model, worktree)
             terminal = self._ready_terminal(lane, worktree, lane_key)
 
         run_id = self._orchestration.create_run(run_objective(self._key(request_id)))
-        started = self._orchestration.start_worker(
-            WorkerRequest(
-                run_id=run_id, spec=text, agent=profile.orca_agent,
-                request_key=self._key(request_id), model=None if terminal else model,
-                effort=None if terminal or model != profile.model else profile.effort,
-                terminal=terminal, worktree=worktree,
-                task_title=f"board task via {profile.name}" + (f" · model={model}" if model else ""),
-                # The host would close a finished worker after about two minutes. The board decides when
-                # (lifecycle policy: only after the result is stored), so it always asks to keep it open.
-                keep_open=True,
+        worker_started = time.monotonic()
+        try:
+            started = self._orchestration.start_worker(
+                WorkerRequest(
+                    run_id=run_id, spec=text, agent=profile.orca_agent,
+                    request_key=self._key(request_id), model=None if terminal else model,
+                    effort=None if terminal or model != profile.model else profile.effort,
+                    terminal=terminal, worktree=worktree,
+                    task_title=f"board task via {profile.name}" + (f" · model={model}" if model else ""),
+                    # The host would close a finished worker after about two minutes. The board decides when
+                    # (lifecycle policy: only after the result is stored), so it always asks to keep it open.
+                    keep_open=True,
+                )
             )
-        )
+        finally:
+            if timings is not None:
+                timings["worker_start_call"] = int((time.monotonic() - worker_started) * 1000)
         if started.state not in STARTED_STATES:
             # The input may or may not have reached the agent (for example the turn start was not observed).
             ref = {"run_id": started.run_id, "task_id": started.task_id, "dispatch_id": started.dispatch_id}

@@ -167,14 +167,15 @@ class Board:
         return self.store.run_idempotent(event_id, "task.rename", operation)
 
     def _usage(self, event: str, task_id: str, *, step_id: str | None = None, attempt_id: str | None = None,
-               outcome: str | None = None, detail: dict | None = None) -> None:
+               outcome: str | None = None, detail: dict | None = None, duration_ms: int | None = None) -> None:
         """Record one usage event for a task (its repo and the step's role are looked up). Never raises."""
         try:
             conn = self.store.conn
             repo = conn.execute("SELECT repo_id FROM tasks WHERE task_id = ?", (task_id,)).fetchone()
             role = conn.execute("SELECT role FROM steps WHERE step_id = ?", (step_id,)).fetchone() if step_id else None
             self.usage.record(event, repo_id=repo["repo_id"] if repo else None, task_id=task_id,
-                              step_role=role["role"] if role else None, attempt_id=attempt_id, outcome=outcome, detail=detail)
+                              step_role=role["role"] if role else None, attempt_id=attempt_id,
+                              outcome=outcome, detail=detail, duration_ms=duration_ms)
         except Exception:  # noqa: BLE001 - usage logging must never break a board action
             pass
 
@@ -837,6 +838,15 @@ class Board:
             if to_state == "succeeded":
                 intents.release_waiting_for_task(conn, view["task_id"])
             self._usage("attempt_state", view["task_id"], step_id=view["step_id"], attempt_id=attempt_id, outcome=to_state)
+            if to_state == "running":
+                try:
+                    queued = next(e for e in reversed(view["events"]) if e["to"] == "queued")
+                    observed = view["events"][-1]
+                    seconds = (datetime.fromisoformat(observed["at"]) - datetime.fromisoformat(queued["at"])).total_seconds()
+                    self._usage("dispatch_timing", view["task_id"], step_id=view["step_id"], attempt_id=attempt_id,
+                                outcome="queued_to_running_observed", duration_ms=max(0, int(seconds * 1000)))
+                except Exception:  # noqa: BLE001 - measuring time must not roll back a transition
+                    pass
             return view
 
     def complete_attempt(self, attempt_id: str, outcome: str, evidence: dict) -> dict:

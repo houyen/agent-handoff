@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import json
 import os
+import time
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
@@ -120,6 +121,7 @@ class Dispatcher:
 
     def _deliver(self, view: dict) -> dict:
         attempt_id = view["attempt_id"]
+        delivery_started = time.monotonic()
         check = self.board.check_attempt_inputs(attempt_id)
         if not check["ok"]:
             return self.board.reject_attempt_inputs(attempt_id, check)
@@ -165,9 +167,20 @@ class Dispatcher:
         hints = None
         if getattr(transport, "accepts_hints", False):
             hints = {"role": self.board.attempt_step_role(attempt_id), "tier": target.get("tier")}
+        send_started = time.monotonic()
+        transport_timings = {}
+        if hints is not None:
+            hints["timings_ms"] = transport_timings
         try:
-            receipt = (transport.send(send_ref, text, view["request_id"], hints=hints) if hints is not None
-                       else transport.send(send_ref, text, view["request_id"]))
+            try:
+                receipt = (transport.send(send_ref, text, view["request_id"], hints=hints) if hints is not None
+                           else transport.send(send_ref, text, view["request_id"]))
+            finally:
+                timings = {"prepare_delivery": int((send_started - delivery_started) * 1000),
+                           "transport_send": int((time.monotonic() - send_started) * 1000)}
+                for stage, ms in (timings | transport_timings).items():
+                    self.board._usage("dispatch_timing", view["task_id"], step_id=view["step_id"],
+                                      attempt_id=attempt_id, outcome=stage, duration_ms=ms)
         except AmbiguousSend as error:
             evidence: dict = {"delivery": "unknown", "request_id": view["request_id"]}
             if error.ref:

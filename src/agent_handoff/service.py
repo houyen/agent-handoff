@@ -558,12 +558,15 @@ class AgentHandoffService:
         target = body.get("target") or {}
         step_id = str(body.get("step_id", ""))
         inputs = _parse_dispatch_inputs(body.get("inputs"))
+        waiting = time.monotonic()
         with self.lock:
+            acquired = time.monotonic()
             step_role = self.board.step_role(task_id, step_id)
             if step_role == "user":
                 raise InvalidInput("a user step cannot be dispatched to an agent")
             if target.get("adapter") == "orca-orchestration":
                 target = self._profile_target(task_id, target)
+            resolved = time.monotonic()
             if inputs is None:
                 inputs = self.board.default_dispatch_inputs(task_id, step_role=step_role)
             result = self.board.decide_and_dispatch(
@@ -571,6 +574,13 @@ class AgentHandoffService:
                 inputs=inputs, created_by="user", expected_revision=body.get("expected_revision"),
                 viewed_artifacts=body.get("viewed_artifacts"),
             )
+            timings = {"request_lock": acquired - waiting, "target_resolution": resolved - acquired,
+                       "save_request": time.monotonic() - resolved}
+            attempt_ids = result["attempt_ids"]
+            for stage, elapsed in timings.items():
+                self.board._usage("dispatch_timing", task_id, step_id=step_id,
+                                  attempt_id=attempt_ids[0] if attempt_ids else None, outcome=stage,
+                                  duration_ms=int(elapsed * 1000))
         if self.auto_dispatch:
             self._dispatch_in_background()
         return result
@@ -803,6 +813,7 @@ class AgentHandoffService:
                 self._send(status, json.dumps(body).encode("utf-8"), "application/json", extra)
 
             def _fail(self, status: int, code: str, message: str, data: dict | None = None):
+                self._record_error(status, code)
                 error = {"code": code, "message": message}
                 if data:
                     error["data"] = data
@@ -832,6 +843,7 @@ class AgentHandoffService:
 
             # -- dispatch
             def _handle(self, method: str):
+                self._principal = None
                 try:
                     self._check_host_and_origin()
                     parsed = urlparse(self.path)
@@ -843,20 +855,19 @@ class AgentHandoffService:
                         match = re.match(pattern, parsed.path)
                         if match and route_method == method:
                             who = service._authenticate(self.headers.get("X-Agent-Handoff-Token"))
+                            self._principal = who
                             body = self._read_json() if method == "POST" else {}
                             actor, surface = _usage_origin(who, self.headers.get("X-Agent-Handoff-Client"))
                             started = time.monotonic()
                             with service.board.usage.acting(actor, surface):
                                 result = handler(who, parse_qs(parsed.query), body, *match.groups())
                                 if method == "POST":  # a click or command; polling reads are not counted
-                                    with service.lock:
-                                        _record_action(service.board, handler, parsed.path, started)
+                                    self._record_action(handler, parsed.path, result, started)
                             if isinstance(result, _Raw):
                                 return self._send(200, result.data, result.content_type, {"Content-Disposition": result.disposition})
                             return self._json(200, {"ok": True, "result": result})
                     raise ApiError(404, "not_found", "no such endpoint")
                 except ApiError as error:
-                    self._record_error(error.status, error.code)
                     self._fail(error.status, error.code, error.message, error.data)
                 except Forbidden as error:
                     self._fail(403, error.code, error.message)
@@ -873,23 +884,38 @@ class AgentHandoffService:
                 except (ArtifactMissing, ChecksumMismatch, AlreadyReplied, CheckoutNotClean, DiffDoesNotApply) as error:
                     self._fail(409, error.code, error.message)
                 except BoardError as error:
-                    self._record_error(400, error.code)
                     self._fail(400, error.code, error.message)
                 except Exception:  # noqa: BLE001 - never leak internals to the client
                     service._log(f"{method} {urlparse(self.path).path} -> internal error")
                     self._fail(500, "internal_error", "internal error")
 
-            def _record_error(self, status: int, code: object) -> None:
-                if self.command != "POST" or status == 401:
+            def _record_action(self, handler, path, result, started):
+                try:
+                    waiting = time.monotonic()
+                    with service.lock:
+                        acquired = time.monotonic()
+                        name = handler.__name__.removeprefix("_post_")
+                        detail = {"handler_ms": int((waiting - started) * 1000),
+                                  "log_lock_ms": int((acquired - waiting) * 1000)}
+                        context = _usage_context(service.board, path, result)
+                        if name == "dispatch" and result["attempt_ids"]:
+                            context["attempt_id"] = result["attempt_ids"][0]
+                        service.board.usage.record("action", **context, outcome=name, detail=detail,
+                                                   duration_ms=int((time.monotonic() - started) * 1000))
+                except Exception:  # noqa: BLE001 - telemetry must not alter a committed response
+                    pass
+
+            def _record_error(self, status: int, code: str) -> None:
+                who = getattr(self, "_principal", None)
+                if self.command != "POST" or who is None or status == 401:
                     return
                 try:
-                    actor, surface = _usage_origin(None, self.headers.get("X-Agent-Handoff-Client"))
+                    actor, surface = _usage_origin(who, self.headers.get("X-Agent-Handoff-Client"))
                     with service.lock:
-                        service.board.usage.record(
-                            "api_error", actor=actor, surface=surface, outcome=str(code or "error"),
-                            task_id=_path_id(urlparse(self.path).path, "tasks"),
-                            attempt_id=_path_id(urlparse(self.path).path, "attempts"), detail={"status": status})
-                except Exception:  # noqa: BLE001 - never let the log break an error answer
+                        context = _usage_context(service.board, urlparse(self.path).path)
+                        service.board.usage.record("api_error", **context, actor=actor, surface=surface,
+                                                   outcome=code, detail={"status": status})
+                except Exception:  # noqa: BLE001 - telemetry must not mask the original error
                     pass
 
             def _static(self, path: str):
@@ -927,22 +953,24 @@ def _path_id(path: str, kind: str) -> str | None:
     return found.group(1) if found else None
 
 
-def _record_action(board, handler, path: str, started: float) -> None:
-    name = handler.__name__.lstrip("_")
-    name = name[5:] if name.startswith("post_") else name
-    task_id = _path_id(path, "tasks")
+def _usage_context(board, path: str, result=None) -> dict:
+    result = result if isinstance(result, dict) else {}
+    conn = board.store.conn
+    task_id = result.get("task_id") or _path_id(path, "tasks")
     attempt_id = _path_id(path, "attempts")
-    if task_id is None and attempt_id is not None:
-        try:
-            task_id = board.get_attempt(attempt_id)["task_id"]
-        except Exception:  # noqa: BLE001
-            task_id = None
-    repo = None
-    if task_id:
-        row = board.store.conn.execute("SELECT repo_id FROM tasks WHERE task_id = ?", (task_id,)).fetchone()
-        repo = row["repo_id"] if row else None
-    board.usage.record("action", repo_id=repo, task_id=task_id, attempt_id=attempt_id, outcome=name,
-                       duration_ms=int((time.monotonic() - started) * 1000))
+    artifact_id = _path_id(path, "artifacts")
+    if task_id is None and attempt_id:
+        row = conn.execute(
+            "SELECT i.task_id FROM attempts a JOIN dispatch_intents i ON a.intent_key = i.intent_key"
+            " WHERE a.attempt_id = ?", (attempt_id,),
+        ).fetchone()
+        task_id = row["task_id"] if row else None
+    if task_id is None and artifact_id:
+        row = conn.execute("SELECT task_id FROM artifacts WHERE artifact_id = ?", (artifact_id,)).fetchone()
+        task_id = row["task_id"] if row else None
+    row = conn.execute("SELECT repo_id FROM tasks WHERE task_id = ?", (task_id,)).fetchone() if task_id else None
+    return {"task_id": task_id if row else None, "repo_id": row["repo_id"] if row else None,
+            "attempt_id": attempt_id if row else None}
 
 
 class _Raw:

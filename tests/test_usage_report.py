@@ -72,5 +72,20 @@ class UsageReportTest(unittest.TestCase):
         self.assertEqual({e["code"]: e["count"] for e in only_r1["errors"]}, {"invalid_input": 2})
 
 
+    def test_same_second_order_and_unlinked_posts_are_reported(self):
+        ts = "2026-12-01T10:00:00+00:00"
+        self.add(ts, "action", outcome="before")
+        self.add(ts, "attempt_state", outcome="succeeded", attempt="AT-1")
+        self.add(ts, "action", outcome="after")
+        self.add(ts, "attempt_state", outcome="failed", attempt="AT-2")
+        self.add(ts, "action", task=None, repo=None, outcome="task")
+        report = usage_report(self.board, since="2026-12-01T17:00:00+07:00")
+        self.assertEqual(report["turnaround_minutes"], {"count": 1, "median": 0, "max": 0})
+        self.assertEqual(report["attempts_without_later_human_post"], 1)
+        self.assertEqual(report["human_post_requests"], 3)
+        self.assertEqual(report["post_requests_missing_task"], 1)
+        self.assertEqual(report["post_requests_missing_repo"], 1)
+
+
 if __name__ == "__main__":
     unittest.main()

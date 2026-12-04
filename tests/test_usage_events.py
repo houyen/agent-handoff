@@ -1,4 +1,7 @@
 import json
+import threading
+import time
+from unittest.mock import patch
 
 import test_dispatch_recovery as base
 
@@ -61,7 +64,7 @@ class BoardUsageEventsTest(base.DispatchBase):
         self.assertEqual(states[-1], (attempt, "succeeded"))
 
 
-from test_board_actions import ServiceCase  # noqa: E402
+from test_board_actions import TARGET, ServiceCase  # noqa: E402
 
 
 class ApiUsageEventsTest(ServiceCase):
@@ -110,3 +113,80 @@ class ApiUsageEventsTest(ServiceCase):
         self.post(f"/api/tasks/{self.task}/steps/{self.s2}/move", body, client="ui")
         self.assertEqual(len(self.usage("step_moved")), 1)
         self.assertEqual(len(self.usage("action")), 2)
+
+
+    def test_telemetry_failure_preserves_a_committed_response_and_replay(self):
+        body = {"title": "new", "event_id": "rename-once"}
+        with patch("agent_handoff.service._usage_context", side_effect=RuntimeError("usage lookup failed")):
+            first = self.post(f"/api/tasks/{self.task}/rename", body)
+            replay = self.post(f"/api/tasks/{self.task}/rename", body)
+        with patch.object(self.service.board.usage, "record", side_effect=RuntimeError("usage write failed")):
+            third = self.post(f"/api/tasks/{self.task}/rename", body)
+        self.assertEqual([first[0], replay[0], third[0]], [200, 200, 200])
+        self.assertEqual(first[2], replay[2])
+        self.assertEqual(first[2], third[2])
+        self.assertEqual(len(self.usage("task_renamed")), 1)
+
+    def test_create_and_verdict_accept_posts_keep_their_card_and_repo(self):
+        created = self.result("POST", "/api/tasks", {
+            "title": "another card", "repo_path": str(self.repo_a), "event_id": "create",
+        })
+        file = self.tmp / "verdict.json"
+        file.write_text("{}", encoding="utf-8")
+        artifact = self.seed.add_artifact(created["task_id"], file, "verdict")
+        self.result("POST", f"/api/artifacts/{artifact['artifact_id']}/versions/1/accept", {"event_id": "accept"})
+        self.assertEqual(
+            [(row["outcome"], row["task_id"], row["repo_id"]) for row in self.usage("action")],
+            [(name, created["task_id"], created["repo_id"]) for name in ("task", "artifact_accept")],
+        )
+
+    def test_conflict_and_unexpected_failure_are_tracked_with_the_original_status(self):
+        path = f"/api/tasks/{self.task}/rename"
+        status, _, _ = self.post(f"/api/tasks/{self.task}/dispatch", {
+            "step_id": self.s1, "text": "do it", "target": TARGET, "expected_revision": -1, "event_id": "stale",
+        })
+        self.assertEqual(status, 409)
+        with patch.object(self.service.board, "rename_task", side_effect=RuntimeError("unexpected")):
+            status, _, _ = self.post(path, {"title": "new", "event_id": "unexpected"})
+        self.assertEqual(status, 500)
+        self.assertEqual(
+            [(row["outcome"], json.loads(row["detail_json"])["status"], row["task_id"])
+             for row in self.usage("api_error")],
+            [("revision_conflict", 409, self.task), ("internal_error", 500, self.task)],
+        )
+
+    def test_dispatch_reports_response_lock_separately_from_handler_and_delivery(self):
+        workers = []
+
+        def launch_contended_dispatch():
+            acquired = threading.Event()
+
+            def dispatch():
+                with self.service.lock:
+                    acquired.set()
+                    time.sleep(0.1)
+                    self.service._run_dispatcher()
+
+            thread = threading.Thread(target=dispatch)
+            workers.append(thread)
+            thread.start()
+            if not acquired.wait(timeout=2):
+                raise RuntimeError("dispatcher did not acquire the service lock")
+
+        self.service.auto_dispatch = True
+        with patch.object(self.service, "_dispatch_in_background", launch_contended_dispatch):
+            sent = self.result("POST", f"/api/tasks/{self.task}/dispatch", {
+                "step_id": self.s1, "text": "do it", "target": TARGET, "event_id": "dispatch",
+            })
+        for worker in workers:
+            worker.join(timeout=2)
+        (action,) = self.usage("action")
+        self.assertEqual(action["attempt_id"], sent["attempt_ids"][0])
+        details = json.loads(action["detail_json"])
+        self.assertGreaterEqual(details["log_lock_ms"], 50)
+        stages = {row["outcome"]: row for row in self.usage("dispatch_timing")}
+        self.assertEqual(set(stages), {
+            "request_lock", "target_resolution", "save_request", "prepare_delivery", "transport_send",
+            "queued_to_running_observed",
+        })
+        self.assertTrue(all(row["attempt_id"] == sent["attempt_ids"][0] for row in stages.values()))

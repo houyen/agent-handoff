@@ -18,7 +18,7 @@ from .store import Store, utc_now
 
 EVENTS = frozenset({
     "task_created", "task_renamed", "step_added", "step_updated", "step_removed", "step_moved", "step_done",
-    "dispatch_submitted", "attempt_state", "action", "api_error", "workspace_opened",
+    "dispatch_submitted", "dispatch_timing", "attempt_state", "action", "api_error", "workspace_opened",
 })
 ACTORS = frozenset({"user", "coordinator", "agent", "system"})
 SURFACES = frozenset({"ui", "cli", "api", "system"})

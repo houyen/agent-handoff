@@ -59,7 +59,10 @@ class WorkerTransportTest(TempDirTestCase):
         self.transport, self.fake, self.registry = build(self.tmp)
 
     def test_the_profile_decides_agent_model_effort_and_the_worktree_selector(self):
-        self.transport.send("codex-main@path:/work/repo", "do it", "r1")
+        timings = {}
+        self.transport.send("codex-main@path:/work/repo", "do it", "r1", hints={"timings_ms": timings})
+        self.assertEqual(set(timings), {"model_routing", "worker_start_call"})
+        self.assertTrue(all(isinstance(ms, int) and ms >= 0 for ms in timings.values()))
         argv = self.fake.start_calls()[0]
         self.assertEqual(argv[argv.index("--agent") + 1], "codex")
         self.assertEqual(argv[argv.index("--model") + 1], "gpt-6-luna")
