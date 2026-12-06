@@ -29,7 +29,7 @@ from typing import Callable, NamedTuple
 
 from .worktree_git import (
     DiffApplyError, GitError, PatchTooLarge, apply_diffs_and_commit, commit_tree, delete_branch, diff_between,
-    head_commit, snapshot_tree,
+    head_commit, oversize_paths, snapshot_tree, tree_without,
 )
 
 ISOLATED_PREFIX = "isolated:"
@@ -38,7 +38,10 @@ DIFF_PREFIX = "isolated-diff:"
 DEFAULT_MAX_SNAPSHOT_BYTES = 20_000_000
 TERMINAL_ATTEMPT_STATES = ("succeeded", "failed", "cancelled")
 DEFAULT_MAX_PATCH_BYTES = 5_000_000
+DEFAULT_MAX_FILE_BYTES = 1_000_000
 LEFT_OUT_LIMIT = 50
+LEFT_OUT_NOTE_PREFIX = "left out of the diff"
+LEFT_OUT_NOTE_NAMES = 5
 
 
 class WorktreeChanged(BoardError):
@@ -84,6 +87,25 @@ def _failed_without_agent_report(view: dict) -> bool:
             evidence = event.get("evidence") or {}
             return evidence.get("via") == "orca_worker_status" and evidence.get("delivered") != "no"
     return False
+
+
+def _left_out_note(oversize: list[tuple[str, int]]) -> str:
+    shown = [f"{path} ({size / 1_000_000:.1f} MB)" for path, size in oversize[:LEFT_OUT_NOTE_NAMES]]
+    if len(oversize) > LEFT_OUT_NOTE_NAMES:
+        shown.append(f"and {len(oversize) - LEFT_OUT_NOTE_NAMES} more")
+    return f"{LEFT_OUT_NOTE_PREFIX} (kept in the working copy): {', '.join(shown)}"
+
+
+def _has_left_out_note(row: dict) -> bool:
+    return (row.get("note") or "").startswith(LEFT_OUT_NOTE_PREFIX)
+
+
+def _save_captured(txn, attempt_id: str, tree: str, artifact_id: str | None, note: str | None) -> dict:
+    row = store.mark_captured(txn, attempt_id, tree, artifact_id)
+    if row["note"] != note:
+        txn.execute("UPDATE attempt_worktrees SET note = ? WHERE attempt_id = ?", (note, attempt_id))
+        row = store.get(txn, attempt_id)
+    return row
 
 
 class OrcaWorktrees:
@@ -132,13 +154,14 @@ class OrcaWorktrees:
 class WorktreeManager:
     def __init__(
         self, board: Board, cli: OrcaCli, namespace: str, max_patch_bytes: int = DEFAULT_MAX_PATCH_BYTES,
-        max_snapshot_bytes: int = DEFAULT_MAX_SNAPSHOT_BYTES,
+        max_snapshot_bytes: int = DEFAULT_MAX_SNAPSHOT_BYTES, max_file_bytes: int = DEFAULT_MAX_FILE_BYTES,
     ):
         self._max_snapshot_bytes = max_snapshot_bytes
         self._board = board
         self._host = OrcaWorktrees(cli)
         self._namespace = namespace
         self._max_patch_bytes = max_patch_bytes
+        self._max_file_bytes = max_file_bytes
 
     # ---- create -------------------------------------------------------------------------------
 
@@ -264,13 +287,22 @@ class WorktreeManager:
             return row
         try:
             tree = snapshot_tree(row["path"])
-            patch = diff_between(row["path"], row["base_commit"], tree, self._max_patch_bytes)
+            if row["state"] == "captured" and row["tree_sha"] == tree:
+                return row  # nothing new
+            note: str | None = None
+            try:
+                patch = diff_between(row["path"], row["base_commit"], tree, self._max_patch_bytes)
+            except PatchTooLarge:
+                oversize = oversize_paths(row["path"], row["base_commit"], tree, self._max_file_bytes)
+                if not oversize:
+                    raise
+                reduced = tree_without(row["path"], row["base_commit"], tree, [path for path, _ in oversize])
+                patch = diff_between(row["path"], row["base_commit"], reduced, self._max_patch_bytes)
+                note = _left_out_note(oversize)
         except PatchTooLarge:
             return self._attention(attempt_id, f"the changes are larger than {self._max_patch_bytes // 1_000_000} MB")
         except GitError as error:
             return self._attention(attempt_id, f"cannot read the working copy: {str(error)[:160]}")
-        if row["state"] == "captured" and row["tree_sha"] == tree:
-            return row  # nothing new
         artifact_id = row["diff_artifact_id"]
         if patch:
             task_id = intents.attempt_view(conn, attempt_id)["task_id"]
@@ -283,7 +315,7 @@ class WorktreeManager:
             finally:
                 scratch.unlink(missing_ok=True)
         with self._board.store.transaction() as txn:
-            return store.mark_captured(txn, attempt_id, tree, artifact_id)
+            return _save_captured(txn, attempt_id, tree, artifact_id, note)
 
     def _attention(self, attempt_id: str, note: str) -> dict:
         with self._board.store.transaction() as txn:
@@ -318,7 +350,7 @@ class WorktreeManager:
         with self._board.store.transaction() as txn:
             return store.mark_unkept(txn, attempt_id)
 
-    def remove(self, attempt_id: str) -> dict:
+    def remove(self, attempt_id: str, force: bool = False) -> dict:
         """Remove the worktree if the attempt is finished and its saved changes are still exactly what is on disk."""
         conn = self._board.store.conn
         row = store.get(conn, attempt_id)
@@ -335,6 +367,10 @@ class WorktreeManager:
             row = self.capture(attempt_id)
             if row["state"] == "needs_attention":
                 raise WorktreeNotRemovable(row["note"] or "the working copy needs your attention first")
+            if not force and _has_left_out_note(row):
+                raise WorktreeNotRemovable(row["note"])
+        if not force and row["state"] == "captured" and _has_left_out_note(row):
+            raise WorktreeNotRemovable(row["note"])
         try:
             current = snapshot_tree(row["path"]) if Path(row["path"]).is_dir() else None
         except GitError as error:
@@ -388,26 +424,20 @@ class WorktreeManager:
                     row = self.capture(attempt_id)
                     if row["state"] != "captured":
                         continue
-                if view["state"] != "succeeded":
-                    # Evidence stays until the user removes it; only an untouched worktree has nothing to keep,
-                    # unless the worker failed on the host without reporting (kept for forensics).
-                    if (
-                        just_saved
-                        and row["diff_artifact_id"] is None
-                        and self._unchanged(row)
-                        and not _failed_without_agent_report(view)
-                    ):
-                        if ready is None or ready(view):
-                            removed.append(self.remove(attempt_id))
+                if _has_left_out_note(row) or self._board.keep_open_requested(attempt_id):
+                    continue
+                card_done = views.derive_status(conn, view["task_id"], self._board)["status"] == "done"
+                if view["state"] != "succeeded" and row["diff_artifact_id"] is None:
+                    # Keep untouched host-crash copies for forensics until the card finishes.
+                    untouched = just_saved and self._unchanged(row) and not _failed_without_agent_report(view)
+                    if (untouched or card_done) and (ready is None or ready(view)):
+                        removed.append(self.remove(attempt_id))
                     continue
                 # The saved diff is on the card, so the copy is not needed once its own step is done; the card
                 # may wait on later steps (often a person's review) for days. Keeping it open is the user's call.
-                if self._board.keep_open_requested(attempt_id):
-                    continue
                 step_done = views.step_is_done(conn, view["task_id"], view["step_id"], self._board)
-                if step_done or views.derive_status(conn, view["task_id"], self._board)["status"] == "done":
-                    if ready is None or ready(view):
-                        removed.append(self.remove(attempt_id))
+                if (step_done or card_done) and (ready is None or ready(view)):
+                    removed.append(self.remove(attempt_id))
             except (WorktreeChanged, WorktreeNotRemovable, TransportError, GitError, BoardError):
                 continue  # try again on the next pass; the record says where it stands
         return removed

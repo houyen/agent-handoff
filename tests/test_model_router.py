@@ -70,6 +70,10 @@ class ChooseModelTest(unittest.TestCase):
         config = RouterConfig(tiers={"fast": [["mystery-1"]]}, role_tiers={"recorder": "fast"})
         self.assertEqual(pick("recorder", config=config).model, "mystery-1")
 
+    def test_unknown_quota_does_not_beat_a_verified_model_in_a_later_rank(self):
+        config = RouterConfig(tiers={"balanced": [["mystery-1"], ["claude-sonnet-5-5-low"]]})
+        self.assertEqual(pick(config=config).model, "claude-sonnet-5-5-low")
+
     def test_a_role_without_a_tier_uses_the_balanced_one(self):
         self.assertEqual(pick("researcher").tier, "balanced")
 
@@ -77,6 +81,11 @@ class ChooseModelTest(unittest.TestCase):
         everything = [m for rank in sum(CONFIG.tiers.values(), []) for m in rank]
         with self.assertRaises(NoModelAvailable):
             pick("recorder", blocked=everything)
+
+    def test_a_low_reading_without_a_reset_time_is_still_below_the_reserve(self):
+        low_claude = parse_usage(USAGE.replace("0.9657", "0.03"))
+        with self.assertRaises(NoModelAvailable):
+            pick(tier="strong", snapshot=low_claude, blocked=["gemini-4-neon-high"])
 
     def test_the_reserve_applies_to_the_five_hour_window_too(self):
         low_five = parse_usage(USAGE.replace("0.9899", "0.03"))

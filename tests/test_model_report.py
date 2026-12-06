@@ -22,11 +22,14 @@ class QuotaBeforeTest(RoutingBase):
         self.assertAlmostEqual(before["weekly"], 0.971, places=3)
         self.assertAlmostEqual(before["five_hour"], 0.9899, places=3)
 
-    def test_without_a_reading_there_is_nothing_to_record(self):
-        from test_model_routing import FakeAgy
-        self.build(FakeAgy(fail=True))
-        _, hints = self.send(role="verifier", tier="auto")
-        self.assertNotIn("quota_before", hints["choice"])
+    def test_when_a_fresh_reading_fails_no_cached_quota_is_recorded_for_a_send(self):
+        self.transport.preview("agy", "verifier", "auto")
+        self.agy.fail = True
+        hints = {"role": "verifier", "tier": "auto"}
+        with self.assertRaises(TransportError) as raised:
+            self.transport.send("agy", "do it", "r1", hints=hints)
+        self.assertEqual(raised.exception.code, "quota_unreadable")
+        self.assertNotIn("choice", hints)
 
     def test_a_fresh_reading_after_the_work_reports_the_same_group(self):
         _, hints = self.send(role="verifier", tier="auto")

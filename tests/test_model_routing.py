@@ -1,12 +1,17 @@
 from datetime import datetime, timezone
 
 from orchestration_fake import FakeOrchestration
-from support import TempDirTestCase
+import json
+
+from support import TempDirTestCase, make_git_repo
 from test_agent_quota import MODELS, USAGE
 from test_orca_worker_transport import FakeClock
 
 from agent_handoff.agent_quota import QuotaReader
 from agent_handoff.agents import AgentProfile, AgentRegistry
+from agent_handoff.board import Board
+from agent_handoff.dispatch import Dispatcher
+from agent_handoff.usage_report import usage_report
 from agent_handoff.errors import TransportError
 from agent_handoff.orca_cli import OrcaCli
 from agent_handoff.orca_worker_transport import OrcaWorkerTransport
@@ -69,10 +74,10 @@ class RoutingBase(TempDirTestCase):
 
 
 class ModelRoutingTest(RoutingBase):
-    def test_without_a_tier_the_profiles_own_model_is_used_as_before(self):
+    def test_without_a_tier_the_profile_still_checks_quota(self):
         _, hints = self.send(role="verifier", tier=None)
-        self.assertEqual(self.started_model(), "gemini-3.8-flash-high")
-        self.assertNotIn("choice", hints)
+        self.assertEqual(self.started_model(), "gemini-4-neon-high")
+        self.assertEqual(hints["choice"]["tier"], "strong")
 
     def test_auto_follows_the_role_and_picks_the_group_with_more_room(self):
         receipt, hints = self.send(role="verifier", tier="auto")
@@ -96,11 +101,24 @@ class ModelRoutingTest(RoutingBase):
         self.send(role="implementer", tier="auto")
         self.assertEqual(self.started_model(), "claude-sonnet-5-5-medium")
 
-    def test_when_the_reading_fails_the_first_listed_model_is_used_and_it_says_so(self):
+    def test_when_the_reading_fails_a_worker_is_not_started(self):
         self.build(FakeAgy(fail=True))
-        _, hints = self.send(role="recorder", tier="auto")
-        self.assertEqual(self.started_model(), "gemini-3.8-flash-medium")
-        self.assertIn("quota unknown", hints["choice"]["reason"])
+        with self.assertRaises(TransportError) as raised:
+            self.send(role="recorder", tier="auto")
+        self.assertEqual(raised.exception.code, "quota_unreadable")
+        self.assertEqual(self.orca.start_calls(), [])
+
+    def test_fresh_quota_on_send_overrides_a_healthy_preview(self):
+        preview = self.transport.preview("agy", "implementer", "auto")
+        self.assertEqual(preview["choice"]["model"], "gemini-4-argon-medium")
+        self.agy.usage = USAGE_ALL.replace("0.971", "0.02")
+        self.send(role="implementer", tier="auto")
+        self.assertEqual(self.started_model(), "claude-sonnet-5-5-medium")
+
+    def test_a_quota_pause_applies_to_other_models_in_the_same_group(self):
+        self.registry.block("agy", "quota", model="gemini-4-neon-high")
+        self.send(role="implementer", tier="auto")
+        self.assertEqual(self.started_model(), "claude-sonnet-5-5-medium")
 
     def test_a_replayed_request_neither_reroutes_nor_reads_quota_again(self):
         self.send(role="verifier", tier="auto")
@@ -346,3 +364,50 @@ class TrustTheWorkingCopyTest(RoutingBase):
 
     def test_a_selector_that_is_not_a_folder_adds_no_trust(self):
         self.assertNotIn("--settings", self.command("agy2"))  # "current": the user's own, already known folder
+
+
+class RoutingUsageTest(RoutingBase):
+    def setUp(self):
+        super().setUp()
+        self.board = Board(self.tmp / "board")
+        self.addCleanup(self.board.close)
+        repo = make_git_repo(self.tmp, "routing-repo")
+        self.task = self.board.create_task(repo, "Route an attempt")["task_id"]
+        self.step = self.board.add_step(self.task, "Implement", "implementer")["step_id"]
+        self.dispatcher = Dispatcher(self.board, {"orca-orchestration": self.transport})
+
+    def dispatch(self):
+        self.board.submit_intent(self.task, self.step, {
+            "adapter": "orca-orchestration", "session_ref": "agy", "tier": "auto",
+        })
+        return self.dispatcher.run_once()
+
+    def test_dispatch_records_verified_quota_and_rejections_with_attempt_context(self):
+        self.agy.usage = USAGE_ALL.replace("0.971", "0.02")
+        attempt = self.dispatch()
+        rows = self.board.store.conn.execute(
+            "SELECT * FROM usage_events WHERE event IN ('model_route', 'model_route_account') ORDER BY seq"
+        ).fetchall()
+        self.assertEqual([(r["event"], r["outcome"]) for r in rows],
+                         [("model_route_account", "eligible"), ("model_route", "selected")])
+        self.assertTrue(all(r["attempt_id"] == attempt["attempt_id"] and r["task_id"] == self.task for r in rows))
+        detail = json.loads(rows[1]["detail_json"])
+        self.assertEqual(detail["model"], "claude-sonnet-5-5-medium")
+        self.assertEqual(detail["weekly_pct"], 48.28)
+        self.assertNotIn("reason", detail)
+        report = usage_report(self.board)["model_routing"]
+        self.assertEqual(report["candidate_rejections"]["below_reserve_models"], 1)
+        self.assertEqual(report["selected_models"][0]["remaining_quota"]["weekly_pct"]["min"], 48.28)
+        self.board.complete_attempt(attempt["attempt_id"], "failed", {"cause": "quota"})
+        report = usage_report(self.board)["model_routing"]
+        self.assertEqual(report["attempts_hitting_quota"], 1)
+        self.assertEqual(report["selected_models"][0]["attempts_hitting_quota"], 1)
+        self.assertEqual(report["quota_limits_without_route"], 0)
+
+    def test_unreadable_quota_is_counted_without_starting_a_worker(self):
+        self.agy.fail = True
+        self.dispatch()
+        report = usage_report(self.board)["model_routing"]
+        self.assertEqual(report["decisions"], {"quota_unreadable": 1})
+        self.assertEqual(report["account_outcomes"], {"quota_unreadable": 1})
+        self.assertEqual(self.orca.start_calls(), [])

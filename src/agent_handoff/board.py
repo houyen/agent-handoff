@@ -838,6 +838,9 @@ class Board:
             if to_state == "succeeded":
                 intents.release_waiting_for_task(conn, view["task_id"])
             self._usage("attempt_state", view["task_id"], step_id=view["step_id"], attempt_id=attempt_id, outcome=to_state)
+            if to_state == "failed" and evidence.get("cause") == "quota":
+                self._usage("model_quota_limit", view["task_id"], step_id=view["step_id"],
+                            attempt_id=attempt_id, outcome="failed")
             if to_state == "running":
                 try:
                     queued = next(e for e in reversed(view["events"]) if e["to"] == "queued")
@@ -1274,7 +1277,7 @@ class Board:
                 raise intents.SessionReleased("the session was already released")
             conn.execute("DELETE FROM settings WHERE key = ?", (f"keepopen:{attempt_id}",))
             # "kept_open" is the policy's final mark; clear it so the next pass can make the decision again.
-            conn.execute("DELETE FROM settings WHERE key = ? AND value = 'kept_open'", (f"session:{attempt_id}",))
+            conn.execute("DELETE FROM settings WHERE key = ? AND value IN ('kept_open', 'writer_open')", (f"session:{attempt_id}",))
             return intents.attempt_view(conn, attempt_id)["session"]
 
     def stall_state(self, attempt_id: str) -> dict | None:

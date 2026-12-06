@@ -8,8 +8,9 @@ import test_dispatch_recovery as base
 from agent_handoff import attempt_worktrees as store
 from agent_handoff.errors import NotFound, TransportError
 from agent_handoff.orca_cli import OrcaCli
+from agent_handoff.worktree_git import snapshot_tree
 from agent_handoff.worktree_manager import (
-    WorktreeChanged, WorktreeManager, WorktreeNotRemovable, parse_isolated, worktree_name,
+    DEFAULT_MAX_FILE_BYTES, WorktreeChanged, WorktreeManager, WorktreeNotRemovable, parse_isolated, worktree_name,
 )
 from agent_handoff.worktree_manager import Isolation
 
@@ -40,9 +41,11 @@ class ManagerBase(base.DispatchBase):
         self.orca.workspaces.mkdir()
         self.manager = WorktreeManager(self.board, OrcaCli(binary="/fake/orca", runner=self.orca), "ns1")
 
-    def new_attempt(self, step=None) -> str:
+    def new_attempt(self, step=None, decision_revision=None) -> str:
         """An attempt that exists and can be finished by hand (the fake transport accepts it)."""
-        intent = self.board.submit_intent(task_id=self.task, step_id=step or self.step, target=base.TARGET)
+        intent = self.board.submit_intent(
+            task_id=self.task, step_id=step or self.step, target=base.TARGET, decision_revision=decision_revision,
+        )
         self.dispatcher.run_once()
         return self.board.get_intent(intent["intent_key"])["attempts"][-1]["attempt_id"]
 
@@ -148,6 +151,74 @@ class CaptureAndRemoveTest(ManagerBase):
             small.remove(self.attempt)
         self.assertTrue(Path(row["path"]).is_dir())
 
+    def test_capture_with_one_big_file_leaves_it_out_and_refuses_auto_or_plain_remove(self):
+        self.assertEqual(DEFAULT_MAX_FILE_BYTES, 1_000_000)
+        manager = WorktreeManager(
+            self.board, OrcaCli(binary="/fake/orca", runner=self.orca), "ns1",
+            max_patch_bytes=200, max_file_bytes=100,
+        )
+        self.edit(self.attempt, "code.py", "print('ok')\n")
+        (Path(self.row(self.attempt)["path"]) / "out.json").write_bytes(b"x" * 500)
+        self.finish(self.attempt)
+
+        row = manager.capture(self.attempt)
+        self.assertEqual(row["state"], "captured")
+        self.assertEqual(row["tree_sha"], snapshot_tree(row["path"]))
+        self.assertTrue(row["note"].startswith("left out of the diff (kept in the working copy): "))
+        self.assertIn("out.json", row["note"])
+        self.assertIn("MB)", row["note"])
+        patch = Path(self.board.open_artifact(row["diff_artifact_id"])["path"]).read_bytes()
+        self.assertIn(b"code.py", patch)
+        self.assertNotIn(b"out.json", patch)
+
+        # Sweep never removes a working copy with files left out of the diff.
+        self.assertEqual(manager.sweep(), [])
+        self.assertTrue(Path(row["path"]).is_dir())
+
+        # Plain remove refuses with the note; forced remove works.
+        with self.assertRaises(WorktreeNotRemovable) as raised:
+            manager.remove(self.attempt)
+        self.assertEqual(raised.exception.message, row["note"])
+        self.assertTrue(Path(row["path"]).is_dir())
+
+        removed = manager.remove(self.attempt, force=True)
+        self.assertEqual(removed["state"], "removed")
+        self.assertFalse(Path(row["path"]).exists())
+
+    def test_remove_of_a_not_yet_saved_copy_with_a_big_file_is_refused_unless_forced(self):
+        manager = WorktreeManager(
+            self.board, OrcaCli(binary="/fake/orca", runner=self.orca), "ns1",
+            max_patch_bytes=200, max_file_bytes=100,
+        )
+        (Path(self.row(self.attempt)["path"]) / "out.json").write_bytes(b"x" * 500)
+        self.finish(self.attempt)
+        self.assertEqual(self.row(self.attempt)["state"], "created")
+        with self.assertRaises(WorktreeNotRemovable):
+            manager.remove(self.attempt)
+        self.assertTrue(Path(self.row(self.attempt)["path"]).is_dir())
+        self.assertEqual(manager.remove(self.attempt, force=True)["state"], "removed")
+
+    def test_capture_with_many_big_files_truncates_note_and_handles_only_big_file(self):
+        manager = WorktreeManager(
+            self.board, OrcaCli(binary="/fake/orca", runner=self.orca), "ns1",
+            max_patch_bytes=200, max_file_bytes=100,
+        )
+        worktree_path = Path(self.row(self.attempt)["path"])
+        for idx in range(7):
+            (worktree_path / f"big_{idx}.bin").write_bytes(b"b" * 300)
+        self.finish(self.attempt)
+
+        row = manager.capture(self.attempt)
+        self.assertEqual(row["state"], "captured")
+        self.assertIsNone(row["diff_artifact_id"])
+        self.assertTrue(row["note"].startswith("left out of the diff (kept in the working copy): "))
+        self.assertIn("and 2 more", row["note"])
+        self.assertEqual(row["note"].count("MB)"), 5)
+        self.assertEqual(manager.sweep(), [])
+        with self.assertRaises(WorktreeNotRemovable):
+            manager.remove(self.attempt)
+        self.assertEqual(manager.remove(self.attempt, force=True)["state"], "removed")
+
     def test_removal_needs_a_finished_attempt(self):
         self.manager.capture(self.attempt)
         with self.assertRaises(WorktreeNotRemovable):
@@ -232,6 +303,58 @@ class SweepTest(ManagerBase):
         self.assertEqual(row["state"], "captured")
         self.assertTrue(Path(row["path"]).is_dir())
         self.assertEqual(self.manager.remove(self.attempt)["state"], "removed")  # the user's decision
+
+    def test_a_failed_attempt_with_changes_is_removed_once_its_step_is_done(self):
+        self.board.add_step(self.task, "second step", "implementer")  # keeps the card open after step 1
+        self.finish(self.attempt, "failed")
+        self.assertEqual(self.manager.sweep(), [])
+        row = self.row(self.attempt)
+        self.assertEqual(row["state"], "captured")
+        self.assertIsNotNone(row["diff_artifact_id"])
+        self.assertTrue(Path(row["path"]).is_dir())
+
+        rev = self.board.record_decision(self.task, "retry")["revision"]
+        retry = self.new_attempt(step=self.step, decision_revision=rev)
+        self.manager.prepare(retry, str(self.repo))
+        self.edit(retry, "fixed.txt", "ok\n")
+        self.finish(retry, "succeeded")
+        removed = self.manager.sweep()
+        self.assertEqual({r["attempt_id"] for r in removed}, {self.attempt, retry})
+        self.assertEqual(self.orca.worktrees, [])
+
+    def test_a_cancelled_attempt_with_changes_is_removed_once_its_step_is_done(self):
+        self.board.add_step(self.task, "second step", "implementer")
+        self.board.transition_attempt(self.attempt, "cancelled", {"via": "test"})
+        self.assertEqual(self.manager.sweep(), [])
+        self.assertEqual(self.row(self.attempt)["state"], "captured")
+
+        rev = self.board.record_decision(self.task, "retry")["revision"]
+        retry = self.new_attempt(step=self.step, decision_revision=rev)
+        self.manager.prepare(retry, str(self.repo))
+        self.finish(retry, "succeeded")
+        removed = self.manager.sweep()
+        self.assertEqual({r["attempt_id"] for r in removed}, {self.attempt, retry})
+
+    def test_a_failed_attempt_without_agent_report_is_kept_for_forensics_until_card_is_done(self):
+        second_step = self.board.add_step(self.task, "second step", "implementer")["step_id"]
+        (Path(self.row(self.attempt)["path"]) / "out.txt").unlink()
+        self.board.complete_attempt(self.attempt, "failed", {"via": "orca_worker_status", "host_state": "failed"})
+        self.assertEqual(self.manager.sweep(), [])
+
+        rev = self.board.record_decision(self.task, "retry")["revision"]
+        retry = self.new_attempt(step=self.step, decision_revision=rev)
+        self.manager.prepare(retry, str(self.repo))
+        self.finish(retry, "succeeded")
+        # Step 1 is done, but the card is not done yet: untouched host-failure forensics stays.
+        removed_mid = self.manager.sweep()
+        self.assertEqual([r["attempt_id"] for r in removed_mid], [retry])
+        self.assertEqual(self.row(self.attempt)["state"], "captured")
+
+        second_attempt = self.new_attempt(step=second_step)
+        self.manager.prepare(second_attempt, str(self.repo))
+        self.finish(second_attempt, "succeeded")
+        removed_end = self.manager.sweep()
+        self.assertEqual({r["attempt_id"] for r in removed_end}, {self.attempt, second_attempt})
 
     def test_a_failed_attempt_that_changed_nothing_is_cleaned_up(self):
         (Path(self.row(self.attempt)["path"]) / "out.txt").unlink()

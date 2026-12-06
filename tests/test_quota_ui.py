@@ -149,6 +149,28 @@ assert.deepEqual(calls, [['/api/agents/agy2/unblock', 'POST', { model: 'claude-o
 assert.equal(refreshed, 1);
 """)
 
+    def test_codex_card_displays_observed_quota_and_missing_window(self) -> None:
+        self.run_node(r"""
+const now = Date.parse('2026-11-30T09:00:00Z');
+const card = renderQuotaAccount({
+  name: 'Codex',
+  account: 'Board host CLI',
+  observation_only: true,
+  read_at: '2026-11-30T08:57:00Z',
+  groups: [{
+    name: 'codex',
+    five_hour: { remaining: 75, resets_at: '2026-11-30T13:00:00Z', started: true },
+    weekly: null,
+  }],
+}, now);
+assert.match(card.textContent, /Board host CLI/);
+assert.match(card.textContent, /75%/);
+assert.match(card.textContent, /Resets in 4h/);
+assert.match(card.textContent, /Read 3 min ago/);
+assert.match(card.textContent, /Weekly window · No data/);
+assert.equal(findAll(card, (node) => node.tagName === 'progress').length, 1);
+""")
+
     def test_drawer_and_standalone_page_fetch_cached_then_fresh_on_refresh(self) -> None:
         self.run_node(r"""
 const seenPaths = [];

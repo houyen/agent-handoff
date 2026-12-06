@@ -5,12 +5,13 @@ import os
 import subprocess
 import sys
 from datetime import datetime, timedelta, timezone
+from unittest.mock import patch
 
 from support import SRC, TempDirTestCase, make_git_repo
 from test_board_actions import ServiceCase
 
 from agent_handoff import board_signin
-from agent_handoff.agent_quota import QuotaReader
+from agent_handoff.agent_quota import CodexQuotaReader, QuotaReader, parse_codex_limits
 from agent_handoff.agents import ANTIGRAVITY_PRESET, AgentProfile, AgentRegistry
 from agent_handoff.board import Board
 from agent_handoff.service import HTML_CSP, AgentHandoffService
@@ -132,6 +133,31 @@ class QuotaApiTest(ServiceCase):
         cap = self.seed.issue_capability(task, scope="read")
         status, _, data = self.request("GET", "/api/quota", token=cap)
         self.assertEqual(status, 403, data)
+
+    def test_codex_quota_reports_host_login_and_preserves_missing_windows(self):
+        reset = self.now + timedelta(hours=4)
+        snapshot = parse_codex_limits({"rateLimitsByLimitId": {"codex": {
+            "limitId": "codex",
+            "primary": {"usedPercent": 25, "windowDurationMins": 300, "resetsAt": int(reset.timestamp())},
+            "secondary": None,
+        }}})
+        reader = CodexQuotaReader()
+        self.service._codex_quota_reader = reader
+        with patch.object(reader, "_fetch", return_value=(snapshot, None)) as fetch:
+            accounts = self.api("GET", "/api/quota")["result"]["accounts"]
+            self.assertEqual([account["name"] for account in accounts], ["agy", "agy2", "Codex"])
+            codex = accounts[-1]
+            self.assertEqual(codex["account"], "Board host CLI")
+            self.assertTrue(codex["observation_only"])
+            self.assertTrue(codex["read_at"])
+            self.assertEqual(codex["groups"][0]["five_hour"], {
+                "remaining": 75, "resets_at": reset.isoformat(), "started": True,
+            })
+            self.assertIsNone(codex["groups"][0]["weekly"])
+            self.api("GET", "/api/quota")
+            fetch.assert_called_once_with("codex")
+            self.api("GET", "/api/quota?fresh=1")
+            self.assertEqual(fetch.call_count, 2)
 
     def test_quota_endpoint_returns_accounts_windows_and_reuses_cache_until_fresh(self):
         first = self.api("GET", "/api/quota")["result"]

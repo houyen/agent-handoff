@@ -111,6 +111,7 @@ class AgentHandoffService:
         sessions_provider=None,
         persistent_token: bool = False,
         quota_reader=None,
+        codex_quota_reader=None,
         workspace_opener: Callable[[str], dict] | None = None,
     ):
         self.workspace_opener = workspace_opener  # opens a card's repo as an Orca workspace; None leaves Orca alone
@@ -119,6 +120,7 @@ class AgentHandoffService:
         self.board = Board(home, shared_across_threads=True)
         self._agent_registry = agent_registry
         self._quota_reader = quota_reader
+        self._codex_quota_reader = codex_quota_reader
         self._sessions_provider = sessions_provider or (lambda: {"available": False, "note": "no host connected", "sessions": []})
         self.lock = threading.RLock()  # one writer at a time; SQLite stays behind this lock
         # A long-running board keeps its token in the data folder so a bookmarked URL survives restarts.
@@ -292,7 +294,8 @@ class AgentHandoffService:
     def _get_quota(self, who, query, _body):
         who.require_user()
         fresh = _first(query, "fresh") in ("1", "true")
-        return quota_overview(self._agent_registry, self._quota_reader, fresh=fresh, registry_lock=self.lock)
+        return quota_overview(self._agent_registry, self._quota_reader, fresh=fresh, registry_lock=self.lock,
+                              codex_reader=self._codex_quota_reader)
 
     def _board_started_terminals(self) -> set:
         """Terminals the board opened for its own agents (one per model of a profile), which are not hand-driven sessions."""
@@ -751,7 +754,7 @@ class AgentHandoffService:
             manager = self._dispatcher_factory(self.board).worktrees
             if manager is None:
                 raise ApiError(409, "no_worktrees", "this service does not manage worktrees")
-            row = manager.remove(attempt_id)
+            row = manager.remove(attempt_id, force=True)  # the user's own Remove button
             return {"state": row["state"], "name": row["name"]}
 
     def _post_dispatch_run(self, who, _query, _body):
@@ -1137,7 +1140,7 @@ def orca_sessions_provider() -> Callable[[], dict]:
     return provide
 
 
-def quota_overview(registry, reader, *, fresh: bool = False, now=None, registry_lock=None) -> dict:
+def quota_overview(registry, reader, *, fresh: bool = False, now=None, registry_lock=None, codex_reader=None) -> dict:
     """Detailed remaining quota per configured account and model group, for the Quota drawer and /quota page."""
     from concurrent.futures import ThreadPoolExecutor
     from contextlib import nullcontext
@@ -1161,15 +1164,11 @@ def quota_overview(registry, reader, *, fresh: bool = False, now=None, registry_
     with guard:
         tracked = [(profile, cmd) for profile in registry.list() if (cmd := quota_command_of(profile))]
 
-    if not tracked:
-        return {"available": True, "note": "", "checked_at": moment.isoformat(), "accounts": []}
-
     commands = sorted({command for _, command in tracked})
-    if len(commands) == 1:
-        snapshots = {commands[0]: reader.read(commands[0], fresh=fresh)}
-    else:
-        with ThreadPoolExecutor(max_workers=min(4, len(commands))) as pool:
-            snapshots = dict(zip(commands, pool.map(lambda cmd: reader.read(cmd, fresh=fresh), commands)))
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        codex_result = pool.submit(codex_reader.read, fresh=fresh) if codex_reader is not None else None
+        snapshots = dict(zip(commands, pool.map(lambda cmd: reader.read(cmd, fresh=fresh), commands)))
+        codex_snapshot = codex_result.result() if codex_result is not None else None
 
     accounts = []
     with guard:
@@ -1235,11 +1234,40 @@ def quota_overview(registry, reader, *, fresh: bool = False, now=None, registry_
                 "groups": groups,
             })
 
+    if codex_reader is not None:
+        accounts.append(_codex_quota_account(codex_snapshot, codex_reader.last_error("codex")))
+
     return {
         "available": True,
         "note": "",
         "checked_at": moment.isoformat(),
         "accounts": accounts,
+    }
+
+
+def _codex_quota_account(snapshot, error) -> dict:
+    def bucket(window):
+        if window is None:
+            return None
+        return {
+            "remaining": round(window.remaining * 100),
+            "resets_at": window.resets_at.isoformat() if window.resets_at else None,
+            "started": window.resets_at is not None,
+        }
+
+    return {
+        "name": "Codex",
+        "account": "Board host CLI",
+        "command": "codex",
+        "enabled": True,
+        "observation_only": True,
+        "read_at": snapshot.read_at.isoformat() if snapshot else None,
+        "error": error if snapshot is None else None,
+        "groups": [{
+            "name": group.name,
+            "five_hour": bucket(group.five_hour),
+            "weekly": bucket(group.weekly),
+        } for group in snapshot.groups] if snapshot else [],
     }
 
 

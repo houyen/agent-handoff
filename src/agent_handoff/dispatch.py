@@ -169,8 +169,10 @@ class Dispatcher:
             hints = {"role": self.board.attempt_step_role(attempt_id), "tier": target.get("tier")}
         send_started = time.monotonic()
         transport_timings = {}
+        routing_events = []
         if hints is not None:
             hints["timings_ms"] = transport_timings
+            hints["routing_events"] = routing_events
         try:
             try:
                 receipt = (transport.send(send_ref, text, view["request_id"], hints=hints) if hints is not None
@@ -181,6 +183,9 @@ class Dispatcher:
                 for stage, ms in (timings | transport_timings).items():
                     self.board._usage("dispatch_timing", view["task_id"], step_id=view["step_id"],
                                       attempt_id=attempt_id, outcome=stage, duration_ms=ms)
+                for event, outcome, detail, ms in routing_events:
+                    self.board._usage(event, view["task_id"], step_id=view["step_id"], attempt_id=attempt_id,
+                                      outcome=outcome, detail=detail, duration_ms=ms)
         except AmbiguousSend as error:
             evidence: dict = {"delivery": "unknown", "request_id": view["request_id"]}
             if error.ref:
@@ -306,6 +311,9 @@ class Dispatcher:
                 cause = self._diagnose(transport, view, ref)
                 if cause:
                     mark.update(cause=cause["cause"], excerpt=cause["excerpt"])
+                    if cause["cause"] == "quota":
+                        self.board._usage("model_quota_limit", view["task_id"], step_id=view["step_id"],
+                                          attempt_id=attempt_id, outcome="stall")
                 flagged.append(view)
             self.board.set_stall_state(attempt_id, mark)
         return flagged
@@ -541,7 +549,10 @@ class Dispatcher:
         for view in self.board.attempts_in_states(("succeeded", "failed")):
             transport = self.transports.get(view["target"]["adapter"])
             ref = _latest_ref(view)
-            if not ref or not hasattr(transport, "release") or self.board.session_mark(view["attempt_id"]):
+            mark = self.board.session_mark(view["attempt_id"])
+            if not ref or not hasattr(transport, "release") or mark in ("released", "kept_open"):
+                continue
+            if mark == "writer_open" and not self._writer_finished(view):
                 continue
             if ref.get("reused_terminal"):
                 self.board.set_session_mark(view["attempt_id"], "kept_open")  # shared terminal: never closed here
@@ -555,9 +566,17 @@ class Dispatcher:
                 keep_open_requested=self.board.keep_open_requested(view["attempt_id"]),
                 worker_done_received=True,  # confirmed against the host below, only when it matters
             ))
-            if decision.action is Action.KEEP_OPEN and stored:
+            writer_waits = (
+                decision.action is Action.KEEP_OPEN and stored and view["state"] == "succeeded"
+                and not self.board.keep_open_requested(view["attempt_id"])
+            )
+            if writer_waits and mark != "writer_open":
+                # Not final: the user may continue here until the step is accepted, then the board closes it.
+                self.board.set_session_mark(view["attempt_id"], "writer_open")
+                continue
+            if decision.action is Action.KEEP_OPEN and stored and not writer_waits:
                 self.board.set_session_mark(view["attempt_id"], "kept_open")  # final: the user continues there
-            elif decision.action is Action.AUTO_RELEASE:
+            elif decision.action is Action.AUTO_RELEASE or writer_waits:
                 try:
                     if transport.settled(ref):
                         transport.release(ref)
@@ -572,6 +591,14 @@ class Dispatcher:
                 self.board.set_session_mark(view["attempt_id"], "released")
                 released.append(view)
         return released
+
+    def _writer_finished(self, view: dict) -> bool:
+        """True once a writing role's step (or its whole card) is accepted as done: nobody continues there any more."""
+        from . import views  # local: views imports the board
+
+        conn = self.board.store.conn
+        return (views.step_is_done(conn, view["task_id"], view["step_id"], self.board)
+                or views.derive_status(conn, view["task_id"], self.board)["status"] == "done")
 
     def close_session(self, attempt_id: str) -> dict:
         """The user closes the host session behind a finished attempt now. A worker the host still calls unfinished,

@@ -1932,10 +1932,15 @@ function resetCountdown(iso, nowMs, started = true) {
   return hours ? `Resets in ${days}d ${hours}h` : `Resets in ${days}d`;
 }
 function renderQuotaWindow(label, bucket, reserve, groupName, nowMs) {
+  if (!bucket) {
+    return h('p', { className: 'note quota-window', text: `${label} · No data` });
+  }
   const remaining = Number.isFinite(bucket?.remaining) ? bucket.remaining : 0;
   const started = Boolean(bucket?.started && bucket?.resets_at);
   const tone = quotaTone(remaining, reserve);
-  const resetText = resetCountdown(bucket?.resets_at, nowMs, started);
+  const resetText = !started && bucket.remaining < 100
+    ? 'Reset time unavailable'
+    : resetCountdown(bucket.resets_at, nowMs, started);
   const resetNode = started
     ? h('time', { className: 'quota-reset', dateTime: bucket.resets_at, title: bucket.resets_at, text: resetText })
     : h('span', { className: 'quota-reset', text: resetText });
@@ -1961,7 +1966,8 @@ function renderQuotaGroup(group, account, nowMs) {
   return h('section', { className: 'quota-group' },
     h('div', { className: 'quota-group-header' },
       h('h4', { text: group.name }),
-      h('span', { className: `status-badge tone-${headTone}`, text: `Available ${headroom}%` })),
+      account.observation_only ? null
+        : h('span', { className: `status-badge tone-${headTone}`, text: `Available ${headroom}%` })),
     renderQuotaWindow('5-hour window', group.five_hour, reserveFiveHour, group.name, nowMs),
     renderQuotaWindow('Weekly window', group.weekly, reserveWeekly, group.name, nowMs),
     models ? h('p', { className: 'note quota-models', text: models }) : null);
@@ -2030,7 +2036,7 @@ function renderQuotaAccount(account, nowMs, onRefresh) {
           account.account ? h('span', { className: 'repo-chip', text: account.account }) : null,
           account.pool ? h('span', { className: 'id-chip', text: `pool:${account.pool}` }) : null,
           account.command ? h('span', { className: 'agent-chip', text: account.command }) : null,
-          statusLabel(state, 'status-badge'))),
+          account.observation_only ? null : statusLabel(state, 'status-badge'))),
       readNode),
     pauseSection,
     unusableAlert,

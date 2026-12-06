@@ -15,6 +15,7 @@ import errno
 import json
 import os
 import re
+import select
 import shutil
 import subprocess
 import threading
@@ -248,6 +249,13 @@ class QuotaReader:
         with self._guard:
             return self._last_error.get(command)
 
+    def _fetch(self, command: str) -> tuple[QuotaSnapshot | None, str | None]:
+        out, error = self._run_command([command, "-p", "/usage", "--output-format", "json", "--print-timeout", "15s"])
+        if out is None:
+            return None, error
+        snapshot = parse_usage(out)
+        return snapshot, None if snapshot else "invalid output"
+
     def read(self, command: str, fresh: bool = False) -> QuotaSnapshot | None:
         """The account's reading, from the command or from memory. `fresh` skips memory: used right after work, when
         the point is to see what the work cost."""
@@ -258,12 +266,7 @@ class QuotaReader:
                 cached = self._usage.get(command)
             if self._is_fresh(cached):
                 return cached[1]
-        snapshot = None
-        out, error = self._run_command([command, "-p", "/usage", "--output-format", "json", "--print-timeout", "15s"])
-        if out is not None:
-            snapshot = parse_usage(out)
-            if snapshot is None:
-                error = "invalid output"
+        snapshot, error = self._fetch(command)
         if snapshot is not None:
             snapshot = QuotaSnapshot(snapshot.groups, read_at=self._clock())
         with self._guard:
@@ -327,3 +330,91 @@ class QuotaReader:
         if error is not None:
             self._emit_error(command, error)
         return catalog
+
+
+def parse_codex_limits(result: dict) -> QuotaSnapshot | None:
+    """Normalize the subscription buckets supported by the quota view."""
+    limits = result.get("rateLimitsByLimitId")
+    rates = list(limits.values()) if isinstance(limits, dict) and limits else [result.get("rateLimits")]
+    groups = []
+    for rate in rates:
+        if not isinstance(rate, dict):
+            continue
+        windows = {}
+        for key in ("primary", "secondary"):
+            bucket = rate.get(key)
+            if not isinstance(bucket, dict):
+                continue
+            minutes = bucket.get("windowDurationMins")
+            used = bucket.get("usedPercent")
+            reset = bucket.get("resetsAt")
+            if minutes not in (300, 10080) or type(used) not in (int, float) or not 0 <= used <= 100:
+                continue
+            try:
+                resets_at = datetime.fromtimestamp(reset, timezone.utc) if reset else None
+            except (TypeError, ValueError, OverflowError, OSError):
+                continue
+            windows[minutes] = Window(1 - used / 100, resets_at)
+        if windows:
+            name = rate.get("limitName") or rate.get("limitId") or "Codex"
+            groups.append(QuotaGroup(str(name), weekly=windows.get(10080), five_hour=windows.get(300)))
+    return QuotaSnapshot(groups) if groups else None
+
+
+class CodexQuotaReader(QuotaReader):
+    """Read the board host's signed-in Codex CLI account through the official App Server."""
+
+    def __init__(self):
+        super().__init__(timeout_seconds=5.0)
+        self._read_lock = threading.Lock()
+
+    def read(self, command: str = "codex", fresh: bool = False) -> QuotaSnapshot | None:
+        with self._read_lock:
+            return super().read(command, fresh=fresh)
+
+    def _fetch(self, command: str) -> tuple[QuotaSnapshot | None, str | None]:
+        resolved = resolve_quota_command(command)
+        if resolved is None:
+            return None, "Codex CLI not found"
+        try:
+            with subprocess.Popen([resolved, "app-server"], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                  stderr=subprocess.DEVNULL) as process:
+                try:
+                    return self._read_limits(process)
+                finally:
+                    if process.poll() is None:
+                        process.kill()
+        except OSError:
+            return None, "Codex App Server failed"
+
+    def _read_limits(self, process) -> tuple[QuotaSnapshot | None, str | None]:
+        deadline = time.monotonic() + self._timeout
+        process.stdin.write(b'{"id":1,"method":"initialize","params":{"clientInfo":{"name":"agent-handoff","version":"1"}}}\n')
+        process.stdin.flush()
+        pending = b""
+        initialized = False
+        while True:
+            left = deadline - time.monotonic()
+            if left <= 0 or not select.select([process.stdout], [], [], left)[0]:
+                return None, "Codex App Server timed out"
+            chunk = os.read(process.stdout.fileno(), 65536)
+            if not chunk:
+                return None, "Codex App Server exited"
+            *lines, pending = (pending + chunk).split(b"\n")
+            for line in lines:
+                try:
+                    reply = json.loads(line)
+                except (ValueError, UnicodeError):
+                    return None, "invalid Codex App Server response"
+                if not isinstance(reply, dict):
+                    continue
+                result = reply.get("result")
+                if reply.get("id") == 1 and not initialized:
+                    if not isinstance(result, dict):
+                        return None, "Codex App Server initialization failed"
+                    initialized = True
+                    process.stdin.write(b'{"method":"initialized"}\n{"id":2,"method":"account/rateLimits/read"}\n')
+                    process.stdin.flush()
+                elif reply.get("id") == 2 and initialized:
+                    snapshot = parse_codex_limits(result) if isinstance(result, dict) else None
+                    return snapshot, None if snapshot else "no Codex subscription limits available"

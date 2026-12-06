@@ -632,7 +632,7 @@ def _run_serve(args: argparse.Namespace) -> dict:
     import signal
     import threading
 
-    from .agent_quota import QuotaReader
+    from .agent_quota import CodexQuotaReader, QuotaReader
     from .agents import AgentRegistry
     from .service import AgentHandoffService, orca_sessions_provider, orca_targets_provider
 
@@ -670,6 +670,7 @@ def _run_serve(args: argparse.Namespace) -> dict:
         ),
         agent_registry=registry,
         quota_reader=quota,
+        codex_quota_reader=CodexQuotaReader(),
         sessions_provider=orca_sessions_provider(),
         dispatcher_factory=make_dispatcher, auto_dispatch=not args.no_dispatch,
         collect_interval=0.0 if args.no_dispatch else 15.0, persistent_token=True,

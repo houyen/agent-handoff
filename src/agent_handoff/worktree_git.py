@@ -49,15 +49,20 @@ def head_commit(worktree) -> str:
     return _resolve(worktree, "HEAD", "commit")
 
 
+def _temp_index_parent(worktree) -> tuple[Path, Path]:
+    root = Path(os.fsdecode(_git(worktree, "rev-parse", "--show-toplevel")[:-1])).resolve()
+    temp_parent = Path(tempfile.gettempdir()).resolve()
+    if temp_parent.is_relative_to(root):
+        temp_parent = root.parent
+    return root, temp_parent
+
+
 def snapshot_tree(worktree, left_out: list | None = None) -> str:
     """Capture the whole working state as a git tree.
 
     Pass a list as `left_out` to leave untracked files that look like secrets out of the tree; their paths are
     appended to it. Leave it None to capture everything, as the agent's own worktree must be."""
-    root = Path(os.fsdecode(_git(worktree, "rev-parse", "--show-toplevel")[:-1])).resolve()
-    temp_parent = Path(tempfile.gettempdir()).resolve()
-    if temp_parent.is_relative_to(root):
-        temp_parent = root.parent
+    root, temp_parent = _temp_index_parent(worktree)
 
     # Preserve tracked names (including force-added ignored files), but discard
     # cached stat data and assume-unchanged bits so add reads the working files.
@@ -92,6 +97,75 @@ def diff_between(worktree, base_commit, tree, max_bytes=5_000_000) -> bytes:
             raise PatchTooLarge(f"Patch is {size} bytes, exceeding limit of {max_bytes}")
         patch.seek(0)
         return patch.read()
+
+
+def oversize_paths(worktree, base_commit, tree, max_file_bytes: int) -> list[tuple[str, int]]:
+    """Return sorted `(path, size)` for blobs new or changed in `tree` vs `base_commit` larger than `max_file_bytes`."""
+    base = _resolve(worktree, base_commit, "commit")
+    target = _resolve(worktree, tree, "tree")
+    raw = _git(worktree, "diff-tree", "-r", "--raw", "-z", "--no-commit-id", "--no-renames", base, target)
+    changed: set[str] = set()
+    tokens = raw.split(b"\0")
+    idx = 0
+    while idx < len(tokens):
+        meta = tokens[idx]
+        idx += 1
+        if not meta or idx >= len(tokens):
+            continue
+        status = meta.rsplit(b" ", 1)[-1].decode("ascii", errors="replace")
+        path = os.fsdecode(tokens[idx])
+        idx += 1
+        if status.startswith(("R", "C")) and idx < len(tokens):
+            path = os.fsdecode(tokens[idx])
+            idx += 1
+        if not status.startswith("D"):
+            changed.add(path)
+    if not changed:
+        return []
+    ls = _git(worktree, "ls-tree", "-r", "-l", "-z", target)
+    oversize: list[tuple[str, int]] = []
+    for entry in ls.split(b"\0"):
+        if not entry:
+            continue
+        header, _, raw_path = entry.partition(b"\t")
+        parts = header.split()
+        if len(parts) < 4 or parts[1] != b"blob":
+            continue
+        path = os.fsdecode(raw_path)
+        if path not in changed:
+            continue
+        size = int(parts[3])
+        if size > max_file_bytes:
+            oversize.append((path, size))
+    return sorted(oversize)
+
+
+def tree_without(worktree, base_commit, tree, paths) -> str:
+    """Return a tree equal to `tree`, with each path in `paths` reverted to `base_commit` (or absent)."""
+    base = _resolve(worktree, base_commit, "commit")
+    target = _resolve(worktree, tree, "tree")
+    drop = set(paths)
+    if not drop:
+        return target
+    root, temp_parent = _temp_index_parent(worktree)
+    try:
+        with tempfile.TemporaryDirectory(dir=temp_parent) as folder:
+            index = Path(folder) / "index"
+            _git(root, "read-tree", target, index=index)
+            _git(
+                root, "update-index", "--force-remove", "-z", "--stdin",
+                index=index, data=b"".join(os.fsencode(p) + b"\0" for p in sorted(drop)),
+            )
+            base_entries = b"".join(
+                entry + b"\0"
+                for entry in _git(root, "ls-tree", "-r", "-z", base).split(b"\0")
+                if entry and os.fsdecode(entry.partition(b"\t")[2]) in drop
+            )
+            if base_entries:
+                _git(root, "update-index", "-z", "--index-info", index=index, data=base_entries)
+            return _git(root, "write-tree", index=index).strip().decode("ascii")
+    except OSError as exc:
+        raise GitError(f"Cannot build reduced tree for {root}: {exc}") from exc
 
 
 def commit_tree(worktree, tree, parent, message) -> str:

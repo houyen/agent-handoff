@@ -241,14 +241,38 @@ class SessionLifecycleTest(OrchestrationBase):
         self.dispatcher.manage_sessions()
         self.assertEqual(len(self.orca.calls), calls)  # decided and marked
 
-    def test_a_writing_role_is_never_released_and_is_not_rechecked_with_the_host_once_settled(self):
+    def test_a_writing_role_kept_open_by_the_user_is_never_released_nor_rechecked_with_the_host(self):
         attempt = self.submit_and_send()  # implementer
         self.add_csv()
+        self.board.request_keep_open(attempt["attempt_id"])
         self.finish(attempt["attempt_id"])
         self.assertEqual(self.dispatcher.manage_sessions(), [])
         calls = len(self.orca.calls)
         self.assertEqual(self.dispatcher.manage_sessions(), [])
         self.assertEqual(len(self.orca.calls), calls)  # decided and marked: no more host calls
+        self.assertEqual(self.release_calls(), [])
+
+    def test_a_writing_roles_session_is_released_once_its_step_is_done(self):
+        attempt = self.submit_and_send()  # implementer
+        self.add_csv()
+        self.finish(attempt["attempt_id"])
+        self.assertEqual(self.dispatcher.manage_sessions(), [])
+        self.assertEqual(self.release_calls(), [])
+        from agent_handoff import views
+        self.assertTrue(views.step_is_done(self.board.store.conn, self.task, attempt["step_id"], self.board))
+        released = self.dispatcher.manage_sessions()
+        self.assertEqual([r["attempt_id"] for r in released], [attempt["attempt_id"]])
+        self.assertEqual(len(self.release_calls()), 1)
+        self.assertEqual(self.dispatcher.manage_sessions(), [])
+        self.assertEqual(len(self.release_calls()), 1)
+
+    def test_a_writing_roles_session_the_user_asked_to_keep_is_not_released_when_its_step_is_done(self):
+        attempt = self.submit_and_send()
+        self.add_csv()
+        self.board.request_keep_open(attempt["attempt_id"])
+        self.finish(attempt["attempt_id"])
+        self.dispatcher.manage_sessions()
+        self.dispatcher.manage_sessions()
         self.assertEqual(self.release_calls(), [])
 
     def test_a_worker_the_host_has_not_settled_is_not_released(self):

@@ -12,6 +12,7 @@ import statistics
 from collections import Counter, defaultdict
 from datetime import datetime, timezone
 
+from . import views
 from .board import Board
 
 BUSINESS_EVENTS = frozenset({
@@ -20,10 +21,106 @@ BUSINESS_EVENTS = frozenset({
 })
 HAND_ACTORS = ("user", "coordinator")
 ENDED = ("succeeded", "failed", "cancelled")
+STALE_SESSION_LIMIT = 50
 
 
 def _time(value: str) -> datetime:
     return datetime.fromisoformat(value)
+
+
+def _utc_time(value: datetime | str | None = None) -> datetime:
+    if value is None:
+        return datetime.now(timezone.utc)
+    instant = _time(value) if isinstance(value, str) else value
+    if instant.tzinfo is None:
+        return instant.replace(tzinfo=timezone.utc)
+    return instant.astimezone(timezone.utc)
+
+
+def _collect_stale_sessions(
+    board: Board, older_than_hours: float = 2.0, now: datetime | str | None = None
+) -> list[dict]:
+    moment = _utc_time(now)
+    conn = board.store.conn
+    rows = conn.execute(
+        "SELECT a.attempt_id, i.task_id, s.role, sm.value AS mark, t.updated_at"
+        " FROM attempts a"
+        " JOIN dispatch_intents i ON i.intent_key = a.intent_key"
+        " JOIN steps s ON s.step_id = i.step_id"
+        " JOIN tasks t ON t.task_id = i.task_id"
+        " JOIN settings sm ON sm.key = 'session:' || a.attempt_id"
+        " LEFT JOIN settings ko ON ko.key = 'keepopen:' || a.attempt_id"
+        " WHERE a.state = 'succeeded'"
+        "   AND sm.value IN ('kept_open', 'writer_open')"
+        "   AND ko.key IS NULL"
+    ).fetchall()
+    done_by_task: dict[str, bool] = {}
+    entries: list[dict] = []
+    for row in rows:
+        age_hours = (moment - _utc_time(row["updated_at"])).total_seconds() / 3600
+        if age_hours <= older_than_hours:
+            continue
+        task_id = row["task_id"]
+        is_done = done_by_task.get(task_id)
+        if is_done is None:
+            is_done = views.derive_status(conn, task_id, board)["status"] == "done"
+            done_by_task[task_id] = is_done
+        if not is_done:
+            continue
+        entries.append({
+            "attempt_id": row["attempt_id"],
+            "task_id": task_id,
+            "role": row["role"],
+            "mark": row["mark"],
+            "hours_since_card_done": round(age_hours, 2),
+        })
+    entries.sort(key=lambda entry: (-entry["hours_since_card_done"], entry["attempt_id"]))
+    return entries
+
+
+def stale_sessions(board: Board, older_than_hours: float = 2.0, now: datetime | str | None = None) -> list[dict]:
+    """Return succeeded attempts on done cards whose sessions stayed open without a user keep-open request."""
+    return _collect_stale_sessions(board, older_than_hours=older_than_hours, now=now)[:STALE_SESSION_LIMIT]
+
+
+def _model_routing(rows: list[dict]) -> dict:
+    decisions: Counter = Counter()
+    account_outcomes: Counter = Counter()
+    rejections: Counter = Counter()
+    selected: dict[tuple[str, str], list[dict]] = defaultdict(list)
+    limited_attempts = set()
+    routes_by_attempt = {}
+    for row in rows:
+        if row["event"] == "model_route":
+            decisions[row["outcome"]] += 1
+            if row["outcome"] in ("selected", "fixed_profile"):
+                detail = json.loads(row["detail_json"])
+                key = (detail.get("provider", ""), detail.get("model", ""))
+                selected[key].append(detail)
+                if row["attempt_id"]:
+                    routes_by_attempt[row["attempt_id"]] = key
+        elif row["event"] == "model_route_account":
+            account_outcomes[row["outcome"]] += 1
+            detail = json.loads(row["detail_json"])
+            for reason in ("blocked_models", "unknown_group_models", "below_reserve_models", "paused_quota_groups"):
+                rejections[reason] += detail.get(reason, 0)
+        elif row["event"] == "model_quota_limit" and row["attempt_id"]:
+            limited_attempts.add(row["attempt_id"])
+    limits_by_model = Counter(routes_by_attempt[attempt] for attempt in limited_attempts if attempt in routes_by_attempt)
+    models = []
+    for (provider, model), choices in sorted(selected.items()):
+        quota = {}
+        for window in ("weekly_pct", "five_hour_pct"):
+            values = [choice[window] for choice in choices if window in choice]
+            quota[window] = {"count": len(values), "min": min(values, default=None),
+                             "median": statistics.median(values) if values else None}
+        models.append({"provider": provider or None, "model": model or None, "count": len(choices),
+                       "downgraded": sum(choice.get("downgraded", False) for choice in choices),
+                       "remaining_quota": quota, "attempts_hitting_quota": limits_by_model[(provider, model)]})
+    return {"decisions": dict(sorted(decisions.items())), "account_outcomes": dict(sorted(account_outcomes.items())),
+            "candidate_rejections": dict(sorted(rejections.items())), "selected_models": models,
+            "attempts_hitting_quota": len(limited_attempts),
+            "quota_limits_without_route": len(limited_attempts - routes_by_attempt.keys())}
 
 
 def usage_report(board: Board, repo_id: str | None = None, since: str | None = None) -> dict:
@@ -92,9 +189,11 @@ def usage_report(board: Board, repo_id: str | None = None, since: str | None = N
                 timings["api_before_response"].append(row["duration_ms"])
     turnaround = {"count": len(gaps), "median": round(statistics.median(gaps), 1) if gaps else None,
                   "max": round(max(gaps), 1) if gaps else None}
+    all_stale = _collect_stale_sessions(board)
 
     return {
         "events": len(rows),
+        "model_routing": _model_routing(rows),
         "cards": cards,
         "successful_post_requests": len(posts),
         "human_post_requests": len(hand),
@@ -110,5 +209,7 @@ def usage_report(board: Board, repo_id: str | None = None, since: str | None = N
         "attempts_by_role": attempts_by_role,
         "turnaround_minutes": turnaround,
         "errors": [{"code": n, "count": c} for n, c in sorted(errors.items(), key=lambda kv: (-kv[1], kv[0]))],
+        "stale_sessions": all_stale[:STALE_SESSION_LIMIT],
+        "stale_sessions_total": len(all_stale),
         "note": "Actions count successful POST requests, including replays. Turnaround is the gap to the next human POST on the same card. Card span covers the events in this report window.",
     }

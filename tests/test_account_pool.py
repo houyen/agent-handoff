@@ -97,12 +97,13 @@ class PoolSelectionTest(PoolBase):
         self.assertEqual(hints["choice"]["profile"], "agy")
         self.assertFalse(hints["choice"]["downgraded"])
 
-    def test_without_a_reading_the_first_account_in_the_pool_is_used(self):
+    def test_the_pool_does_not_start_a_worker_if_every_reading_fails(self):
         self.agy = ByCommand({})
         self.build()
-        _, hints = self.send(role="verifier", tier="auto")
-        self.assertEqual(hints["choice"]["profile"], "agy")
-        self.assertIn("quota unknown", hints["choice"]["reason"])
+        with self.assertRaises(TransportError) as raised:
+            self.send(role="verifier", tier="auto")
+        self.assertEqual(raised.exception.code, "no_model_available")
+        self.assertEqual(self.orca.start_calls(), [])
 
     def test_an_explicit_tier_is_kept_and_a_missing_tier_means_auto(self):
         _, hints = self.send(request="a", role="verifier", tier="fast")

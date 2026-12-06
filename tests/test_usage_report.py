@@ -1,11 +1,12 @@
 import tempfile
 import unittest
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from support import SRC  # noqa: F401
 
 from agent_handoff.board import Board
-from agent_handoff.usage_report import usage_report
+from agent_handoff.usage_report import stale_sessions, usage_report
 
 
 class UsageReportTest(unittest.TestCase):
@@ -26,6 +27,8 @@ class UsageReportTest(unittest.TestCase):
         self.assertEqual(report["events"], 0)
         self.assertEqual(report["cards"], [])
         self.assertEqual(report["attempts_by_role"], [])
+        self.assertEqual(report["stale_sessions"], [])
+        self.assertEqual(report["stale_sessions_total"], 0)
 
     def test_hand_actions_are_counted_per_card_and_by_name(self):
         self.add("2026-12-01T10:00:00+00:00", "task_created", task="T-1")
@@ -85,6 +88,111 @@ class UsageReportTest(unittest.TestCase):
         self.assertEqual(report["human_post_requests"], 3)
         self.assertEqual(report["post_requests_missing_task"], 1)
         self.assertEqual(report["post_requests_missing_repo"], 1)
+
+
+class StaleSessionsReportTest(unittest.TestCase):
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.repo = Path(self._tmp.name) / "repo"
+        self.repo.mkdir()
+        self.board = Board(Path(self._tmp.name) / "board")
+        self.addCleanup(self.board.close)
+
+    def _make_card_attempt(
+        self,
+        *,
+        role: str = "implementer",
+        state: str = "succeeded",
+        mark: str | None = "writer_open",
+        keep_open: bool = False,
+        card_done: bool = True,
+        hours_ago: float = 4.0,
+        now: datetime | None = None,
+    ) -> tuple[str, str]:
+        moment = now or datetime(2026, 12, 1, 12, 0, 0, tzinfo=timezone.utc)
+        task_id = self.board.create_task(self.repo, "T")["task_id"]
+        step_id = self.board.add_step(task_id, "do work", role)["step_id"]
+        if not card_done:
+            self.board.add_step(task_id, "next step", "verifier")
+        intent = self.board.submit_intent(
+            task_id=task_id,
+            step_id=step_id,
+            target={"adapter": "orca-orchestration", "session_ref": "agy-main"},
+        )
+        attempt_id = intent["attempt_ids"][-1]
+        self.board.claim_next("worker-1")
+        self.board.transition_attempt(attempt_id, "accepted", {"ref": {"worker_handle": "term-1"}})
+        if state in ("running", "succeeded", "failed", "cancelled"):
+            self.board.transition_attempt(attempt_id, "running", {})
+        if state in ("succeeded", "failed", "cancelled"):
+            self.board.transition_attempt(attempt_id, state, {"summary": "done"})
+        if mark is not None:
+            self.board.set_session_mark(attempt_id, mark)
+        if keep_open:
+            self.board.request_keep_open(attempt_id)
+        updated_at = (moment - timedelta(hours=hours_ago)).isoformat(timespec="seconds")
+        with self.board.store.transaction() as conn:
+            conn.execute("UPDATE tasks SET updated_at = ? WHERE task_id = ?", (updated_at, task_id))
+        return task_id, attempt_id
+
+    def test_lists_done_cards_with_stale_open_sessions_and_excludes_others(self):
+        now = datetime.now(timezone.utc).replace(microsecond=0)
+        old_task, old_attempt = self._make_card_attempt(role="implementer", mark="writer_open", hours_ago=5.0, now=now)
+        kept_task, kept_attempt = self._make_card_attempt(role="recorder", mark="kept_open", hours_ago=3.0, now=now)
+        # Excluded cases:
+        self._make_card_attempt(role="implementer", mark="writer_open", keep_open=True, hours_ago=6.0, now=now)
+        self._make_card_attempt(role="implementer", mark="writer_open", card_done=False, hours_ago=6.0, now=now)
+        self._make_card_attempt(role="implementer", mark="writer_open", hours_ago=1.5, now=now)
+        self._make_card_attempt(role="implementer", mark="released", hours_ago=6.0, now=now)
+        self._make_card_attempt(role="implementer", state="failed", mark="writer_open", hours_ago=6.0, now=now)
+
+        rows = stale_sessions(self.board, older_than_hours=2.0, now=now)
+        self.assertEqual(
+            rows,
+            [
+                {
+                    "attempt_id": old_attempt,
+                    "task_id": old_task,
+                    "role": "implementer",
+                    "mark": "writer_open",
+                    "hours_since_card_done": 5.0,
+                },
+                {
+                    "attempt_id": kept_attempt,
+                    "task_id": kept_task,
+                    "role": "recorder",
+                    "mark": "kept_open",
+                    "hours_since_card_done": 3.0,
+                },
+            ],
+        )
+
+        report = usage_report(self.board)
+        self.assertEqual([r["attempt_id"] for r in report["stale_sessions"]], [old_attempt, kept_attempt])
+        self.assertEqual(report["stale_sessions_total"], 2)
+
+        # Exact cutoff (age == older_than_hours) is not older than older_than_hours.
+        self._make_card_attempt(role="implementer", mark="writer_open", hours_ago=2.0, now=now)
+        self.assertEqual([r["attempt_id"] for r in stale_sessions(self.board, older_than_hours=2.0, now=now)],
+                         [old_attempt, kept_attempt])
+
+    def test_caps_stale_sessions_at_50_and_reports_total_count(self):
+        now = datetime(2026, 12, 1, 12, 0, 0, tzinfo=timezone.utc)
+        created = []
+        for i in range(55):
+            hours = 3.0 + i * 0.1
+            _, attempt_id = self._make_card_attempt(mark="writer_open", hours_ago=hours, now=now)
+            created.append((hours, attempt_id))
+
+        limited = stale_sessions(self.board, older_than_hours=2.0, now=now)
+        self.assertEqual(len(limited), 50)
+        expected_top = [attempt_id for _, attempt_id in sorted(created, reverse=True)[:50]]
+        self.assertEqual([row["attempt_id"] for row in limited], expected_top)
+
+        report = usage_report(self.board)
+        self.assertEqual(len(report["stale_sessions"]), 50)
+        self.assertEqual(report["stale_sessions_total"], 55)
 
 
 if __name__ == "__main__":

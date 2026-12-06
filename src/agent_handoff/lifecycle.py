@@ -6,6 +6,7 @@ Rules (approved 29/11/2026, see docs/agent-coordination-orca-orchestration.md):
   3. Terminals hold evidence, so nothing is released before the result is stored as an artifact.
   4. Board-supervised read-only roles are released automatically once the artifact is stored.
   5. Board-supervised roles that write stay open for the user to continue the conversation.
+     The dispatcher closes them once their step (or card) is accepted as done, unless the user asked to keep them.
   6. Unsupervised or user-opened sessions only get a manual "close" offer, never an automatic close.
 """
 

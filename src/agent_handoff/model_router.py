@@ -11,7 +11,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from datetime import datetime
 
-from .agent_quota import ModelCatalog, QuotaSnapshot, group_headroom, window_left
+from .agent_quota import ModelCatalog, QuotaSnapshot, window_left
 from .errors import BoardError
 
 TIER_ORDER = ("strong", "balanced", "fast")
@@ -47,22 +47,34 @@ def _pct(value: float) -> str:
 
 
 def _try_tier(config: RouterConfig, tier: str, snapshot: QuotaSnapshot | None, catalog: ModelCatalog,
-              blocked: set, now: datetime) -> tuple | None:
+              blocked: set, now: datetime, *, allow_unknown: bool, rejected: dict[str, set[str]] | None) -> tuple | None:
     for rank in config.tiers.get(tier, []):
         scored = []
         for index, model in enumerate(rank):
             if model in blocked:
+                if rejected is not None:
+                    rejected.setdefault("blocked_models", set()).add(model)
                 continue
             group = snapshot.group_of(catalog, model) if snapshot is not None else None
             if group is None:
+                if rejected is not None:
+                    rejected.setdefault("unknown_group_models", set()).add(model)
+                if not allow_unknown:
+                    continue
                 note = "quota unknown, first listed" if snapshot is None else "quota group not in the reading"
-                scored.append((1.0, -index, model, None, note, None, None, None))
+                scored.append((-1.0, -index, model, None, note, None, None, None))
                 continue
-            weekly, five = window_left(group.weekly, now), window_left(group.five_hour, now)
+            weekly, five = (
+                window.remaining if window is not None and window.resets_at is None else window_left(window, now)
+                for window in (group.weekly, group.five_hour)
+            )
             if weekly < config.reserve_weekly or five < config.reserve_five_hour:
+                if rejected is not None:
+                    rejected.setdefault("below_reserve_models", set()).add(model)
                 continue
-            note = f"{group.name} has {_pct(group_headroom(group, now))} left (week {_pct(weekly)}, 5h {_pct(five)})"
-            scored.append((group_headroom(group, now), -index, model, group.name, note, group_headroom(group, now), weekly, five))
+            headroom = min(weekly, five)
+            note = f"{group.name} has {_pct(headroom)} left (week {_pct(weekly)}, 5h {_pct(five)})"
+            scored.append((headroom, -index, model, group.name, note, headroom, weekly, five))
         if scored:
             best = max(scored)
             return best[2], best[3], best[4], best[5], best[6], best[7]
@@ -70,7 +82,8 @@ def _try_tier(config: RouterConfig, tier: str, snapshot: QuotaSnapshot | None, c
 
 
 def choose_model(config: RouterConfig, role: str | None, tier: str | None, snapshot: QuotaSnapshot | None,
-                 catalog: ModelCatalog, blocked: set, now: datetime) -> Choice:
+                 catalog: ModelCatalog, blocked: set, now: datetime, *, allow_unknown: bool = True,
+                 rejected: dict[str, set[str]] | None = None) -> Choice:
     """The model to start. `tier` is the user's explicit choice (never downgraded); None means Auto, which follows
     the role and may step down a tier when the wanted one has nothing available."""
     explicit = tier is not None
@@ -82,14 +95,15 @@ def choose_model(config: RouterConfig, role: str | None, tier: str | None, snaps
         if wanted is None:
             raise NoModelAvailable("this agent lists no models to choose from")
     order = [wanted] if explicit else [t for t in TIER_ORDER[TIER_ORDER.index(wanted):] if t in config.tiers]
-    for step, name in enumerate(order):
-        found = _try_tier(config, name, snapshot, catalog, blocked, now)
-        if found:
-            model, group, note, headroom, weekly, five = found
-            if step:
-                note = f"{wanted} tier unavailable, downgraded to {name}: {note}"
-            return Choice(model, name, group, f"{model}: {note}", downgraded=bool(step), headroom=headroom,
-                          weekly=weekly, five_hour=five)
+    for use_unknown in ((False, True) if allow_unknown else (False,)):
+        for step, name in enumerate(order):
+            found = _try_tier(config, name, snapshot, catalog, blocked, now, allow_unknown=use_unknown, rejected=rejected)
+            if found:
+                model, group, note, headroom, weekly, five = found
+                if step:
+                    note = f"{wanted} tier unavailable, downgraded to {name}: {note}"
+                return Choice(model, name, group, f"{model}: {note}", downgraded=bool(step), headroom=headroom,
+                              weekly=weekly, five_hour=five)
     raise NoModelAvailable(
         f"no {wanted} model has quota left" + ("" if explicit else " (lower tiers are exhausted too)")
     )

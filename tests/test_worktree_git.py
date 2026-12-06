@@ -4,7 +4,9 @@ import tempfile
 from unittest.mock import patch
 
 from support import TempDirTestCase, add_worktree, git, make_git_repo
-from agent_handoff.worktree_git import GitError, PatchTooLarge, diff_between, head_commit, snapshot_tree
+from agent_handoff.worktree_git import (
+    GitError, PatchTooLarge, diff_between, head_commit, oversize_paths, snapshot_tree, tree_without,
+)
 
 
 def files(repo):
@@ -106,13 +108,66 @@ class WorktreeGitTest(TempDirTestCase):
         calls = [
             (diff_between, self.repo, "unknown-base", self.base),
             (diff_between, self.repo, self.base, "unknown-tree"),
+            (oversize_paths, self.repo, "unknown-base", self.base, 100),
+            (oversize_paths, self.repo, self.base, "unknown-tree", 100),
+            (tree_without, self.repo, "unknown-base", self.base, ["README.md"]),
+            (tree_without, self.repo, self.base, "unknown-tree", ["README.md"]),
         ]
         for directory in (self.tmp, self.tmp / "absent"):
             calls.extend([(head_commit, directory), (snapshot_tree, directory),
-                          (diff_between, directory, self.base, self.base)])
+                          (diff_between, directory, self.base, self.base),
+                          (oversize_paths, directory, self.base, self.base, 100),
+                          (tree_without, directory, self.base, self.base, ["README.md"])])
         with patch.dict(os.environ, {"FAKE_ENV_MARKER": "private-fixture-value"}):
             for function, *args in calls:
                 with self.subTest(function=function.__name__, args=args):
                     with self.assertRaisesRegex(GitError, r"\S") as error:
                         function(*args)
                     self.assertNotIn("private-fixture-value", str(error.exception))
+
+    def test_oversize_paths_finds_only_new_or_changed_blobs_over_limit(self):
+        (self.repo / "unchanged_big.bin").write_bytes(b"u" * 200)
+        (self.repo / "modified_big.bin").write_bytes(b"m" * 50)
+        (self.repo / "deleted_big.bin").write_bytes(b"d" * 200)
+        git(self.repo, "add", ".")
+        git(self.repo, "commit", "-qm", "base blobs")
+        base = head_commit(self.repo)
+
+        (self.repo / "modified_big.bin").write_bytes(b"m" * 150)
+        (self.repo / "added_big.bin").write_bytes(b"a" * 101)
+        (self.repo / "at_limit.bin").write_bytes(b"l" * 100)
+        (self.repo / "deleted_big.bin").unlink()
+        tree = snapshot_tree(self.repo)
+
+        self.assertEqual(
+            oversize_paths(self.repo, base, tree, 100),
+            [("added_big.bin", 101), ("modified_big.bin", 150)],
+        )
+
+    def test_tree_without_reverts_given_paths_to_base_without_touching_index(self):
+        (self.repo / "modified.bin").write_bytes(b"base-bytes")
+        git(self.repo, "add", "modified.bin")
+        git(self.repo, "commit", "-qm", "with modified")
+        base = head_commit(self.repo)
+
+        (self.repo / "modified.bin").write_bytes(b"new-huge-bytes")
+        (self.repo / "added.bin").write_bytes(b"added-huge-bytes")
+        (self.repo / "kept.txt").write_text("keep me\n", encoding="utf-8")
+        index = self.repo / git(self.repo, "rev-parse", "--git-path", "index")
+        before_index = index.read_bytes()
+        full_tree = snapshot_tree(self.repo)
+
+        reduced = tree_without(self.repo, base, full_tree, ["modified.bin", "added.bin"])
+        self.assertEqual(index.read_bytes(), before_index)
+        self.assertEqual(tree_without(self.repo, base, full_tree, []), full_tree)
+
+        patch_bytes = diff_between(self.repo, base, reduced)
+        self.assertIn(b"kept.txt", patch_bytes)
+        self.assertNotIn(b"modified.bin", patch_bytes)
+        self.assertNotIn(b"added.bin", patch_bytes)
+        self.assertEqual(git(self.repo, "show", f"{reduced}:modified.bin"), "base-bytes")
+        with self.assertRaises(subprocess.CalledProcessError):
+            subprocess.run(
+                ["git", "-C", str(self.repo), "cat-file", "-e", f"{reduced}:added.bin"],
+                check=True, capture_output=True,
+            )
