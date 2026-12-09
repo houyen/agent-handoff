@@ -155,26 +155,21 @@ class ApiUsageEventsTest(ServiceCase):
             [("revision_conflict", 409, self.task), ("internal_error", 500, self.task)],
         )
 
-    def test_dispatch_reports_response_lock_separately_from_handler_and_delivery(self):
+    def test_dispatch_response_does_not_wait_for_the_background_send(self):
         workers = []
 
-        def launch_contended_dispatch():
-            acquired = threading.Event()
-
-            def dispatch():
+        def launch_slow_send():
+            def send():
                 with self.service.lock:
-                    acquired.set()
-                    time.sleep(0.1)
+                    time.sleep(0.3)
                     self.service._run_dispatcher()
 
-            thread = threading.Thread(target=dispatch)
+            thread = threading.Thread(target=send)
             workers.append(thread)
             thread.start()
-            if not acquired.wait(timeout=2):
-                raise RuntimeError("dispatcher did not acquire the service lock")
 
         self.service.auto_dispatch = True
-        with patch.object(self.service, "_dispatch_in_background", launch_contended_dispatch):
+        with patch.object(self.service, "_dispatch_in_background", launch_slow_send):
             sent = self.result("POST", f"/api/tasks/{self.task}/dispatch", {
                 "step_id": self.s1, "text": "do it", "target": TARGET, "event_id": "dispatch",
             })
@@ -183,7 +178,7 @@ class ApiUsageEventsTest(ServiceCase):
         (action,) = self.usage("action")
         self.assertEqual(action["attempt_id"], sent["attempt_ids"][0])
         details = json.loads(action["detail_json"])
-        self.assertGreaterEqual(details["log_lock_ms"], 50)
+        self.assertLess(details["log_lock_ms"], 100)
         stages = {row["outcome"]: row for row in self.usage("dispatch_timing")}
         self.assertEqual(set(stages), {
             "request_lock", "target_resolution", "save_request", "prepare_delivery", "transport_send",

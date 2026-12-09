@@ -123,6 +123,7 @@ class AgentHandoffService:
         self._codex_quota_reader = codex_quota_reader
         self._sessions_provider = sessions_provider or (lambda: {"available": False, "note": "no host connected", "sessions": []})
         self.lock = threading.RLock()  # one writer at a time; SQLite stays behind this lock
+        self._deferred = threading.local()  # per request thread: a send to start once the response is recorded
         # A long-running board keeps its token in the data folder so a bookmarked URL survives restarts.
         self.user_token = board_signin.load_or_create(self._home) if persistent_token else secrets.token_urlsafe(32)
         self._targets_provider = targets_provider or (lambda: {"available": False, "note": "no host connected", "targets": []})
@@ -585,7 +586,7 @@ class AgentHandoffService:
                                   attempt_id=attempt_ids[0] if attempt_ids else None, outcome=stage,
                                   duration_ms=int(elapsed * 1000))
         if self.auto_dispatch:
-            self._dispatch_in_background()
+            self._dispatch_after_response()
         return result
 
     def _profile_target(self, task_id: str, target: dict) -> dict:
@@ -688,7 +689,7 @@ class AgentHandoffService:
                 event_id=body.get("event_id"),
             )
         if self.auto_dispatch:
-            self._dispatch_in_background()
+            self._dispatch_after_response()
         return result
 
     def _post_keep_open(self, who, _query, _body, attempt_id):
@@ -774,6 +775,18 @@ class AgentHandoffService:
     def _dispatch_in_background(self) -> None:
         if self._dispatcher_factory is not None:
             threading.Thread(target=self._run_dispatcher, name="agent-handoff-dispatch", daemon=True).start()
+
+    def _dispatch_after_response(self) -> None:
+        """Ask for a send to start once this request's usage record is written.
+
+        The send holds the service lock for as long as the host takes to answer. Started inside the handler, it takes
+        the lock before the request can record itself, and the reply waits for the whole send."""
+        self._deferred.pending = True
+
+    def _start_deferred_dispatch(self) -> None:
+        if getattr(self._deferred, "pending", False):
+            self._deferred.pending = False
+            self._dispatch_in_background()
 
     # ---- request handling -----------------------------------------------------------------
 
@@ -862,10 +875,12 @@ class AgentHandoffService:
                             body = self._read_json() if method == "POST" else {}
                             actor, surface = _usage_origin(who, self.headers.get("X-Agent-Handoff-Client"))
                             started = time.monotonic()
+                            service._deferred.pending = False
                             with service.board.usage.acting(actor, surface):
                                 result = handler(who, parse_qs(parsed.query), body, *match.groups())
                                 if method == "POST":  # a click or command; polling reads are not counted
                                     self._record_action(handler, parsed.path, result, started)
+                            service._start_deferred_dispatch()
                             if isinstance(result, _Raw):
                                 return self._send(200, result.data, result.content_type, {"Content-Disposition": result.disposition})
                             return self._json(200, {"ok": True, "result": result})
