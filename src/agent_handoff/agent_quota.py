@@ -221,6 +221,10 @@ class QuotaReader:
     def _now(self) -> float:
         return self._clock().timestamp()
 
+    def current_time(self) -> datetime:
+        """The reader's clock, so a summary judges reset times by the same instant as the reading."""
+        return self._clock()
+
     def _is_fresh(self, cached: tuple[float, QuotaSnapshot | None] | None) -> bool:
         if cached is None:
             return False

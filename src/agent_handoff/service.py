@@ -1288,8 +1288,6 @@ def _codex_quota_account(snapshot, error) -> dict:
 
 def _quota_summary(profile, reader) -> list[dict]:
     """What is left per model group of the profile's account, in whole percent, or [] when it cannot be read."""
-    from datetime import datetime, timezone
-
     from .agent_quota import window_left
     from .agents import quota_command_of
 
@@ -1297,7 +1295,7 @@ def _quota_summary(profile, reader) -> list[dict]:
     snapshot = reader.peek(command) if command else None  # never make the page wait for `agy`
     if snapshot is None:
         return []
-    now = datetime.now(timezone.utc)
+    now = reader.current_time()
     return [{
         "name": g.name,
         "weekly": round(window_left(g.weekly, now) * 100), "weekly_resets": g.weekly.resets_at.isoformat() if g.weekly and g.weekly.resets_at else None,

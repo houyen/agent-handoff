@@ -207,7 +207,8 @@ class ModelChoiceOnTheCardTest(ServiceCase):
         self.registry = registry
         self.orca = FakeOrchestration()
         self.agy = FakeAgy()
-        reader = self.reader = QuotaReader(self.agy)
+        # Same fixed clock as the transport: a real clock turns the fixture's past reset times into a full quota.
+        reader = self.reader = QuotaReader(self.agy, clock=lambda: datetime(2026, 11, 30, 9, 0, tzinfo=timezone.utc))
         transport = OrcaWorkerTransport(OrcaCli(binary="/fake/orca", runner=self.orca), registry, namespace="ns",
                                         quota=reader, clock=lambda: datetime(2026, 11, 30, 9, 0, tzinfo=timezone.utc))
         self.service = AgentHandoffService(
