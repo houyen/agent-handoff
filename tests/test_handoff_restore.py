@@ -598,7 +598,7 @@ class VerdictTest(HandoffCase):
         self.verdict("blank cells follow the convention: inconclusive - baseline missing\nno other cell changed: pass - 3 of 3 match\n")
         derived = self.status()
         self.assertEqual(derived["status"], "needs_user")
-        self.assertIn("1 of 2 criteria are not pass", " ".join(derived["reasons"]))
+        self.assertIn("1 of 2 criteria need your judgement", " ".join(derived["reasons"]))
 
     def test_a_verdict_where_every_line_passes_adds_no_reason(self):
         self.verdict("criterion one: pass - ok\ncriterion two: pass - ok\n")
@@ -649,7 +649,7 @@ class VerdictTest(HandoffCase):
     def test_dash_separated_verdict_lines_are_read_and_words_inside_the_evidence_never_count(self):
         self.verdict("first criterion — fail — the cell is 0\nsecond criterion - pass - the tests pass and nothing can fail here\n")
         derived = self.status()
-        self.assertIn("1 of 2 criteria are not pass", " ".join(derived["reasons"]))
+        self.assertIn("1 of 2 criteria failed", " ".join(derived["reasons"]))
         self.verdict("first criterion: pass - ok\nsecond criterion: pass - it will not fail or be inconclusive\n")
         self.assertEqual(self.status()["reasons"], [])
 

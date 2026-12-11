@@ -52,7 +52,7 @@ class AcceptVerdictEndpointTest(ServiceCase):
         second = self.add_verdict(task, "follow-up.md", verdict="fail")
         self.result("POST", self.accept_path(first), {"event_id": "accept-first"})
         detail = self.result("GET", f"/api/tasks/{task}")
-        self.assertEqual(detail["task"]["reasons"], ["verdict follow-up.md: 1 of 2 criteria are not pass"])
+        self.assertEqual(detail["task"]["reasons"], ["verdict: 1 of 2 criteria failed"])
         artifacts = {artifact["artifact_id"]: artifact for artifact in detail["artifacts"]}
         self.assertIsNone(artifacts[second["artifact_id"]]["accepted"])
         self.assertEqual(artifacts[second["artifact_id"]]["verdict_reason_count"], 1)

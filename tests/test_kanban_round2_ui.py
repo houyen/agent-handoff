@@ -145,9 +145,11 @@ assert.equal(actions.children[0].textContent, 'Stop waiting and cancel this atte
 
     def test_drawer_loading_backdrop_escape_and_focus_return(self):
         self.run_node(
-            extract("// Open drawer refresh", "async function loadDetail")
+            extract("function focusBoardCard", "function reasonStatus")
+            + extract("// Open drawer refresh", "async function loadDetail")
             + extract("function closeDetail", "function renderDetail"), r"""
 let currentId = null, openerId = null;
+const hiddenCardToggles = new Map();
 const card = new Element('button');
 let opener = card;
 const findCard = (id) => id === 'T-1' ? opener : null;
@@ -204,7 +206,8 @@ async function api(path) {
 async function check() {
   await refreshBoard();
   assert.deepEqual(calls, ['/api/board?q=match', '/api/board']);
-  assert.equal($('board').children.length, 4);
+  assert.equal($('board').children.length, 0);
+  assert.equal($('no-filter-matches').hidden, false);
   hasCards = false;
   await refreshBoard();
   assert.equal($('board').textContent, 'No cards yet. Click New card to create one. Or open Sessions to make a card from a terminal.');

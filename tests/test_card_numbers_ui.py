@@ -17,7 +17,7 @@ class CardNumbersUiTest(unittest.TestCase):
         helper = extract(source, "function h(tag", "// Reading window.localStorage")
         statuses = extract(source, "const statusIcons =", "const liveTimers =")
         card = extract(source, "function reasonStatus(", "async function openDetail(")
-        detail = extract(source, "function renderDetail(", "function nullNode(")
+        detail = extract(source, "function drawerDisclosure(", "function nullNode(")
         result = subprocess.run(
             ["node", "-"], input=DOM + helper + statuses + card + detail + assertions,
             capture_output=True, text=True, timeout=30,
@@ -57,7 +57,7 @@ assert.equal(byClass(status, 'status-badge'), true);
 class CardNumbersSourceTest(unittest.TestCase):
     def test_attempt_history_includes_the_attempt_id(self):
         source = APP_JS.read_text(encoding="utf-8")
-        detail = extract(source, "function renderDetail(", "function nullNode(")
+        detail = extract(source, "function drawerDisclosure(", "function nullNode(")
         history_row = extract(detail, "className: 'history-row'", "const history =")
         self.assertIn("Attempt ${attempt.number} · ${attempt.attempt_id}", history_row)
 

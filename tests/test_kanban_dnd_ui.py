@@ -31,6 +31,10 @@ Element.prototype.prepend = function (node) {
 Element.prototype.contains = function (node) { return Boolean(find(this, (child) => child === node)); };
 Element.prototype.querySelectorAll = function () { return all(this, (node) => node.dataset?.taskId); };
 Element.prototype.scrollIntoView = function () {};
+Object.defineProperty(Element.prototype, 'parentElement', { get() { return this.parent; } });
+Element.prototype.closest = function (tag) {
+  return this.tagName === tag ? this : this.parentElement?.closest(tag);
+};
 const all = (node, match) => [
   ...(match(node) ? [node] : []), ...(node.children || []).flatMap((child) => all(child, match)),
 ];
@@ -64,7 +68,7 @@ let stepError;
 let detail;
 let statuses;
 const card = (status, states) => ({
-  task_id: 'T-1', title: 'Example', status, step_states: states, steps_done: 1, steps_total: states.length,
+  task_id: 'T-1', title: 'Example', status, step_states: states, steps_done: 1, steps_total: states.length, updated_at: new Date().toISOString(),
 });
 const step = (position, role, extras) => ({ step_id: 'T-1.S' + position, position, role, title: 'Step ' + position, ...extras });
 function setup(status, states, steps) {
@@ -116,7 +120,7 @@ async function drop(index) {
   await opening;
 }
 const panel = $('detail-content');
-const header = $('detail-meta');
+const cardOptions = () => get('card-options');
 const flush = async () => { for (let index = 0; index < 25; index++) await Promise.resolve(); };
 """
 
@@ -165,7 +169,7 @@ for (const state of ['running', 'stalled', 'failed']) {
 (async () => {
   setup('in_progress', ['running'], []);
   await refreshBoard();
-  const original = section(0);
+  const original = section(2);
   let release;
   readBoard = new Promise((resolve) => { release = resolve; });
   const refreshing = refreshBoard();
@@ -177,9 +181,9 @@ for (const state of ['running', 'stalled', 'failed']) {
   assert.equal(byClass(node, 'dragging'), true);
   release();
   await refreshing;
-  assert.equal(section(0), original);
+  assert.equal(section(2), original);
   await refreshBoard();
-  assert.equal(section(0), original);
+  assert.equal(section(2), original);
   const over = dragEvent(original, transfer);
   original.listeners.dragover(over);
   assert.equal(over.prevented, false);
@@ -195,15 +199,15 @@ for (const state of ['running', 'stalled', 'failed']) {
   await flush();
   assert.equal(dragging, null);
   assert.equal(byClass(node, 'dragging'), false);
-  assert.notEqual(section(0), original);
+  assert.notEqual(section(2), original);
   assert.equal(calls.length, beforeEnd + 1);
   const reason = 'To stop an agent that has stopped, open the card and use Stop waiting';
   assert.equal($('live').textContent, reason);
-  assert.ok(section(0).textContent.includes(reason));
+  assert.ok(section(2).textContent.includes(reason));
   const expiry = [...timers.values()].find(({ delay }) => delay === 4000);
   assert.ok(expiry);
   expiry.fn();
-  assert.ok(!section(0).textContent.includes(reason));
+  assert.ok(!section(2).textContent.includes(reason));
 
   const second = startDrag();
   const denied = dragEvent(section(3), second.transfer);
@@ -241,7 +245,8 @@ for (const state of ['running', 'stalled', 'failed']) {
   ]);
   select.value = 'done';
   select.listeners.change();
-  button(header, 'Move').listeners.click();
+  cardOptions().open = true;
+  button(cardOptions(), 'Move').listeners.click();
   assert.match(panel.children[0].textContent, /Mark step 3, step 4 done\?/);
   assert.equal(posts().length, 0);
   stepError = 'T-1.S4';
@@ -290,14 +295,18 @@ for (const state of ['running', 'stalled', 'failed']) {
   await refreshBoard();
   await drop(1);
   assert.equal(document.activeElement, get('decision-text'));
+  assert.equal(get('decision-fold').open, true);
   assert.equal(get('decision-step').value, 'T-1.S2');
   assert.equal(posts().length, 0);
   const select = get('move-card');
   assert.deepEqual(select.children.map((option) => option.attrs.value), ['', 'in_progress']);
   select.value = 'in_progress';
   select.listeners.change();
-  button(header, 'Move').listeners.click();
+  cardOptions().open = true;
+  get('decision-fold').open = false;
+  button(cardOptions(), 'Move').listeners.click();
   assert.equal(document.activeElement, get('decision-text'));
+  assert.equal(get('decision-fold').open, true);
   assert.equal(posts().length, 0);
   closeDetail();
 
@@ -311,7 +320,7 @@ for (const state of ['running', 'stalled', 'failed']) {
   setup('done', ['done'], [step(1, 'user', { done: { by: 'user' } })]);
   await refreshBoard();
   await source().listeners.click();
-  assert.equal(button(header, 'Move'), undefined);
+  assert.equal(button(cardOptions(), 'Move'), undefined);
 })().catch((error) => { console.error(error); process.exitCode = 1; });
 """)
 

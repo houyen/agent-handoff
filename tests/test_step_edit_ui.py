@@ -15,7 +15,7 @@ class StepEditUiTest(unittest.TestCase):
             + extract("function eventId()", "async function api(")
             + extract("function syncSelectTitle(", "$('repo').addEventListener")
             + extract("function reasonStatus(", "async function openDetail")
-            + extract("function renderDetail", "function renderStalled")
+            + extract("function drawerDisclosure", "function renderStalled")
             + extract("function targetUnavailable(item)", "function renderComments(")
         )
         prelude = r"""
@@ -189,15 +189,17 @@ for (const [capabilities, expected] of [
   }
 
   renderDetail(dataFor(), { available: true });
-  const header = $('detail-meta');
-  click(header, 'Rename');
-  assert.equal(input(header).value, 'Original');
-  click(header, 'Cancel');
-  assert.equal(input(header), undefined);
+  const options = find($('detail-content'), (node) => node.attrs?.id === 'card-options');
+  assert.equal(options.open, false);
+  options.open = true;
+  click(options, 'Rename');
+  assert.equal(input(options).value, 'Original');
+  click(options, 'Cancel');
+  assert.equal(input(options), undefined);
   assert.equal(calls.length, 2);
-  click(header, 'Rename');
-  input(header).value = '  Revised title  ';
-  await submit(header);
+  click(options, 'Rename');
+  input(options).value = '  Revised title  ';
+  await submit(options);
   assertPost('rename', { title: 'Revised title' });
   assert.deepEqual(reloads, ['T-1', 'board', 'T-1', 'board', 'T-1', 'board']);
   assert.equal(messages.length, 3);

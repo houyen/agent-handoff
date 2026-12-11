@@ -58,11 +58,13 @@ const drafts = new Map();
 const selections = new Map(); // Decision form choices per card, preserved when the card is refreshed.
 const pending = new Map();
 const columns = [
-  ['ready', 'Ready', 'waiting'],
-  ['in_progress', 'In progress', 'running'],
   ['needs_user', 'Needs you', 'attention'],
+  ['in_progress', 'In progress', 'running'],
+  ['ready', 'Ready', 'waiting'],
   ['done', 'Done', 'done'],
 ];
+const expandedColumns = new Set();
+const hiddenCardToggles = new Map();
 const statusIcons = { waiting: '○', running: '▶', attention: '◆', done: '✓', failed: '×', stalled: 'Ⅱ' };
 const liveTimers = new Map();
 const live = (message, { persistent = false } = {}) => {
@@ -144,6 +146,16 @@ $('repo').addEventListener('change', (event) => { filters.repo = event.target.va
 $('all').addEventListener('click', () => setNeedsFilter(false));
 $('needs').addEventListener('click', () => setNeedsFilter(true));
 $('search').addEventListener('input', (event) => { filters.q = event.target.value; saveFilters(); refreshBoard(); });
+$('clear-filters').addEventListener('click', () => {
+  filters.repo = $('repo').value = '';
+  filters.q = $('search').value = '';
+  filters.needs = false;
+  syncSelectTitle($('repo'));
+  syncNeedsFilter();
+  saveFilters();
+  $('board').focus({ preventScroll: true });
+  return refreshBoard();
+});
 document.addEventListener('keydown', (event) => {
   if (event.key !== '/' || event.defaultPrevented || event.ctrlKey || event.metaKey ||
       event.altKey || event.isComposing || $('board-controls').hidden || $('detail').open || $('sessions').open || $('quota').open || $('new-card').open) return;
@@ -151,6 +163,29 @@ document.addEventListener('keydown', (event) => {
   event.preventDefault();
   $('search').focus();
 });
+function columnContents(key, cards, nowMs, searching) {
+  if (searching || !['ready', 'done'].includes(key)) return { recent: cards };
+  // The board returns cards in descending update order.
+  const recent = key === 'done' ? cards.slice(0, 5)
+    : cards.filter((card) => Date.parse(card.updated_at) >= nowMs - 3 * 86400000);
+  const hiddenCount = cards.length - recent.length;
+  if (!hiddenCount) return { recent };
+  const expanded = expandedColumns.has(key);
+  const id = `expand-${key}`;
+  const toggle = h('button', { id, type: 'button', className: 'secondary column-toggle',
+    'aria-expanded': String(expanded), 'aria-controls': `older-${key}`,
+    text: expanded ? 'Show fewer' : key === 'done' ? `Show all (${cards.length})` : `Older (${hiddenCount})`,
+    onclick: () => {
+      toggle.focus({ preventScroll: true });
+      if (expanded) expandedColumns.delete(key);
+      else expandedColumns.add(key);
+      return refreshBoard();
+    } });
+  const visible = new Set(recent);
+  const older = cards.filter((card) => !visible.has(card));
+  if (!expanded) for (const card of older) hiddenCardToggles.set(card.task_id, id);
+  return { recent, toggle, older: expanded ? older : [] };
+}
 async function refreshBoard() {
   if (signedOut || document.visibilityState !== 'visible') return;
   if (deferBoardDuringDrag()) return;
@@ -170,6 +205,7 @@ async function refreshBoard() {
     const totals = noMatches ? unfiltered.counts : data.counts;
     const emptyBoard = Object.values(totals).every((count) => count === 0);
     const nowMs = Date.now();
+    const searching = Boolean(query.get('q')?.trim());
     const active = document.activeElement;
     const focusedCard = active?.dataset?.taskId;
     const scrollX = window.scrollX, scrollY = window.scrollY;
@@ -177,19 +213,32 @@ async function refreshBoard() {
     repo.replaceChildren(h('option', { value: '', text: 'All repos' }), ...data.repos.map((item) => h('option', { value: item.repo_id, text: item.display_name })));
     repo.value = filters.repo;
     syncSelectTitle(repo);
+    const activeFilters = [
+      filters.repo && (repo.title || filters.repo),
+      filters.needs && 'Needs me',
+      filters.q && `“${filters.q}”`,
+    ].filter(Boolean);
+    const filteredEmpty = activeFilters.length > 0 && noMatches && !emptyBoard;
+    $('filter-notice').hidden = activeFilters.length === 0;
+    $('no-filter-matches').hidden = !filteredEmpty;
+    const filterText = activeFilters.length ? `Filters: ${activeFilters.join(' · ')}` : '';
+    if ($('active-filters').textContent !== filterText) $('active-filters').textContent = filterText;
     $('needs-count').textContent = data.counts.needs_user;
     document.title = data.counts.needs_user > 0 ? `(${data.counts.needs_user}) agent-handoff` : 'agent-handoff';
-    const nodes = columns.map(([key, title, tone]) => {
+    hiddenCardToggles.clear();
+    const nodes = filteredEmpty || emptyBoard ? [] : columns.map(([key, title, tone]) => {
       const cards = data.columns[key] || [];
+      const { recent, toggle, older } = columnContents(key, cards, nowMs, searching);
       const heading = h('h2', { className: 'column-heading' },
         h('span', { className: 'column-dot', 'aria-hidden': 'true' }), title,
         h('span', { className: 'count', text: String(data.counts[key]) }));
       return h('section', { className: `column tone-${tone}`, 'aria-label': title, ...columnDropHandlers(key) }, heading,
         dropNote?.column === key ? dropNote.node : null,
-        cards.length ? cards.map((card) => cardButton(card, key, nowMs)) : h('p', { className: 'empty', text: 'Nothing here' }));
+        cards.length ? recent.map((card) => cardButton(card, key, nowMs)) : h('p', { className: 'empty', text: 'Nothing here' }),
+        toggle, older ? h('div', { id: `older-${key}`, className: 'column-older', hidden: !older.length },
+          older.map((card) => cardButton(card, key, nowMs))) : null);
     });
     const board = $('board');
-    const scrollLeft = board.scrollLeft;
     board.classList.toggle('board-empty', emptyBoard);
     board.replaceChildren(...(emptyBoard
       ? [h('div', { className: 'board-empty-message' },
@@ -197,8 +246,8 @@ async function refreshBoard() {
           'aria-haspopup': 'dialog', 'aria-controls': 'new-card', onclick: (event) => openNewCard(event) }),
         h('p', { className: 'empty', text: 'No cards yet. Click New card to create one. Or open Sessions to make a card from a terminal.' }))]
       : nodes));
-    board.scrollLeft = scrollLeft;
-    if (focusedCard) findCard(focusedCard)?.focus({ preventScroll: true });
+    if (focusedCard) focusBoardCard(focusedCard);
+    if (active?.id?.startsWith('expand-')) ($(active.id) || board).focus({ preventScroll: true });
     if (active?.id === 'new-card-empty') $(emptyBoard ? 'new-card-empty' : 'new-card-open').focus({ preventScroll: true });
     window.scrollTo(scrollX, scrollY);
     await refreshOpenDetail(boardEntry(unfiltered, currentId));
@@ -321,7 +370,7 @@ function columnDropHandlers(column) {
   };
 }
 
-function mountCardMove(data, { nextActionInfo, progress, chooseStep }, drawer) {
+function mountCardMove(data, { nextActionInfo, progress, chooseStep, cardOptions }, drawer) {
   const { task } = data;
   const run = (action) => {
     if (action === 'send') {
@@ -349,9 +398,12 @@ function mountCardMove(data, { nextActionInfo, progress, chooseStep }, drawer) {
       onchange: () => { move.disabled = !allowed.has(select.value); } },
       h('option', { value: '', text: 'Move to...' }),
       [...allowed].map(([value, { title }]) => h('option', { value, text: title })));
-    const move = h('button', { type: 'button', className: 'secondary', disabled: true, text: 'Move',
+    const move = h('button', { id: 'move-card-submit', type: 'button', className: 'secondary', text: 'Move',
       onclick: () => run(allowed.get(select.value)?.action) });
-    $('detail-meta').append(h('div', { className: 'move-card-control' }, select, move));
+    if (allowed.has(drawer.moveSelect?.value)) select.value = drawer.moveSelect.value;
+    move.disabled = !allowed.has(select.value);
+    drawer.moveSelect = select;
+    cardOptions.append(h('div', { className: 'move-card-control' }, select, move));
   }
   const action = drawer.moveAction;
   drawer.moveAction = null;
@@ -386,7 +438,11 @@ function showFinishMove(taskId, progress, drawer) {
       drawer.movePanel = null;
       drawer.editors.delete(panel);
       panel.remove();
-      if (drawer === drawerRefresh) ($('move-card') || $('decision-jump')).focus({ preventScroll: true });
+      if (drawer === drawerRefresh) {
+        const move = $('move-card');
+        if (move) focusDrawerField('move-card');
+        else $('card-options-summary').focus({ preventScroll: true });
+      }
     };
     const cancel = h('button', { type: 'button', className: 'secondary', text: 'Cancel', onclick: async () => {
       dismiss();
@@ -421,6 +477,10 @@ function showFinishMove(taskId, progress, drawer) {
 // End Kanban drag and drop
 
 function findCard(id) { return [...$('board').querySelectorAll('button[data-task-id]')].find((button) => button.dataset.taskId === id); }
+function focusBoardCard(id) {
+  const toggle = hiddenCardToggles.get(id);
+  (findCard(id) || (toggle && $(toggle)) || $('board')).focus({ preventScroll: true });
+}
 function reasonStatus(reason) {
   if (/usage limit/i.test(reason)) return ['stalled', 'Usage limit'];
   if (/sign in/i.test(reason)) return ['stalled', 'Sign-in required'];
@@ -429,6 +489,7 @@ function reasonStatus(reason) {
   if (/agent escalation/i.test(reason)) return ['attention', 'Escalation'];
   if (/: failed$|: cancelled$/i.test(reason)) return ['failed', /failed$/i.test(reason) ? 'Attempt failed' : 'Attempt cancelled'];
   if (/: a decision is needed$/i.test(reason)) return ['attention', 'Decision needed'];
+  if (/^verdict(?::| has no per-criterion lines$)/i.test(reason)) return ['attention', 'Verdict review'];
   return ['attention', ''];
 }
 function taskStatus(state, reasons = [], activeLabel) {
@@ -547,9 +608,13 @@ async function refreshOpenDetail(card) {
 // End Open drawer refresh
 
 async function openDetail(id, title, returnFocus = null, moveAction = null) {
+  if (currentId && currentId !== id) findCard(currentId)?.setAttribute('aria-expanded', 'false');
   openerId = returnFocus || id;
   currentId = id;
-  drawerRefresh = { id, fingerprint: null, due: false, loading: false, requests: 0, editors: new Set(), moveAction };
+  drawerRefresh = {
+    id, fingerprint: null, due: false, loading: false, requests: 0, editors: new Set(), moveAction,
+    review: { entries: new Map() }, folds: new Map(), addStep: {}, rename: {}, replies: new Map(), comment: {},
+  };
   if (!returnFocus) findCard(id)?.setAttribute('aria-expanded', 'true');
   $('detail-title').textContent = title;
   $('detail-title').title = title;
@@ -562,10 +627,11 @@ async function openDetail(id, title, returnFocus = null, moveAction = null) {
     h('span', { className: 'skeleton-line', 'aria-hidden': 'true' }),
     h('span', { className: 'skeleton-line', 'aria-hidden': 'true' })));
   $('detail-content').scrollTop = 0;
-  $('detail').showModal();
+  if ($('detail').open) $('detail-close').focus();
+  else $('detail').showModal();
   await loadDetail(id);
 }
-async function loadDetail(id, banner = '', background = null) {
+async function loadDetail(id, banner = '', background = null, afterAcceptance = false) {
   if (!id || currentId !== id) return;
   const sequence = ++detailSequence;
   const drawer = drawerRefresh;
@@ -573,6 +639,13 @@ async function loadDetail(id, banner = '', background = null) {
   try {
     const [data, targetData] = await Promise.all([api(`/api/tasks/${encodeURIComponent(id)}`), api('/api/targets')]);
     if (currentId !== id || sequence !== detailSequence) return;
+    if (drawer && afterAcceptance && !reviewVerdicts(data).length) {
+      const query = new URLSearchParams();
+      if (filters.repo) query.set('repo', filters.repo);
+      const board = await api(`/api/board?${query}`).catch(() => null);
+      if (currentId !== id || sequence !== detailSequence) return;
+      drawer.review.next = board?.columns.needs_user?.find((card) => card.task_id !== id);
+    }
     if (drawer) drawer.loading = false;
     if (background && drawerBusy(background)) {
       background.due = true;
@@ -584,8 +657,7 @@ async function loadDetail(id, banner = '', background = null) {
       step.intent?.attempts?.at(-1)?.checks?.some((check) => check.status === 'pending'))) drawer.due = true;
     drawer?.editors.clear();
     if (drawer) drawer.movePanel = null;
-    const rendered = renderDetail(data, targetData, banner, activeSteps);
-    if (drawer && rendered) mountCardMove(data, rendered, drawer);
+    renderDetail(data, targetData, banner, activeSteps, drawer?.review, drawer);
   } catch {
     if (currentId !== id || sequence !== detailSequence) return;
     if (background) {
@@ -607,8 +679,9 @@ function closeDetail() {
   $('detail').close();
   const card = typeof openerId === 'string' ? findCard(openerId) : null;
   card?.setAttribute('aria-expanded', 'false');
-  const returnFocus = typeof openerId === 'string' ? card : openerId;
-  (returnFocus || $('board')).focus({ preventScroll: true });
+  if (card) card.focus({ preventScroll: true });
+  else if (typeof openerId === 'string') focusBoardCard(openerId);
+  else (openerId || $('board')).focus({ preventScroll: true });
 }
 $('detail-close').addEventListener('click', closeDetail);
 $('detail').addEventListener('cancel', (event) => { event.preventDefault(); closeDetail(); });
@@ -626,10 +699,21 @@ $('detail').addEventListener('click', (event) => {
   backdropPress = false;
 });
 $('decision-jump').addEventListener('click', () => {
-  $('decision').scrollIntoView({ block: 'start' });
-  $('decision-text').focus({ preventScroll: true });
+  focusDrawerField('decision-text', 'decision');
 });
-function renderDetail(data, targetData, banner, activeSteps = liveSteps(data)) {
+function drawerDisclosure(folds, id, title, content, keepOpen = () => false) {
+  const disclosure = h('details', { id, className: 'drawer-disclosure' },
+    h('summary', { id: `${id}-summary`, text: title, onclick: (event) => {
+      if (disclosure.open && keepOpen()) event.preventDefault();
+    } }), content);
+  disclosure.open = Boolean(keepOpen() || folds?.get(id)?.open);
+  // Keep unsent text and validation messages visible when a disclosure is toggled.
+  disclosure.addEventListener('toggle', () => { if (!disclosure.open && keepOpen()) disclosure.open = true; });
+  folds?.set(id, disclosure);
+  return disclosure;
+}
+
+function renderDetail(data, targetData, banner, activeSteps = liveSteps(data), reviewState = { entries: new Map() }, drawer) {
   const { task, steps, artifacts, comments } = data;
   const panel = $('detail-content');
   const active = document.activeElement;
@@ -639,18 +723,28 @@ function renderDetail(data, targetData, banner, activeSteps = liveSteps(data)) {
     statusLabel(taskStatus(task.status, task.reasons), 'status-badge'));
   const repo = repoChip(task.repo_name);
   if (repo) $('detail-meta').append(repo);
-  $('detail-meta').append(renderRename(task));
-  const attention = task.reasons?.length ? h('section', { className: 'attention-summary' },
-    h('h3', {}, statusIcon('attention'), 'Needs your attention'), reasonList(task.reasons)) : null;
+  const verdicts = reviewVerdicts(data);
+  const verdictReasons = new Set(verdicts.map((artifact) => artifact.verdict_reason));
+  const otherReasons = (task.reasons || []).filter((reason) => !verdictReasons.has(reason));
+  const attention = otherReasons.length ? h('section', { className: 'attention-summary' },
+    h('h3', {}, statusIcon('attention'), 'Needs your attention'), reasonList(otherReasons)) : null;
   let selectStep;
-  const decision = renderDecision(data, targetData, (select) => { selectStep = select; }, activeSteps);
+  let hasDecisionDraft = () => false;
+  const decision = renderDecision(data, targetData, (select, hasDraft) => {
+    selectStep = select;
+    hasDecisionDraft = hasDraft || hasDecisionDraft;
+  }, activeSteps);
   const chooseStep = (stepId) => {
     selectStep(stepId);
     focusDrawerField('decision-text', 'decision');
   };
   const progress = activeSteps.map(stepProgress);
   const nextActionInfo = nextAction(data, progress);
-  const next = renderNextAction(nextActionInfo, activeSteps, chooseStep);
+  const next = !verdicts.length || otherReasons.length ? renderNextAction(nextActionInfo, activeSteps, chooseStep) : null;
+  const review = verdicts.length ? renderReviewBlock(verdicts, activeSteps, chooseStep, reviewState) : null;
+  const nextCard = !review && reviewState.next;
+  const nextReview = nextCard ? h('button', { id: 'next-review-card', type: 'button', className: 'secondary',
+    text: `Next card to review: ${nextCard.task_id}`, onclick: () => openDetail(nextCard.task_id, nextCard.title) }) : null;
   const progressById = new Map(progress.map((item) => [item.step.step_id, item]));
   const due = progress.find(({ done }) => !done);
   const { resultsByStep, unlinked } = stepResults(activeSteps, artifacts);
@@ -665,46 +759,62 @@ function renderDetail(data, targetData, banner, activeSteps = liveSteps(data)) {
       const fold = done && attempt?.state === 'succeeded' && !attempt.messages?.length
         && !attempt.stalled && attempt.primary_action !== 'reconcile';
       return renderStep(step, label ? () => chooseStep(step.step_id) : null, label,
-        resultsByStep.get(step.step_id), fold ? openSteps : null, data);
+        resultsByStep.get(step.step_id), fold ? openSteps : null, data, drawer?.replies);
     })) : h('p', { className: 'empty', text: 'No steps yet' }),
-    renderAddStep(task.task_id, data.checks));
+    drawerDisclosure(drawer?.folds, 'add-step', 'Add step', renderAddStep(task.task_id, data.checks, drawer?.addStep),
+      () => !activeSteps.length || drawer?.addStep.hasDraft?.()));
   const historyGroups = steps.filter((step) => step.intent?.attempts?.length).map((step) =>
     h('div', { className: 'history-group' }, h('h4', { text: step.title }),
       step.intent.attempts.map((attempt) => h('p', { className: 'history-row' },
         h('span', { className: 'meta', text: `Attempt ${attempt.number} · ${attempt.attempt_id}` }),
         statusLabel(attemptStatus(attempt), 'status-badge')))));
-  const history = h('section', {}, h('h3', { text: 'Attempt history' }),
+  const history = drawerDisclosure(drawer?.folds, 'attempt-history', 'Attempt history',
     historyGroups.length ? historyGroups : h('p', { className: 'empty', text: 'No attempts yet' }));
   const artifactSection = h('section', {}, h('h3', { text: 'Artifacts' }),
     unlinked.length ? unlinked.map((artifact) => renderArtifact(artifact, data)) : h('p', { className: 'empty', text: 'No artifacts yet' }));
-  const commentSection = renderComments(task.task_id, comments);
+  const comment = drawerDisclosure(drawer?.folds, 'comment', 'Comment', renderComments(task.task_id, comments, drawer?.comment),
+    () => Boolean(drawer?.comment.input?.value));
+  const cardOptions = drawerDisclosure(drawer?.folds, 'card-options', 'Card options', renderRename(task, drawer?.rename),
+    () => Boolean(drawer?.rename.input));
+  const decisionFold = drawerDisclosure(drawer?.folds, 'decision-fold', 'Decision', decision, hasDecisionDraft);
   const restoreFocus = panel.contains(active);
-  panel.replaceChildren(...[next, banner ? h('p', { className: 'alert', role: 'alert', text: banner }) : null,
-    attention, stepSection, decision, artifactSection, commentSection, history].filter(Boolean));
-  $('decision-jump').hidden = false;
-  if (restoreFocus || (active === document.body && $('detail').open)) {
+  panel.replaceChildren(...[review, nextReview, next, banner ? h('p', { className: 'alert', role: 'alert', text: banner }) : null,
+    attention, stepSection, decisionFold, artifactSection, comment, cardOptions, history].filter(Boolean));
+  const decisionJump = $('decision-jump');
+  decisionJump.hidden = false;
+  const moveAction = drawer?.moveAction;
+  if (drawer) mountCardMove(data, { nextActionInfo, progress, chooseStep, cardOptions }, drawer);
+  if (!moveAction && (restoreFocus || (active === document.body && $('detail').open))) {
     const replacement = active.id && $(active.id);
-    (replacement && !replacement.disabled ? replacement : $('decision-jump')).focus({ preventScroll: true });
+    if (replacement && !replacement.disabled && !replacement.hidden) replacement.focus({ preventScroll: true });
+    else if (active.id?.startsWith('move-card')) $('card-options-summary').focus({ preventScroll: true });
+    else if (nextReview) nextReview.focus();
+    else decisionJump.focus({ preventScroll: true });
   }
-  return { nextActionInfo, progress, chooseStep };
 }
 
-function renderRename(task) {
+function renderRename(task, state = {}) {
   const container = h('div', { className: 'drawer-rename' });
-  const rename = h('button', { type: 'button', className: 'secondary', text: 'Rename', onclick: () => {
-    const title = h('input', { type: 'text', value: task.title, required: true });
+  const showEditor = (value, focus) => {
+    const title = h('input', { id: 'rename-card-title', type: 'text', value, required: true });
+    state.input = title;
     const { form } = drawerMutationForm([h('label', { className: 'field' }, 'Card title', title)],
       () => {
         const value = title.value.trim();
         if (value && value !== task.title) {
-          return postDrawerChange(task.task_id, 'rename', { title: value }, 'Card renamed');
+          return postDrawerChange(task.task_id, 'rename', { title: value }, 'Card renamed', () => {
+            state.input = null;
+          });
         }
       },
-      () => { container.replaceChildren(rename); rename.focus(); });
+      () => { state.input = null; container.replaceChildren(rename); rename.focus(); });
     container.replaceChildren(form);
-    title.focus();
-  } });
-  container.append(rename);
+    if (focus) title.focus();
+  };
+  const rename = h('button', { id: 'rename-card', type: 'button', className: 'secondary', text: 'Rename',
+    onclick: () => showEditor(task.title, true) });
+  if (state.input) showEditor(state.input.value, false);
+  else container.append(rename);
   return container;
 }
 // Next action derivation
@@ -726,13 +836,6 @@ function failedAttempt(attempt) {
 function nextAction(data, steps = liveSteps(data).map(stepProgress)) {
   const result = (text, kind = null, step = null, messageId = null) =>
     ({ text, kind, stepId: step?.step_id ?? null, messageId });
-  const reasons = data.task?.reasons || [];
-  const verdicts = data.artifacts?.filter((artifact) =>
-    artifact.kind === 'verdict' && !artifact.accepted && reasons.includes(artifact.verdict_reason)) || [];
-  if (verdicts.length && reasons.every((reason) => verdicts.some((artifact) => artifact.verdict_reason === reason))) {
-    const artifact = verdicts[0];
-    return { ...result(`Verdict ${artifact.name} needs your review`, 'review'), artifactId: artifact.artifact_id };
-  }
   if (!steps.length) return result('Add a step to start', 'add');
   const asking = steps.find(({ message }) => message);
   if (asking) return result(`Step ${asking.step.position}: the agent is asking you`, 'answer', asking.step, asking.message.message_id);
@@ -784,14 +887,17 @@ function stepResults(steps, artifacts) {
 
 // Drawer action shortcuts
 function focusDrawerField(fieldId, sectionId = fieldId) {
+  const field = $(fieldId);
+  for (let fold = field?.closest?.('details'); fold; fold = fold.parentElement?.closest('details')) {
+    fold.open = true;
+  }
   $(sectionId)?.scrollIntoView({ block: 'start' });
-  $(fieldId)?.focus({ preventScroll: true });
+  field?.focus({ preventScroll: true });
 }
 
 function renderNextAction(action, steps, chooseStep) {
   const labels = {
     answer: 'Answer', show: 'Show', retry: 'Send again', done: 'Mark done', add: 'Add step',
-    review: 'Review',
     send: `Send step ${steps.find((step) => step.step_id === action.stepId)?.position}`,
   };
   const handlers = {
@@ -806,12 +912,61 @@ function renderNextAction(action, steps, chooseStep) {
     done: () => completeUserStep(action.stepId, $(`mark-done-${action.stepId}`)),
     send: () => chooseStep(action.stepId),
     add: () => focusDrawerField('add-step-title'),
-    review: () => focusDrawerField(`accept-verdict-${action.artifactId}`, `artifact-${action.artifactId}`),
   };
   const button = action.kind ? h('button', { id: 'drawer-next-action', type: 'button', className: 'secondary',
     text: labels[action.kind], onclick: handlers[action.kind] }) : null;
   return h('div', { className: 'drawer-next' }, h('div', {},
     h('span', { className: 'drawer-next-label', text: 'Next' }), h('p', { text: action.text })), button);
+}
+
+function reviewVerdicts(data) {
+  return (data.artifacts || []).filter((artifact) =>
+    artifact.kind === 'verdict' && !artifact.accepted && artifact.verdict_reason);
+}
+
+function renderReviewBlock(verdicts, steps, chooseStep, state) {
+  const implementer = steps.filter((step) => step.role === 'implementer').at(-1);
+  return h('section', { className: 'attention-summary verdict-review' },
+    h('h3', {}, statusIcon('attention'), 'Review verdicts'),
+    verdicts.map((artifact) => {
+      const id = artifact.artifact_id;
+      const base = `/api/artifacts/${encodeURIComponent(id)}/versions/${encodeURIComponent(artifact.latest_version)}`;
+      let entry = state.entries.get(id);
+      if (entry?.base !== base) {
+        entry = { base, note: entry?.note || '' };
+        state.entries.set(id, entry);
+        entry.request = api(`${base}/preview`, { quiet: true })
+          .then((data) => { entry.preview = data; }, (error) => {
+            entry.error = error?.message || 'Could not load preview.';
+          });
+      }
+      const status = h('p', { className: 'note', role: 'status', text: 'Loading preview…' });
+      const content = h('div');
+      const accept = h('button', { id: `review-accept-${id}`, type: 'submit', text: 'Accept', disabled: true });
+      const download = artifact.actions.includes('download') ? artifactDownload(artifact, base, true) : null;
+      const showPreview = () => {
+        if (entry.error) {
+          status.textContent = entry.error;
+          if (download) download.hidden = false;
+        } else {
+          renderTextPreview(entry.preview, status, content);
+          accept.disabled = false;
+        }
+      };
+      if (entry.preview || entry.error) showPreview();
+      else entry.request.then(showPreview);
+      const note = h('textarea', { id: `review-note-${id}`, rows: 2, value: entry.note,
+        'aria-label': `Optional note for ${artifact.name}`, placeholder: 'Optional note',
+        oninput: () => { entry.note = note.value; } });
+      const sendBack = implementer ? h('button', { id: `review-send-back-${id}`, type: 'button', className: 'secondary',
+        text: 'Send back', onclick: () => chooseStep(implementer.step_id) }) : null;
+      return h('div', { id: `review-${id}`, className: 'review-verdict' },
+        h('h4', { text: artifact.name }), h('p', { text: artifact.verdict_reason }), status, content,
+        h('form', { className: 'verdict-accept-form', onsubmit: (event) => {
+          event.preventDefault();
+          return acceptVerdict(base, note, accept);
+        } }, note, h('div', { className: 'actions' }, accept, sendBack, download)));
+    }));
 }
 
 function renderStepSendLabel(step, due) {
@@ -826,7 +981,7 @@ function renderStepSendLabel(step, due) {
 // End Drawer action shortcuts
 
 function nullNode() { return document.createTextNode(''); }
-function renderStep(step, chooseStep, sendLabel, results = [], openSteps = null, cardData) {
+function renderStep(step, chooseStep, sendLabel, results = [], openSteps = null, cardData, replies) {
   const id = `step-${step.step_id}`;
   const number = h('span', { className: 'step-number', text: `${step.position}.` });
   if (step.voided_at) {
@@ -895,7 +1050,7 @@ function renderStep(step, chooseStep, sendLabel, results = [], openSteps = null,
       children.push(h('p', { text: 'Check the target before sending again' }), h('label', { className: 'checkbox' }, check, 'I understand it may be sent twice'), send);
     }
     if (latest.stalled) children.push(renderStalled(latest));
-    if (latest.messages?.length) children.push(renderMessages(latest));
+    if (latest.messages?.length) children.push(renderMessages(latest, replies));
     const agent = latest.target?.expect?.agent;
     const choice = modelChoiceText(latest);
     if (agent || choice) children.push(h('div', { className: 'step-meta' },
@@ -1036,7 +1191,7 @@ function drawerMutationForm(fields, submit, close, confirm = false) {
   return { form, cancel };
 }
 
-async function postDrawerChange(taskId, path, payload, message) {
+async function postDrawerChange(taskId, path, payload, message, saved) {
   const url = `/api/tasks/${encodeURIComponent(taskId)}/${path}`;
   try {
     await api(url, { method: 'POST', quiet: true, body: JSON.stringify({ ...payload, event_id: actionId(url, payload) }) });
@@ -1045,6 +1200,7 @@ async function postDrawerChange(taskId, path, payload, message) {
     return;
   }
   pending.delete(url);
+  saved?.();
   live(message);
   await loadDetail(taskId);
   refreshBoard();
@@ -1256,7 +1412,7 @@ async function updateAttemptControl(attemptId, action, button, message) {
 // End Round 3 attempt controls and check output
 
 // Mailbox messages
-function renderMessages(attempt) {
+function renderMessages(attempt, replies = new Map()) {
   const items = (attempt.messages || []).map((msg) => {
     const isEscalation = msg.type === 'escalation';
     const label = isEscalation ? 'Escalation' : 'Question';
@@ -1264,16 +1420,20 @@ function renderMessages(attempt) {
       id: `reply-${msg.message_id}`,
       className: 'message-reply-input',
       rows: 3,
+      value: replies.get(msg.message_id) || '',
       placeholder: isEscalation ? 'Reply to resume or guide the agent…' : 'Write your answer to the agent…',
     });
     const send = h('button', {
       type: 'button',
       className: 'primary',
       text: 'Send reply',
-      disabled: true,
-      onclick: () => replyToMessage(attempt.attempt_id, msg.message_id, textarea, send),
+      disabled: !textarea.value.trim(),
+      onclick: () => replyToMessage(attempt.attempt_id, msg.message_id, textarea, send, replies),
     });
-    textarea.addEventListener('input', () => { send.disabled = !textarea.value.trim(); });
+    textarea.addEventListener('input', () => {
+      replies.set(msg.message_id, textarea.value);
+      send.disabled = !textarea.value.trim();
+    });
     return h('div', { className: `message-card message-${isEscalation ? 'escalation' : 'question'}` },
       h('div', { className: 'message-header' },
         h('span', { className: 'badge message-badge', text: label }),
@@ -1286,7 +1446,7 @@ function renderMessages(attempt) {
   });
   return h('div', { className: 'alert mailbox-messages', role: 'region', 'aria-label': 'Agent messages' }, items);
 }
-async function replyToMessage(attemptId, messageId, textarea, button) {
+async function replyToMessage(attemptId, messageId, textarea, button, replies) {
   const body = textarea.value.trim();
   if (!body || button.disabled) return;
   const taskId = currentId;
@@ -1299,6 +1459,7 @@ async function replyToMessage(attemptId, messageId, textarea, button) {
       body: JSON.stringify({ ...payload, event_id: actionId(key, payload) }),
     });
     pending.delete(key);
+    replies?.delete(messageId);
     live('Reply sent');
     if (currentId === taskId) await loadDetail(taskId);
     refreshBoard();
@@ -1338,14 +1499,7 @@ function renderArtifact(artifact, cardData) {
   } }));
   else if (artifact.actions.includes('open_text')) actions.append(textPreviewButton(artifactId, base, preview));
   const acceptance = artifact.kind === 'verdict' ? renderVerdictAcceptance(artifact, base, actions) : null;
-  if (artifact.actions.includes('download')) actions.append(h('button', { type: 'button', text: 'Download', onclick: async () => {
-    try {
-      const blob = await api(`${base}/content`, { download: true });
-      const url = URL.createObjectURL(blob);
-      const link = h('a', { href: url, download: artifact.name });
-      document.body.append(link); link.click(); link.remove(); setTimeout(() => URL.revokeObjectURL(url), 1000);
-    } catch { /* The request reports its own error. */ }
-  } }));
+  if (artifact.actions.includes('download')) actions.append(artifactDownload(artifact, base));
   if (artifact.actions.includes('view_cells')) actions.append(h('button', { type: 'button', text: 'View cells', onclick: () => live('Cell viewing is not available in this interface.') }));
   if (canApplyArtifact(artifact, cardData)) actions.append(applyArtifactButton(base));
   result.append(actions);
@@ -1374,22 +1528,7 @@ function renderVerdictAcceptance(artifact, base, actions) {
       } });
       slot.replaceChildren(h('form', { className: 'verdict-accept-form', onsubmit: async (event) => {
         event.preventDefault();
-        if (accept.disabled) return;
-        const taskId = currentId;
-        const payload = { note: note.value.trim() };
-        const key = `accept:${base}`;
-        accept.disabled = cancel.disabled = true;
-        try {
-          await api(`${base}/accept`, {
-            method: 'POST', body: JSON.stringify({ ...payload, event_id: actionId(key, payload) }),
-          });
-          pending.delete(key);
-          live('Verdict accepted');
-          if (currentId === taskId) await loadDetail(taskId);
-          refreshBoard();
-        } catch {
-          accept.disabled = cancel.disabled = false;
-        }
+        await acceptVerdict(base, note, accept, cancel);
       } }, note, h('div', { className: 'actions' }, accept, cancel)));
       button.hidden = true;
       slot.hidden = false;
@@ -1398,13 +1537,49 @@ function renderVerdictAcceptance(artifact, base, actions) {
   actions.append(button);
   return slot;
 }
+
+const acceptingVerdicts = new Set();
+async function acceptVerdict(base, note, accept, cancel = null) {
+  if (accept.disabled || acceptingVerdicts.has(base)) return;
+  const taskId = currentId;
+  const payload = { note: note.value.trim() };
+  const key = `accept:${base}`;
+  acceptingVerdicts.add(base);
+  accept.disabled = true;
+  if (cancel) cancel.disabled = true;
+  try {
+    await api(`${base}/accept`, {
+      method: 'POST', body: JSON.stringify({ ...payload, event_id: actionId(key, payload) }),
+    });
+    pending.delete(key);
+    live('Verdict accepted');
+    if (currentId === taskId) await loadDetail(taskId, '', null, true);
+    refreshBoard();
+  } catch {
+    accept.disabled = false;
+    if (cancel) cancel.disabled = false;
+  } finally {
+    acceptingVerdicts.delete(base);
+  }
+}
+
+function artifactDownload(artifact, base, hidden = false) {
+  return h('button', { type: 'button', text: 'Download', hidden, onclick: async () => {
+    try {
+      const blob = await api(`${base}/content`, { download: true });
+      const url = URL.createObjectURL(blob);
+      const link = h('a', { href: url, download: artifact.name });
+      document.body.append(link); link.click(); link.remove(); setTimeout(() => URL.revokeObjectURL(url), 1000);
+    } catch { /* The request reports its own error. */ }
+  } });
+}
 // Apply a board diff after a newer verdict
 function artifactVersionTime(artifact) {
   return Date.parse(artifact.versions?.find((version) => version.version === artifact.latest_version)?.created_at);
 }
 function canApplyArtifact(artifact, cardData) {
   if (artifact.kind !== 'diff' || artifact.created_by !== 'board' || !cardData) return false;
-  if (cardData.task.reasons?.some((reason) => reason.includes('not pass'))) return false;
+  if (cardData.artifacts.some((item) => item.kind === 'verdict' && item.verdict_reason_count > 0)) return false;
   const diffTime = artifactVersionTime(artifact);
   return cardData.artifacts.some((item) => item.kind === 'verdict' && artifactVersionTime(item) > diffTime);
 }
@@ -1433,6 +1608,12 @@ function textPreviewSize(shownBytes, sizeBytes) {
 }
 // End text preview size
 
+function renderTextPreview(data, status, content) {
+  content.append(h('pre', { className: 'artifact-text-preview', tabindex: 0, role: 'region',
+    'aria-label': 'Artifact text', text: data.text }));
+  status.textContent = data.truncated ? textPreviewSize(data.shown_bytes, data.size_bytes) : '';
+}
+
 const openTextPreviews = new Set();
 function textPreviewButton(artifactId, base, panel) {
   const panelId = `artifact-preview-${artifactId}`;
@@ -1458,9 +1639,7 @@ function textPreviewButton(artifactId, base, panel) {
     try {
       const data = await api(`${base}/preview`, { quiet: true });
       if (currentRequest !== request) return;
-      content.append(h('pre', { className: 'artifact-text-preview', tabindex: 0, role: 'region',
-        'aria-label': 'Artifact text', text: data.text }));
-      status.textContent = data.truncated ? textPreviewSize(data.shown_bytes, data.size_bytes) : '';
+      renderTextPreview(data, status, content);
     } catch (error) {
       if (currentRequest === request) status.textContent = error?.message || 'Could not load preview.';
     }
@@ -1715,7 +1894,7 @@ function renderDecision(data, targetData, registerStepSelection = () => {}, step
   registerStepSelection((stepId) => {
     step.value = stepId;
     syncStep();
-  });
+  }, () => Boolean(textarea.value));
   target.addEventListener('change', () => {
     remember({ target: selectedTarget()?.session_ref });
     syncSelectTitle(target);
@@ -1754,7 +1933,7 @@ function renderDecision(data, targetData, registerStepSelection = () => {}, step
   };
   save.addEventListener('click', () => submit(false));
   send.addEventListener('click', () => submit(true));
-  return h('section', { id: 'decision', className: 'decision' }, h('h3', { text: 'Decision' }),
+  return h('section', { id: 'decision', className: 'decision' },
     h('div', { className: 'composer' },
       h('div', { className: 'field' }, h('label', { htmlFor: 'decision-text', text: 'Decision text' }), textarea),
       h('div', { className: 'decision-fields' },
@@ -1797,18 +1976,21 @@ function defaultInputChecked(artifact, role, hasBoardDiff) {
   if (artifact.kind === 'diff') return role === 'verifier' && (!hasBoardDiff || artifact.created_by === 'board');
   return artifact.kind === 'plan' || artifact.kind === 'research_note' || artifact.kind === 'data_file';
 }
-function renderComments(id, comments) {
-  const textarea = h('textarea', { id: 'comment-text' });
+function renderComments(id, comments, state = {}) {
+  const textarea = h('textarea', { id: 'comment-text', value: state.input?.value || '' });
+  state.input = textarea;
   const button = h('button', { type: 'button', text: 'Add comment', onclick: async () => {
-    if (!textarea.value.trim()) return;
+    if (button.disabled || !textarea.value.trim()) return;
     const payload = { body: textarea.value }, key = `comment:${id}`;
     button.disabled = true;
     try {
       await api(`/api/tasks/${encodeURIComponent(id)}/comments`, { method: 'POST', body: JSON.stringify({ ...payload, event_id: actionId(key, payload) }) });
-      pending.delete(key); live('Comment saved'); await loadDetail(id); refreshBoard();
+      pending.delete(key);
+      if (textarea.value === payload.body) textarea.value = '';
+      live('Comment saved'); await loadDetail(id); refreshBoard();
     } catch { button.disabled = false; }
   } });
-  return h('section', {}, h('h3', { text: 'Comments' }),
+  return h('section', {},
     comments.map((comment) => h('div', { className: 'comment' }, h('strong', { text: comment.author }), ' ', comment.author_kind === 'agent' ? h('span', { className: 'badge', text: 'agent' }) : null,
       h('p', { className: 'meta', text: comment.created_at }), h('p', { className: 'comment-body', text: comment.body }))),
     h('div', { className: 'field' }, h('label', { htmlFor: 'comment-text', text: 'Comment' }), textarea),
@@ -2299,7 +2481,9 @@ $('new-card').addEventListener('click', (event) => {
 // End New card drawer
 
 // Add step form
-function renderAddStep(id, checks = []) {
+function renderAddStep(id, checks = [], state = {}) {
+  const saved = state.read?.();
+  const defaultRole = stepRoles[0];
   const title = h('input', { id: 'add-step-title', required: true, 'aria-describedby': 'add-step-title-error' });
   const role = h('select', { id: 'add-step-role', 'aria-describedby': 'add-step-role-error' },
     stepRoles.map((value) =>
@@ -2312,11 +2496,31 @@ function renderAddStep(id, checks = []) {
   const criteriaError = errorMessage('add-step-acceptance-error');
   const formError = errorMessage('add-step-error');
   const titleField = [title, titleError], roleField = [role, roleError], criteriaField = [criteria, criteriaError];
+  const fields = [titleField, roleField, criteriaField];
+  const errors = [...fields.map(([, message]) => message), formError];
+  role.value = defaultRole;
+  if (saved) {
+    [title.value, role.value, criteria.value] = saved.values;
+    for (const { check, box } of checkboxes) box.checked = saved.checked.has(check.key);
+    fields.forEach(([control, message], index) => {
+      message.textContent = saved.errors[index];
+      control.setAttribute('aria-invalid', String(Boolean(message.textContent)));
+    });
+    formError.textContent = saved.errors.at(-1);
+  }
+  title.addEventListener('invalid', () => setFieldError(titleField, 'Enter a step title.'));
+  state.read = () => ({
+    values: [title.value, role.value, criteria.value],
+    checked: new Set(checkboxes.filter(({ box }) => box.checked).map(({ check }) => check.key)),
+    errors: errors.map((message) => message.textContent),
+  });
+  state.hasDraft = () => Boolean(title.value || criteria.value || role.value !== defaultRole ||
+    checkboxes.some(({ box }) => box.checked) || errors.some((message) => message.textContent));
   const button = h('button', { id: 'add-step-submit', className: 'primary', type: 'submit', text: 'Add step' });
-  return h('form', { className: 'card-form add-step-form', 'aria-labelledby': 'add-step-heading', onsubmit: async (event) => {
+  return h('form', { className: 'card-form add-step-form', 'aria-labelledby': 'add-step-summary', onsubmit: async (event) => {
     event.preventDefault();
     if (button.disabled) return;
-    for (const field of [titleField, roleField, criteriaField]) setFieldError(field, '');
+    for (const field of fields) setFieldError(field, '');
     formError.textContent = '';
     const name = title.value.trim();
     if (!name) {
@@ -2338,6 +2542,7 @@ function renderAddStep(id, checks = []) {
       await postStep(`/api/tasks/${encodeURIComponent(id)}`, key, payload);
       pending.delete(key);
       title.value = criteria.value = '';
+      role.value = defaultRole;
       for (const { box } of checkboxes) box.checked = false;
       if (currentId === id) await loadDetail(id);
       await refreshBoard();
@@ -2351,7 +2556,7 @@ function renderAddStep(id, checks = []) {
     } finally {
       button.disabled = false;
     }
-  } }, h('h4', { id: 'add-step-heading', text: 'Add step' }),
+  } },
   h('div', { className: 'field' }, h('label', { htmlFor: 'add-step-title', text: 'Title' }), title, titleError),
   h('div', { className: 'field' }, h('label', { htmlFor: 'add-step-role', text: 'Role' }), role, roleError),
   h('div', { className: 'field' }, h('label', { htmlFor: 'add-step-acceptance', text: 'Acceptance criteria, one per line' }),
@@ -2364,6 +2569,19 @@ function renderAddStep(id, checks = []) {
 // End Add step form
 
 // Quick send from the board toolbar
+function setQuickSendOpen(open) {
+  $('quick-send').hidden = !open;
+  $('quick-send-toggle').setAttribute('aria-expanded', String(open));
+  $(open && !$('quick-send-text').disabled ? 'quick-send-text' : 'quick-send-toggle').focus();
+}
+$('quick-send-toggle').addEventListener('click', () => setQuickSendOpen($('quick-send').hidden));
+$('quick-send-toggle').addEventListener('keydown', onQuickSendEscape);
+$('quick-send').addEventListener('keydown', onQuickSendEscape);
+function onQuickSendEscape(event) {
+  if (event.key !== 'Escape' || event.isComposing || $('quick-send').hidden) return;
+  event.preventDefault();
+  setQuickSendOpen(false);
+}
 async function submitQuickSend(event) {
   event.preventDefault();
   const input = $('quick-send-text');
@@ -2402,7 +2620,8 @@ async function submitQuickSend(event) {
     for (const used of [key, stepKey, sendKey]) pending.delete(used);
     input.value = '';
     await refreshBoard();
-    await openDetail(card.task_id, card.title || title, findCard(card.task_id) ? null : input);
+    await openDetail(card.task_id, card.title || title,
+      findCard(card.task_id) ? null : $('quick-send').hidden ? $('quick-send-toggle') : input);
     live(`Sent to ${card.task_id}`);
   } catch (error) {
     live(card ? `Card ${card.task_id} was created. Could not send: ${error.message}`

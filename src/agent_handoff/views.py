@@ -82,10 +82,14 @@ def _extract_verdicts(text: str) -> list[str]:
     return verdicts
 
 
-def verdict_counts(path: Path) -> tuple[int, int]:
+def _read_verdicts(path: Path) -> list[str]:
     with path.open("rb") as stream:
         text = stream.read(VERDICT_READ_LIMIT_BYTES).decode("utf-8", errors="replace")
-    verdicts = _extract_verdicts(text)
+    return _extract_verdicts(text)
+
+
+def verdict_counts(path: Path) -> tuple[int, int]:
+    verdicts = _read_verdicts(path)
     return sum(verdict != "pass" for verdict in verdicts), len(verdicts)
 
 
@@ -97,24 +101,36 @@ def _verdict_reasons(board: Board, conn: sqlite3.Connection, task_id: str) -> di
     """
     reasons = {}
     for row in conn.execute(
-        "SELECT a.artifact_id, a.name, v.version, v.sha256 FROM artifacts a"
+        "SELECT a.artifact_id, v.version, v.sha256 FROM artifacts a"
         " JOIN artifact_versions v ON v.artifact_id = a.artifact_id"
         " WHERE a.task_id = ? AND a.kind = 'verdict' AND v.version ="
         " (SELECT MAX(version) FROM artifact_versions WHERE artifact_id = a.artifact_id)",
         (task_id,),
     ):
-        artifact_id, name = row["artifact_id"], row["name"]
+        artifact_id = row["artifact_id"]
         if board.verdict_accepted(artifact_id, row["version"]) is not None:
             continue
         try:
             path = verify_blob(board.store, row["sha256"])
         except (ArtifactMissing, ChecksumMismatch):
             continue  # reported by the artifact health check
-        failing, total = verdict_counts(path)
+        verdicts = _read_verdicts(path)
+        total = len(verdicts)
+        failed = verdicts.count("fail")
+        inconclusive = verdicts.count("inconclusive")
         if not total:
-            reasons[artifact_id] = (f"verdict {name} has no per-criterion lines", 0)
-        elif failing:
-            reasons[artifact_id] = (f"verdict {name}: {failing} of {total} criteria are not pass", failing)
+            reason = "verdict has no per-criterion lines"
+        elif failed:
+            reason = f"verdict: {failed} of {total} criteria failed"
+            if inconclusive:
+                verb = "needs" if inconclusive == 1 else "need"
+                reason += f", {inconclusive} {verb} your judgement"
+        elif inconclusive:
+            quantity = "1 of 1 criterion needs" if total == 1 else f"{inconclusive} of {total} criteria need"
+            reason = f"verdict: {quantity} your judgement"
+        else:
+            continue
+        reasons[artifact_id] = (reason, failed + inconclusive)
     return reasons
 
 
@@ -299,7 +315,15 @@ def board_overview(
             continue
         haystack = " ".join([task["title"], task["task_id"], names.get(task["repo_id"], ""), *derived["reasons"]]).lower()
         if needle and needle not in haystack:
-            continue
+            reviews = derived["verdict_reviews"]
+            if not reviews or not any(
+                row["artifact_id"] in reviews and needle in row["name"].lower()
+                for row in conn.execute(
+                    "SELECT artifact_id, name FROM artifacts WHERE task_id = ? AND kind = 'verdict'",
+                    (task["task_id"],),
+                )
+            ):
+                continue
         columns[derived["status"]].append(
             {
                 "task_id": task["task_id"],

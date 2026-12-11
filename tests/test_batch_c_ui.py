@@ -256,7 +256,8 @@ assert.equal(apply(diff, [verdict('2026-12-01T00:01:00Z')]), undefined);
 assert.equal(apply(diff, [verdict('2026-12-01T00:02:00Z')]), undefined);
 assert.equal(apply({ ...diff, created_by: 'user' }, [newer]), undefined);
 assert.equal(apply({ ...diff, kind: 'plan' }, [newer]), undefined);
-assert.equal(apply(diff, [newer], ['1 of 3 criteria are not pass']), undefined);
+assert.equal(apply(diff, [{ ...newer, verdict_reason_count: 1 }], ['verdict: 1 of 3 criteria failed']), undefined);
+assert.ok(apply(diff, [{ ...newer, verdict_reason_count: 0 }], ['verdict has no per-criterion lines']));
 assert.ok(apply(diff, [newer], ['A decision is needed']));
 
 let error = Object.assign(new Error('Dirty'), { code: 'checkout_not_clean' });
@@ -287,7 +288,7 @@ assert.deepEqual(calls[2], calls[0]);
             + extract("function renderArtifact", "// A target is a live terminal"), r"""
 const textPreviewButton = () => h('button', { text: 'Preview' });
 const verdict = { artifact_id: 'A-7', name: 'visual.md', kind: 'verdict', latest_version: 2,
-  actions: ['open_text'], verdict_reason: 'verdict visual.md: 1 of 2 criteria are not pass', accepted: null };
+  actions: ['open_text'], verdict_reason: 'verdict: 1 of 2 criteria failed', accepted: null };
 const accepted = { ...verdict, accepted: { by: 'user', at: '2026-12-01T00:00:00Z', note: 'Reviewed' } };
 assert.equal(button(renderArtifact({ ...verdict, verdict_reason: null }), 'Accept verdict'), undefined);
 assert.equal(button(renderArtifact({ ...verdict, kind: 'plan' }), 'Accept verdict'), undefined);
@@ -317,7 +318,8 @@ assert.ok(calls[0][2].event_id);
 
     def test_toolbar_and_card_markup_offer_the_requested_controls(self):
         markup = (WEB / "index.html").read_text(encoding="utf-8")
-        self.assertLess(markup.index('placeholder="Quick send: describe a small job"'), markup.index('id="search"'))
+        self.assertIn('aria-controls="quick-send">Quick send</button>', markup)
+        self.assertIn('placeholder="Describe a small job"', markup)
         self.assertIn('for="new-card-template">Template</label>', markup)
         for label in ("Empty", "Build + verify", "Research → build → verify"):
             self.assertIn(f">{label}</option>", markup)

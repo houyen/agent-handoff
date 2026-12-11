@@ -40,7 +40,7 @@ class VerdictTableTest(TempDirTestCase):
         )
         self.assertEqual(self._reasons(), [])
 
-    def test_table_with_fail_and_inconclusive_rows_reports_exact_counts(self) -> None:
+    def test_table_with_only_inconclusive_rows_reports_judgement_count(self) -> None:
         self._add_verdict(
             "| Criterion | Verdict | Evidence |\n"
             "|---|---|---|\n"
@@ -50,9 +50,9 @@ class VerdictTableTest(TempDirTestCase):
             "Overall verdict: pass\n"
         )
         reasons = self._reasons()
-        self.assertEqual(reasons, ["verdict t22-verdict.md: 1 of 3 criteria are not pass"])
+        self.assertEqual(reasons, ["verdict: 1 of 3 criteria need your judgement"])
 
-    def test_table_with_fail_row_counts_without_overall_line(self) -> None:
+    def test_table_with_fail_and_inconclusive_rows_counts_without_overall_line(self) -> None:
         self._add_verdict(
             "| # | Criterion | Result | Notes |\n"
             "| :---: | --- | ---: | :--- |\n"
@@ -61,7 +61,27 @@ class VerdictTableTest(TempDirTestCase):
             "| 3 | Browser check | `Inconclusive` (no display) | skipped |\n"
         )
         reasons = self._reasons()
-        self.assertEqual(reasons, ["verdict t22-verdict.md: 2 of 3 criteria are not pass"])
+        self.assertEqual(reasons, ["verdict: 1 of 3 criteria failed, 1 needs your judgement"])
+
+    def test_identical_reasons_still_belong_to_two_verdicts(self) -> None:
+        first = self._add_verdict("Accessibility: fail - missing label")
+        second = self._add_verdict("Layout: fail - overlaps", "layout.md")
+        reason = "verdict: 1 of 1 criteria failed"
+        self.assertEqual(self._reasons(), [reason, reason])
+        derived = views.derive_status(self.board.store.conn, self.task, self.board)
+        self.assertEqual(derived["verdict_reviews"], {
+            artifact["artifact_id"]: (reason, 1) for artifact in (first, second)
+        })
+        matching = views.board_overview(self.board, query="layout.md")["columns"]["needs_user"]
+        self.assertEqual([card["task_id"] for card in matching], [self.task])
+
+    def test_one_inconclusive_criterion_uses_singular(self) -> None:
+        self._add_verdict("Browser check: inconclusive - no display")
+        self.assertEqual(self._reasons(), ["verdict: 1 of 1 criterion needs your judgement"])
+
+    def test_several_inconclusive_criteria_use_plural(self) -> None:
+        self._add_verdict("Browser: inconclusive\nLayout: fail\nMobile: inconclusive")
+        self.assertEqual(self._reasons(), ["verdict: 1 of 3 criteria failed, 2 need your judgement"])
 
     def test_header_and_separator_rows_are_ignored_even_when_header_names_pass_or_fail(self) -> None:
         self._add_verdict(
@@ -77,7 +97,7 @@ class VerdictTableTest(TempDirTestCase):
             "|---|---|---|\n"
         )
         reasons = self._reasons()
-        self.assertEqual(reasons, ["verdict t22-verdict.md has no per-criterion lines"])
+        self.assertEqual(reasons, ["verdict has no per-criterion lines"])
 
     def test_mixed_table_and_line_formats_both_count(self) -> None:
         self._add_verdict(
@@ -90,7 +110,7 @@ class VerdictTableTest(TempDirTestCase):
             "Overall verdict: fail\n"
         )
         reasons = self._reasons()
-        self.assertEqual(reasons, ["verdict t22-verdict.md: 3 of 4 criteria are not pass"])
+        self.assertEqual(reasons, ["verdict: 2 of 4 criteria failed, 1 needs your judgement"])
 
     def test_file_with_neither_table_nor_line_verdicts_keeps_old_reason(self) -> None:
         self._add_verdict(
@@ -102,7 +122,7 @@ class VerdictTableTest(TempDirTestCase):
             "| Check 2 | did not pass yet |\n"
         )
         reasons = self._reasons()
-        self.assertEqual(reasons, ["verdict t22-verdict.md has no per-criterion lines"])
+        self.assertEqual(reasons, ["verdict has no per-criterion lines"])
 
     def test_table_row_evidence_words_never_double_count_or_override_verdict_cell(self) -> None:
         self._add_verdict(

@@ -15,30 +15,8 @@ class NextActionUiTest(unittest.TestCase):
         )
         self.assertEqual(result.returncode, 0, result.stderr)
 
-    def test_verdict_review_is_next_only_when_all_reasons_are_verdicts(self):
-        self.run_node(extract("function renderDetail", "function nullNode"), r"""
-const first = { artifact_id: 'A-7', name: 'visual.md', kind: 'verdict',
-  accepted: null, verdict_reason: 'verdict visual.md: 1 of 2 criteria are not pass' };
-const second = { ...first, artifact_id: 'A-8', name: 'layout.md',
-  verdict_reason: 'verdict layout.md has no per-criterion lines' };
-const reasons = [first.verdict_reason, second.verdict_reason];
-const data = { task: { reasons }, artifacts: [first, second], steps: [] };
-const next = nextAction(data);
-assert.equal(next.text, 'Verdict visual.md needs your review');
-assert.equal(next.kind, 'review');
-const artifact = $('artifact-A-7');
-artifact.scrollIntoView = () => { artifact.scrolled = true; };
-const review = renderNextAction(next, [], () => {});
-const button = find(review, (node) => node.tagName === 'button');
-assert.equal(button.textContent, 'Review');
-button.listeners.click();
-assert.equal(artifact.scrolled, true);
-assert.equal(document.activeElement, $('accept-verdict-A-7'));
-assert.equal(nextAction({ ...data, task: { reasons: [...reasons, 'step 1: failed'] } }).kind, 'add');
-""")
-
     def test_next_action_uses_latest_attempt_and_first_matching_priority(self):
-        source = extract("function renderDetail", "function nullNode")
+        source = extract("function drawerDisclosure", "function nullNode")
         self.run_node(source, r"""
 const step = (n, attempt, extras = {}) => ({
   position: n, title: 'Step title ' + n, role: 'implementer', step_id: 'S-' + n,
@@ -77,7 +55,7 @@ for (const [steps, text, kind, stepId = null, messageId = null] of [
 
     def test_drawer_actions_jump_and_send_shortcuts_prepare_the_form(self):
         source = (
-            extract("function renderDetail", "function renderStalled")
+            extract("function drawerDisclosure", "function renderStalled")
             + extract("function renderMessages", "async function replyToMessage")
             + extract("function targetUnavailable(item)", "function renderComments(")
             + extract("function syncSelectTitle", "$('repo').addEventListener")
@@ -348,7 +326,7 @@ assert.equal(field('target').value, '1');
 
     def test_step_results_use_attempt_links_and_finished_steps_remember_open_state_per_card(self):
         self.run_node(
-            extract("function renderDetail", "function renderStalled")
+            extract("function drawerDisclosure", "function renderStalled")
             + extract("function renderArtifact", "// A target is a live terminal"),
             r"""
 const create = document.createElement;
@@ -416,7 +394,7 @@ assert.equal(disclosure(1).open, false);
     def test_board_refresh_reloads_changed_drawer_and_defers_while_busy(self):
         source = (
             extract("async function api", "function savedFilters")
-            + extract("async function refreshBoard", "function findCard")
+            + extract("function columnContents", "function findCard")
             + extract("// Open drawer refresh", "function closeDetail")
         )
         self.run_node(source, r"""
@@ -426,6 +404,7 @@ const token = 'test-token';
 const live = (message) => { throw new Error(message); };
 const filters = { repo: '', needs: false, q: '' };
 const columns = [['ready', 'Ready', 'waiting']];
+const expandedColumns = new Set(), hiddenCardToggles = new Map();
 const syncSelectTitle = () => {};
 const findCard = () => null;
 const cardButton = () => h('button');

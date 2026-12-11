@@ -9,7 +9,7 @@ from test_kanban_round2_ui import DOM, WEB, extract
 class InboxSourceTest(unittest.TestCase):
     def test_messages_block_is_wired_into_step_and_uses_safe_dom(self):
         source = (WEB / "app.js").read_text(encoding="utf-8")
-        self.assertIn("if (latest.messages?.length) children.push(renderMessages(latest));", source)
+        self.assertIn("if (latest.messages?.length) children.push(renderMessages(latest, replies));", source)
         self.assertIn("/reply", source)
         for pattern in (r"innerHTML", r"outerHTML", r"insertAdjacentHTML", r"document\.write", r"\beval\s*\("):
             self.assertIsNone(re.search(pattern, source), pattern)

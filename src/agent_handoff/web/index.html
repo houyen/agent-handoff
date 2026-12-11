@@ -19,15 +19,18 @@
       <label class="repo-filter"><span class="sr-only">Repository</span>
         <select id="repo"><option value="">All repos</option></select>
       </label>
-      <form id="quick-send" class="quick-send">
-        <label class="sr-only" for="quick-send-text">Quick send</label>
-        <input id="quick-send-text" type="text" placeholder="Quick send: describe a small job" required>
-        <button id="quick-send-submit" class="secondary" type="submit">Send</button>
-      </form>
       <label class="search-filter"><span class="sr-only">Search cards</span>
         <span class="search-icon" aria-hidden="true"></span>
         <input id="search" type="search" placeholder="Search cards">
       </label>
+      <div class="quick-send-control">
+        <button id="quick-send-toggle" class="secondary" type="button" aria-expanded="false" aria-controls="quick-send">Quick send</button>
+        <form id="quick-send" class="quick-send" hidden>
+          <label class="sr-only" for="quick-send-text">Describe a small job</label>
+          <input id="quick-send-text" type="text" placeholder="Describe a small job" required>
+          <button id="quick-send-submit" class="secondary" type="submit">Send</button>
+        </form>
+      </div>
       <button id="quota-open" class="secondary" type="button" aria-haspopup="dialog" aria-controls="quota">Quota</button>
       <button id="sessions-open" class="secondary" type="button" aria-haspopup="dialog" aria-controls="sessions">Sessions</button>
       <button id="new-card-open" class="primary" type="button" aria-haspopup="dialog" aria-controls="new-card">New card</button>
@@ -40,6 +43,13 @@
   <p id="auth-message" class="notice" hidden></p>
   <div id="live" class="live" role="status" aria-live="polite" aria-atomic="true"></div>
   <main id="main" class="workspace">
+    <div id="filter-notice" class="filter-notice" hidden>
+      <div role="status">
+        <p id="active-filters"></p>
+        <p id="no-filter-matches" hidden>No cards match these filters</p>
+      </div>
+      <button id="clear-filters" class="secondary" type="button">Clear filters</button>
+    </div>
     <section id="board" class="board" aria-label="Kanban board" tabindex="0"></section>
   </main>
   <dialog id="detail" class="detail" aria-labelledby="detail-title">
