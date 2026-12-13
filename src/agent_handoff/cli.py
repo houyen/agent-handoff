@@ -249,6 +249,8 @@ def _add_board_common_args(command: argparse.ArgumentParser, *, write: bool = Fa
 
 
 def _add_board_parser(groups: argparse._SubParsersAction) -> None:
+    from . import board_client
+
     board = groups.add_parser("board", help="drive the running board service over HTTP (for coordinators)")
     board.add_argument("--url", default=None,
                        help="the service address (or set AGENT_HANDOFF_URL; default http://127.0.0.1:8765)")
@@ -331,6 +333,19 @@ def _add_board_parser(groups: argparse._SubParsersAction) -> None:
     wait.add_argument("--timeout", type=float, default=1800.0, help="seconds to wait before timing out (default: 1800)")
     wait.add_argument("--interval", type=float, default=10.0, help="seconds between polls (default: 10)")
     _add_board_common_args(wait)
+
+    quota = board_groups.add_parser("quota", help="show account quota or wait for an account to have room")
+    quota.add_argument("--account", help="account name (case-insensitive)")
+    quota.add_argument("--wait", action="store_true", help="wait for the selected account to have room")
+    quota.add_argument("--timeout", type=float, default=board_client.DEFAULT_QUOTA_TIMEOUT,
+                       help="seconds to wait before timing out (default: %(default)g)")
+    quota.add_argument("--interval", type=float, default=board_client.DEFAULT_QUOTA_INTERVAL,
+                       help="seconds between polls (default: %(default)g)")
+    quota.add_argument("--min-five-hour", type=float, default=board_client.DEFAULT_MIN_FIVE_HOUR,
+                       help="minimum 5-hour quota percent (default: %(default)g)")
+    quota.add_argument("--min-weekly", type=float, default=board_client.DEFAULT_MIN_WEEKLY,
+                       help="minimum weekly quota percent (default: %(default)g)")
+    _add_board_common_args(quota)
 
     reply = board_groups.add_parser("reply", help="reply to an open agent question or escalation")
     reply.add_argument("--attempt", required=True)
@@ -431,6 +446,11 @@ def _run_board(args: argparse.Namespace) -> dict:
         )
     if args.board_group == "wait":
         return board_client.wait_attempt(args.url, args.home, args.attempt, timeout=args.timeout, interval=args.interval)
+    if args.board_group == "quota":
+        return board_client.quota(
+            args.url, args.home, account=args.account, wait=args.wait, timeout=args.timeout,
+            interval=args.interval, min_five_hour=args.min_five_hour, min_weekly=args.min_weekly,
+        )
     if args.board_group == "reply":
         text = _read_text_arg(args.text, args.text_file)
         return board_client.reply_attempt(
@@ -869,7 +889,7 @@ def main(argv: list[str] | None = None) -> int:
         ok = not any(c.get("status") == "fail" for c in result["checks"])
         print(json.dumps({"ok": ok, "result": result}, sort_keys=True))
         return 0 if ok else 1
-    if args.group == "board" and args.board_group == "wait":
+    if args.group == "board" and args.board_group in ("wait", "quota"):
         ok = result.get("reason") != "timeout"
         print(json.dumps({"ok": ok, "result": result}, sort_keys=True))
         return 0 if ok else 3

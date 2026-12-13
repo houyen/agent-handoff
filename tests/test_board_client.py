@@ -7,7 +7,9 @@ import os
 import subprocess
 import sys
 import unittest
+from contextlib import redirect_stderr, redirect_stdout
 from datetime import datetime, timezone
+from io import StringIO
 from pathlib import Path
 from unittest import mock
 
@@ -18,7 +20,7 @@ from test_board_actions import ServiceCase
 from test_model_routing import ROLE_TIERS, TIERS
 
 from agent_handoff import attempt_worktrees as worktree_store
-from agent_handoff import board_signin, cli
+from agent_handoff import board_client, board_signin, cli
 from agent_handoff.agent_quota import QuotaReader
 from agent_handoff.agents import AgentProfile, AgentRegistry
 from agent_handoff.board import Board
@@ -430,6 +432,144 @@ class BoardClientCliTest(TempDirTestCase):
         completed = self.run_cli("board", "step", "add", "--help")
         self.assertEqual(completed.returncode, 0)
         self.assertIn("--accept-run", completed.stdout)
+
+
+class BoardQuotaTest(TempDirTestCase):
+    def setUp(self):
+        super().setUp()
+        self.token = board_signin.load_or_create(self.home)
+        self.url = "http://127.0.0.1:8765"
+        self.five_reset = "2026-12-13T08:00:00+00:00"
+        self.weekly_reset = "2026-12-15T08:00:00+00:00"
+
+    def _group(self, five=20, weekly=10):
+        return {
+            "five_hour": None if five is None else {"remaining": five, "resets_at": self.five_reset},
+            "weekly": None if weekly is None else {"remaining": weekly, "resets_at": self.weekly_reset},
+        }
+
+    def _account(self, *groups, **extra):
+        return {"name": "Codex", "enabled": True, "error": None, "groups": list(groups), **extra}
+
+    def _response(self, *accounts):
+        view = {"available": True, "accounts": list(accounts)}
+        return json.dumps({"ok": True, "result": view}).encode(), "application/json"
+
+    def _cli(self, *args):
+        stdout, stderr = StringIO(), StringIO()
+        with redirect_stdout(stdout), redirect_stderr(stderr):
+            code = cli.main(["--home", str(self.home), "board", "quota", "--url", self.url, *args])
+        return code, json.loads(stdout.getvalue() or stderr.getvalue())
+
+    def _wait(self, *accounts, **kwargs):
+        clock = FakeClock()
+        with mock.patch.object(board_client, "_call", side_effect=[self._response(a) for a in accounts]) as call:
+            result = board_client.quota(
+                self.url, self.home, account="codex", wait=True,
+                clock=clock.monotonic, sleep=clock.sleep, **kwargs,
+            )
+        self.assertEqual(call.call_count, len(accounts))
+        return result, clock.sleeps
+
+    def test_reads_quota_and_filters_by_name_ignoring_case(self):
+        codex, other = self._account(self._group()), self._account(name="Other")
+        with mock.patch.object(board_client, "_call", return_value=self._response(codex, other)) as call:
+            self.assertEqual(self._cli(), (0, {"ok": True, "result": {"available": True, "accounts": [codex, other]}}))
+            call.assert_called_once_with("GET", self.url, self.token, "/api/quota", client="cli")
+            self.assertEqual(self._cli("--account", "cOdEx"), (0, {"ok": True, "result": {"available": True, "accounts": [codex]}}))
+
+    def test_unknown_name_lists_known_names(self):
+        with mock.patch.object(board_client, "_call", return_value=self._response(self._account(), self._account(name="Other"))):
+            code, payload = self._cli("--account", "missing")
+        self.assertEqual(code, 2)
+        self.assertEqual(payload["error"]["code"], "invalid_input")
+        for name in ("missing", "Codex", "Other"):
+            self.assertIn(name, payload["error"]["message"])
+
+    def test_wait_returns_ready_immediately_at_threshold_or_with_one_window(self):
+        for group in (self._group(), self._group(None, 10), self._group(20, None)):
+            with self.subTest(group=group):
+                account = self._account(group)
+                result, sleeps = self._wait(account, timeout=0)
+                self.assertEqual(result, {**account, "reason": "ready"})
+                self.assertEqual(sleeps, [])
+
+    def test_wait_polls_until_ready(self):
+        ready = self._account(self._group())
+        result, sleeps = self._wait(self._account(self._group(19)), ready)
+        self.assertEqual(result, {**ready, "reason": "ready"})
+        self.assertEqual(sleeps, [300])
+
+    def test_weekly_below_minimum_prevents_readiness_even_with_full_five_hour(self):
+        account = self._account(self._group(100, 9))
+        result, _ = self._wait(account, timeout=0)
+        self.assertEqual(result, {**account, "reason": "timeout", "ready_at": self.weekly_reset})
+
+    def test_groups_cannot_combine_windows(self):
+        account = self._account(self._group(100, 9), self._group(19, 100))
+        result, _ = self._wait(account, timeout=0)
+        self.assertEqual(result["reason"], "timeout")
+        self.assertEqual(result["ready_at"], self.five_reset)
+
+    def test_failed_or_empty_readings_keep_polling(self):
+        ready = self._account(self._group())
+        result, sleeps = self._wait(
+            self._account(self._group(), error="failed"), self._account(),
+            self._account(self._group(None, None)), ready, interval=2,
+        )
+        self.assertEqual(result, {**ready, "reason": "ready"})
+        self.assertEqual(sleeps, [2, 2, 2])
+
+    def test_disabled_and_unusable_accounts_are_not_ready(self):
+        for status in ({"enabled": False}, {"usable": False}):
+            with self.subTest(status=status):
+                result, _ = self._wait(self._account(self._group(), **status), timeout=0)
+                self.assertEqual(result["reason"], "timeout")
+                self.assertIsNone(result["ready_at"])
+
+    def test_timeout_uses_latest_reset_in_each_group_and_clips_sleep(self):
+        account = self._account(self._group(19, 9))
+        result, sleeps = self._wait(account, account, account, timeout=5, interval=3)
+        self.assertEqual(sleeps, [3, 2])
+        self.assertEqual(result, {**account, "reason": "timeout", "ready_at": self.weekly_reset})
+        with mock.patch.object(board_client, "_call", return_value=self._response(account)):
+            self.assertEqual(self._cli("--wait", "--account", "Codex", "--timeout", "0"),
+                             (3, {"ok": False, "result": result}))
+
+    def test_timeout_estimate_is_unknown_if_a_required_reset_is_missing(self):
+        group = self._group(19, 9)
+        group["weekly"]["resets_at"] = None
+        account = self._account(group)
+        result, _ = self._wait(account, timeout=0)
+        self.assertEqual(result["reason"], "timeout")
+        self.assertIsNone(result["ready_at"])
+
+    def test_wait_respects_custom_thresholds_at_range_limits(self):
+        account = self._account(self._group(99, 0))
+        ready = self._account(self._group(100, 0))
+        result, sleeps = self._wait(account, ready, min_five_hour=100, min_weekly=0)
+        self.assertEqual(result, {**ready, "reason": "ready"})
+        self.assertEqual(sleeps, [300])
+
+    def test_invalid_arguments_fail_before_request(self):
+        with mock.patch.object(board_client, "_call") as call:
+            for flag, value in (("--timeout", "-1"), ("--timeout", "nan"),
+                                ("--interval", "0"), ("--interval", "inf"),
+                                ("--min-five-hour", "101"), ("--min-weekly", "-1")):
+                with self.subTest(flag=flag):
+                    code, payload = self._cli("--account", "Codex", "--wait", flag, value)
+                    self.assertEqual(code, 2)
+                    self.assertEqual(payload["error"]["code"], "invalid_input")
+                    self.assertIn(flag, payload["error"]["message"])
+            call.assert_not_called()
+
+    def test_wait_requires_an_account(self):
+        with mock.patch.object(board_client, "_call") as call:
+            code, payload = self._cli("--wait")
+        self.assertEqual(code, 2)
+        self.assertEqual(payload["error"]["code"], "invalid_input")
+        self.assertIn("--account", payload["error"]["message"])
+        call.assert_not_called()
 
 
 class BoardWaitClockTest(TempDirTestCase):

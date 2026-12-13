@@ -9,8 +9,10 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import os
 import time
+from datetime import datetime, timezone
 from uuid import uuid4
 from pathlib import Path
 from typing import Callable
@@ -23,6 +25,10 @@ from .remote_client import RemoteError, _call, _result
 DEFAULT_URL = "http://127.0.0.1:8765"
 DEFAULT_WAIT_INTERVAL = 10.0
 DEFAULT_WAIT_TIMEOUT = 1800.0
+DEFAULT_QUOTA_INTERVAL = 300.0
+DEFAULT_QUOTA_TIMEOUT = 21600.0
+DEFAULT_MIN_FIVE_HOUR = 20.0
+DEFAULT_MIN_WEEKLY = 10.0
 WAIT_TERMINAL_STATES = frozenset({"succeeded", "failed", "cancelled", "unknown_sent"})
 
 
@@ -224,6 +230,90 @@ def wait_attempt(
         remaining = deadline - clock()
         if remaining <= 0:
             return {**view, "reason": "timeout"}
+        sleep(min(interval, remaining))
+
+
+def _quota_readiness(account: dict, min_five_hour: float, min_weekly: float) -> tuple[bool, str | None]:
+    if account.get("error") or not account.get("enabled", True) or not account.get("usable", True):
+        return False, None
+
+    estimates: list[tuple[datetime, str]] = []
+    for group in account.get("groups") or []:
+        windows = [
+            (window, minimum)
+            for key, minimum in (("five_hour", min_five_hour), ("weekly", min_weekly))
+            if (window := group.get(key)) is not None
+        ]
+        if not windows:
+            continue
+        blocked = [
+            window for window, minimum in windows
+            if not (isinstance(window.get("remaining"), (int, float)) and window["remaining"] >= minimum)
+        ]
+        if not blocked:
+            return True, None
+
+        resets: list[tuple[datetime, str]] = []
+        for window in blocked:
+            reset = window.get("resets_at")
+            if not isinstance(reset, str):
+                break
+            try:
+                instant = datetime.fromisoformat(reset)
+            except ValueError:
+                break
+            if instant.tzinfo is None:
+                instant = instant.replace(tzinfo=timezone.utc)
+            resets.append((instant, reset))
+        else:
+            estimates.append(max(resets))
+
+    return False, min(estimates)[1] if estimates else None
+
+
+def quota(
+    url: str | None,
+    home: Path | str,
+    *,
+    account: str | None = None,
+    wait: bool = False,
+    timeout: float = DEFAULT_QUOTA_TIMEOUT,
+    interval: float = DEFAULT_QUOTA_INTERVAL,
+    min_five_hour: float = DEFAULT_MIN_FIVE_HOUR,
+    min_weekly: float = DEFAULT_MIN_WEEKLY,
+    clock: Callable[[], float] = time.monotonic,
+    sleep: Callable[[float], None] = time.sleep,
+) -> dict:
+    if wait and account is None:
+        raise InvalidInput("--wait requires --account")
+    if not math.isfinite(timeout) or timeout < 0:
+        raise InvalidInput("--timeout must be finite and at least 0")
+    if not math.isfinite(interval) or interval <= 0:
+        raise InvalidInput("--interval must be finite and greater than 0")
+    for flag, minimum in (("--min-five-hour", min_five_hour), ("--min-weekly", min_weekly)):
+        if not 0 <= minimum <= 100:
+            raise InvalidInput(f"{flag} must be between 0 and 100")
+
+    base, token = _settings(url, home)
+    deadline = clock() + timeout
+    while True:
+        view = _result(_call("GET", base, token, "/api/quota", client="cli")[0])
+        if account is None:
+            return view
+        accounts = view.get("accounts", [])
+        selected = next((item for item in accounts if item["name"].casefold() == account.casefold()), None)
+        if selected is None:
+            known = ", ".join(item["name"] for item in accounts) or "none"
+            raise InvalidInput(f"unknown quota account {account!r}; known names: {known}")
+        if not wait:
+            return {**view, "accounts": [selected]}
+
+        ready, ready_at = _quota_readiness(selected, min_five_hour, min_weekly)
+        if ready:
+            return {**selected, "reason": "ready"}
+        remaining = deadline - clock()
+        if remaining <= 0:
+            return {**selected, "reason": "timeout", "ready_at": ready_at}
         sleep(min(interval, remaining))
 
 
