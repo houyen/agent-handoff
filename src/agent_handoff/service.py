@@ -117,12 +117,13 @@ class AgentHandoffService:
         self.workspace_opener = workspace_opener  # opens a card's repo as an Orca workspace; None leaves Orca alone
         self._home = Path(home).expanduser()
         self._dispatcher_lock: DispatcherLock | None = None
-        self.board = Board(home, shared_across_threads=True)
+        self.board = Board(home, shared_across_threads=True, agent_registry=agent_registry)
         self._agent_registry = agent_registry
         self._quota_reader = quota_reader
         self._codex_quota_reader = codex_quota_reader
         self._sessions_provider = sessions_provider or (lambda: {"available": False, "note": "no host connected", "sessions": []})
         self.lock = threading.RLock()  # one writer at a time; SQLite stays behind this lock
+        self._dispatch_pass_lock = threading.Lock()  # one dispatcher may fetch quota outside the board lock
         self._deferred = threading.local()  # per request thread: a send to start once the response is recorded
         # A long-running board keeps its token in the data folder so a bookmarked URL survives restarts.
         self.user_token = board_signin.load_or_create(self._home) if persistent_token else secrets.token_urlsafe(32)
@@ -765,19 +766,30 @@ class AgentHandoffService:
     def _run_dispatcher(self) -> list[dict]:
         if self._dispatcher_factory is None:
             raise ApiError(409, "no_dispatcher", "no transport is configured for sending")
-        with self.lock:
-            dispatcher = self._dispatcher_factory(self.board)
+        with self._dispatch_pass_lock:
+            with self.lock:
+                dispatcher = self._dispatcher_factory(self.board)
+            reader = self._codex_quota_reader
             handled = []
-            while (view := dispatcher.run_once()) is not None:
+            while True:
+                with self.lock:
+                    needs_read = reader is not None and dispatcher.quota_read_needed()
+                    if not needs_read:
+                        view = dispatcher.run_once()
+                if needs_read:
+                    reading = dispatcher.read_quota(reader)
+                    with self.lock:
+                        view = dispatcher.run_once(reading)
+                if view is None:
+                    return handled
                 handled.append({"attempt_id": view["attempt_id"], "state": view["state"]})
-            return handled
 
     def _dispatch_in_background(self) -> None:
         if self._dispatcher_factory is not None:
             threading.Thread(target=self._run_dispatcher, name="agent-handoff-dispatch", daemon=True).start()
 
     def _dispatch_after_response(self) -> None:
-        """Ask for a send to start once this request's usage record is written.
+        """Ask for a send to start once this request's usage record and response are written.
 
         The send holds the service lock for as long as the host takes to answer. Started inside the handler, it takes
         the lock before the request can record itself, and the reply waits for the whole send."""
@@ -880,10 +892,12 @@ class AgentHandoffService:
                                 result = handler(who, parse_qs(parsed.query), body, *match.groups())
                                 if method == "POST":  # a click or command; polling reads are not counted
                                     self._record_action(handler, parsed.path, result, started)
-                            service._start_deferred_dispatch()
                             if isinstance(result, _Raw):
                                 return self._send(200, result.data, result.content_type, {"Content-Disposition": result.disposition})
-                            return self._json(200, {"ok": True, "result": result})
+                            try:
+                                return self._json(200, {"ok": True, "result": result})
+                            finally:
+                                service._start_deferred_dispatch()
                     raise ApiError(404, "not_found", "no such endpoint")
                 except ApiError as error:
                     self._fail(error.status, error.code, error.message, error.data)

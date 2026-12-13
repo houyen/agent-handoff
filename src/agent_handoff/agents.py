@@ -65,12 +65,22 @@ class AgentProfile:
     # Profiles that share a pool are interchangeable accounts of one agent: a send to "pool:<name>" runs on the
     # one that has the most room for the task. Pool members must list their models by tier.
     pool: str | None = None
+    hold_for_quota: bool = False
+    max_active: int = 1
 
     def validate(self) -> None:
         if not _NAME.match(self.name or ""):
             raise InvalidInput("agent name must be 1-40 chars of a-z, 0-9, '_' or '-'")
         if not (self.orca_agent or "").strip():
             raise InvalidInput("orca_agent must not be blank")
+        if not isinstance(self.hold_for_quota, bool):
+            raise InvalidInput("hold_for_quota must be a boolean")
+        if self.hold_for_quota and self.orca_agent != "codex":
+            raise InvalidInput("hold_for_quota is only available for Codex profiles")
+        if self.hold_for_quota and self.pool is not None:
+            raise InvalidInput("hold_for_quota cannot be combined with pool membership")
+        if type(self.max_active) is not int or not 1 <= self.max_active <= 10:
+            raise InvalidInput("max_active must be an integer from 1 to 10")
         if self.launch not in LAUNCH_MODES:
             raise InvalidInput(f"launch must be one of {LAUNCH_MODES}")
         if self.launch == "new" and not self.model:
@@ -103,6 +113,10 @@ class AgentProfile:
     def _validate_tiers(self) -> None:
         if not isinstance(self.model_tiers, dict) or not isinstance(self.role_tiers, dict):
             raise InvalidInput("model_tiers and role_tiers must be objects")
+        if self.model_tiers or self.hold_for_quota:
+            for value in (self.reserve_weekly, self.reserve_five_hour):
+                if not isinstance(value, (int, float)) or not 0 <= value < 1:
+                    raise InvalidInput("reserve must be a fraction from 0 up to, not including, 1")
         if not self.model_tiers:
             if self.role_tiers:
                 raise InvalidInput("role_tiers need model_tiers")
@@ -121,9 +135,6 @@ class AgentProfile:
         for role, tier in self.role_tiers.items():
             if role not in ROLES or tier not in self.model_tiers:
                 raise InvalidInput(f"role_tiers {role!r}: {tier!r} must name a role and a tier that has models")
-        for value in (self.reserve_weekly, self.reserve_five_hour):
-            if not isinstance(value, (int, float)) or not 0 <= value < 1:
-                raise InvalidInput("reserve must be a fraction from 0 up to, not including, 1")
         if self.quota_command is not None and not _WORD.match(self.quota_command):
             raise InvalidInput("quota_command must be a single plain word")
 

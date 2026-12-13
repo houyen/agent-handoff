@@ -119,7 +119,7 @@ def build_parser() -> argparse.ArgumentParser:
     complete.add_argument("--outcome", required=True, choices=("succeeded", "failed"))
     complete.add_argument("--note", default="")
     complete.add_argument("--by", default="agent")
-    abandon = attempt.add_parser("abandon", help="cancel an attempt whose agent has stopped (shown as stalled)")
+    abandon = attempt.add_parser("abandon", help="cancel a queued or stalled attempt")
     abandon.add_argument("--attempt", required=True)
     resend = attempt.add_parser("resend")
     resend.add_argument("--intent", required=True)
@@ -224,6 +224,8 @@ def build_parser() -> argparse.ArgumentParser:
     add_agent.add_argument("--preset", choices=("antigravity",), help="list models by tier for this kind of agent")
     add_agent.add_argument("--pool", help="name of a pool of interchangeable accounts; send to pool:<name> to let the board pick the account")
     add_agent.add_argument("--quota-command", help="single word that reads this account's quota (default: agy, or the first word of --launch-command)")
+    add_agent.add_argument("--hold-for-quota", action="store_true", help="hold queued Codex work until quota is available")
+    add_agent.add_argument("--max-active", type=int, default=1, help="active attempt limit (1 to 10) when holding for quota")
     add_agent.add_argument("--note", default="")
     add_agent.add_argument("--replace", action="store_true")
     for name in ("remove", "enable", "disable", "unblock", "check", "route"):
@@ -327,6 +329,10 @@ def _add_board_parser(groups: argparse._SubParsersAction) -> None:
     send.add_argument("--input", action="append", default=[], help="ARTIFACT_ID:VERSION (repeatable)")
     send.add_argument("--no-inputs", action="store_true", help="send with no input artifacts instead of server defaults")
     _add_board_common_args(send, write=True)
+
+    withdraw = board_groups.add_parser("withdraw", help="cancel a queued attempt over HTTP")
+    withdraw.add_argument("--attempt", required=True)
+    _add_board_common_args(withdraw)
 
     wait = board_groups.add_parser("wait", help="poll an attempt until finished, open message, or timeout")
     wait.add_argument("--attempt", required=True)
@@ -444,6 +450,8 @@ def _run_board(args: argparse.Namespace) -> dict:
             args.url, args.home, args.task, args.step, args.target, args.isolation, text,
             tier=args.tier, inputs=inputs, event_id=args.event_id,
         )
+    if args.board_group == "withdraw":
+        return board_client.withdraw_attempt(args.url, args.home, args.attempt)
     if args.board_group == "wait":
         return board_client.wait_attempt(args.url, args.home, args.attempt, timeout=args.timeout, interval=args.interval)
     if args.board_group == "quota":
@@ -486,6 +494,7 @@ def _run_agent(args: argparse.Namespace) -> dict:
             "effort": args.effort, "terminal_title": args.terminal_title, "launch_command": args.launch_command, "account": args.account, "fallback_models": args.fallback_model, "quota_command": args.quota_command, "pool": args.pool,
             **(ANTIGRAVITY_PRESET if args.preset == "antigravity" else {}),
             "expires_on": args.expires_on, "note": args.note,
+            "hold_for_quota": args.hold_for_quota, "max_active": args.max_active,
         })
         registry.add(profile, replace=args.replace)
         return profile.to_json()

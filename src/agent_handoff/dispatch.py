@@ -19,10 +19,12 @@ from pathlib import Path
 from typing import Callable, Mapping
 
 from .acceptance_checks import run_check
+from .agent_quota import CodexQuotaReader
 from .attempts import ACTIVE_STATES, InvalidTransition
 from .intents import AlreadyReplied, NotStalled, NotSupervised, SessionReleased, check_working_copy
 from .board import CHECK_DEFAULT_SECONDS, Board
 from .errors import BoardError, EventConflict, InvalidInput, TransportError
+from .quota_hold import QuotaReading
 from .store import utc_now
 from .worktree_manager import WorktreeManager, parse_isolated
 from .lifecycle import Action, Opener, SessionFacts, decide
@@ -103,12 +105,26 @@ class Dispatcher:
 
     # ---- normal path ---------------------------------------------------------------------
 
-    def run_once(self) -> dict | None:
+    def quota_read_needed(self) -> bool:
+        if not self.board.dispatch_enabled():
+            return False
+        self.board.evaluate_waiting()
+        return self.board.quota_read_needed(self._clock())
+
+    def read_quota(self, reader: CodexQuotaReader) -> QuotaReading:
+        """Read outside the service lock and record when the reading finished."""
+        try:
+            snapshot = reader.read("codex", fresh=True)
+        except Exception:
+            snapshot = None
+        return QuotaReading(snapshot, self._clock())
+
+    def run_once(self, reading: QuotaReading | None = None) -> dict | None:
         """Claim one queued attempt and try to deliver it. Returns the attempt as it ended, or None if idle."""
         if not self.board.dispatch_enabled():
             return None  # sending is switched off (for example right after a restore)
         self.board.evaluate_waiting()
-        claimed = self.board.claim_next(self.worker_id)
+        claimed = self.board.claim_next(self.worker_id, reading, self._clock())
         if claimed is None:
             return None
         return self._deliver(claimed)
@@ -503,10 +519,15 @@ class Dispatcher:
         return recorded
 
     def abandon_stalled(self, attempt_id: str) -> dict:
-        """The user stops waiting for a stalled attempt: cancel it and, best effort, stop its worker."""
+        """Withdraw a queued attempt or cancel a stalled attempt and try to stop its worker."""
         view = self.board.get_attempt(attempt_id)
+        if view["state"] == "queued":
+            return self.board.transition_attempt(
+                attempt_id, "cancelled", {"reason": "withdrawn", "via": "user", "delivered": "no"},
+                require_queued=True,
+            )
         if not view["stalled"]:
-            raise NotStalled("only an attempt shown as stopped can be abandoned")
+            raise NotStalled("only a queued or stalled attempt can be abandoned")
         transport = self.transports.get(view["target"]["adapter"])
         ref = _latest_ref(view)
         if ref and hasattr(transport, "stop"):

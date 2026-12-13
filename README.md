@@ -79,6 +79,8 @@ agent-handoff agent route --name pool:antigravity --role implementer
 
 Pass `--fallback-model` to `agent add` to name models to use when one hits its quota, and `agent unblock --name <profile>` to lift a pause.
 
+Add `--hold-for-quota` to a Codex profile outside a pool to keep queued work waiting until a fresh quota reading shows room above the reserves. The board allows one active attempt by default. Set `--max-active` to a value from 1 to 10 to change the limit. Use `agent unblock --name <profile>` to resume after a failure or after signing in again. A quota pause with a known reset time ends automatically. Use **Withdraw** in the card drawer or `board withdraw --attempt AT-n` to cancel queued work.
+
 ### Sessions
 Inspect Orca agent terminals and attach a board card to a terminal that does not have one yet:
 

@@ -8,13 +8,15 @@ from __future__ import annotations
 import hashlib
 import json
 import sqlite3
-from datetime import datetime
+from datetime import datetime, timezone
 from pathlib import Path
 
 from . import attempt_worktrees
+from .agents import AgentProfile, AgentRegistry
 from .attempts import ACTIVE_STATES, DISPLAY, InvalidTransition, check_transition
 from .lifecycle import READ_ONLY_ROLES
-from .errors import BoardError, InvalidInput, NotFound, VerifierNotIndependent
+from .errors import BoardError, InvalidInput, NotFound, TransportError, VerifierNotIndependent
+from .quota_hold import Hold, QuotaReading, quota_hold
 from .store import utc_now
 
 CLAIM_STATE = "claimed"
@@ -290,24 +292,161 @@ def transition(conn: sqlite3.Connection, attempt_id: str, to_state: str, evidenc
     ).rowcount
     if changed != 1:
         raise InvalidTransition(f"attempt {attempt_id} changed concurrently")
+    if current == "queued":
+        _delete_setting(conn, f"held:{attempt_id}")
     _log(conn, attempt_id, current, to_state, evidence)
 
 
-def claim_next(conn: sqlite3.Connection, worker_id: str) -> dict | None:
-    """Atomically take the oldest queued attempt. Two workers can never both win the same row."""
-    row = conn.execute("SELECT attempt_id FROM attempts WHERE state = 'queued' ORDER BY seq LIMIT 1").fetchone()
-    if row is None:
-        return None
+def _setting(conn: sqlite3.Connection, key: str) -> str | None:
+    row = conn.execute("SELECT value FROM settings WHERE key = ?", (key,)).fetchone()
+    return row["value"] if row else None
+
+
+def _save_setting(conn: sqlite3.Connection, key: str, value: str) -> None:
+    conn.execute(
+        "INSERT INTO settings (key, value, updated_at) VALUES (?, ?, ?)"
+        " ON CONFLICT (key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at"
+        " WHERE settings.value != excluded.value",
+        (key, value, utc_now()),
+    )
+
+
+def _delete_setting(conn: sqlite3.Connection, key: str) -> None:
+    conn.execute("DELETE FROM settings WHERE key = ?", (key,))
+
+
+def _profile_hold(
+    conn: sqlite3.Connection, registry: AgentRegistry, name: str, now: datetime,
+) -> tuple[AgentProfile | None, Hold | None, str | None]:
+    """Return the holding profile, any existing hold, and any new failure to acknowledge."""
+    try:
+        profile = registry.get(name)
+    except NotFound:
+        return None, None, None
+    if not profile.hold_for_quota:
+        return None, None, None
+
+    ack = _setting(conn, f"hold_ack:{name}")
+    paused = False
+    try:
+        registry.usable_model(name, now=now)
+    except TransportError as error:
+        if error.code in ("agent_disabled", "agent_expired", "unknown_agent"):
+            return None, None, None
+        auto_paused = ack and profile.blocks.get("*", {}).get("cause") == "failed"
+        if auto_paused:
+            return profile, Hold("previous_failed"), None
+        paused = True
+
+    # The part after @ selects a worktree. All worktrees for one profile share its queue.
+    profile_attempts = (
+        " FROM attempts a JOIN dispatch_intents i ON i.intent_key = a.intent_key"
+        " WHERE json_extract(i.input_json, '$.target.adapter') = 'orca-orchestration'"
+        " AND (json_extract(i.input_json, '$.target.session_ref') = ?"
+        " OR instr(json_extract(i.input_json, '$.target.session_ref'), ?) = 1)"
+    )
+    params = (name, f"{name}@")
+    ended = conn.execute(
+        "SELECT a.attempt_id, a.state" + profile_attempts
+        + " AND a.state IN ('succeeded', 'failed', 'cancelled') ORDER BY a.updated_at DESC,"
+        " (SELECT MAX(e.rowid) FROM attempt_events e WHERE e.attempt_id = a.attempt_id AND e.to_state = a.state)"
+        " DESC LIMIT 1",
+        params,
+    ).fetchone()
+    failure = ended["attempt_id"] if ended and ended["state"] == "failed" and ended["attempt_id"] != ack else None
+    if paused:
+        return profile, Hold("paused"), failure
+    if failure is not None:
+        return profile, Hold("previous_failed"), failure
+
+    active = conn.execute(
+        "SELECT COUNT(*)" + profile_attempts + " AND a.state IN ('claimed', 'accepted', 'running', 'unknown_sent')",
+        params,
+    ).fetchone()[0]
+    if active >= profile.max_active:
+        return profile, Hold("busy"), None
+
+    saved = _setting(conn, f"hold_quota:{name}")
+    if saved:
+        entry = json.loads(saved)
+        if now < datetime.fromisoformat(entry["retry_at"]):
+            until = datetime.fromisoformat(entry["until"]) if entry["until"] else None
+            return profile, Hold(entry["reason"], until), None
+    return profile, None, None
+
+
+def _queued_attempts(conn: sqlite3.Connection):
+    return conn.execute(
+        "SELECT a.attempt_id, json_extract(i.input_json, '$.target.adapter') AS adapter,"
+        " json_extract(i.input_json, '$.target.session_ref') AS session_ref"
+        " FROM attempts a JOIN dispatch_intents i ON i.intent_key = a.intent_key"
+        " WHERE a.state = 'queued' ORDER BY a.seq"
+    )
+
+
+def quota_read_needed(conn: sqlite3.Connection, registry: AgentRegistry, now: datetime) -> bool:
+    seen = set()
+    for row in _queued_attempts(conn):
+        if row["adapter"] != "orca-orchestration":
+            return False
+        name = row["session_ref"].partition("@")[0]
+        if name in seen:
+            continue
+        seen.add(name)
+        profile, held, _ = _profile_hold(conn, registry, name, now)
+        if held is None:
+            return profile is not None
+    return False
+
+
+def claim_next(
+    conn: sqlite3.Connection, worker_id: str, registry: AgentRegistry,
+    reading: QuotaReading | None = None, now: datetime | None = None,
+) -> dict | None:
+    """Check capacity and claim the oldest eligible attempt inside the same write transaction."""
+    moment = now or datetime.now(timezone.utc)
+    decisions: dict[str, Hold | None] = {}
+    for row in _queued_attempts(conn):
+        attempt_id = row["attempt_id"]
+        held = None
+        if row["adapter"] == "orca-orchestration":
+            name = row["session_ref"].partition("@")[0]
+            if name not in decisions:
+                profile, held, failure = _profile_hold(conn, registry, name, moment)
+                if failure is not None:
+                    if held.reason == "previous_failed":
+                        registry.block(name, "failed", when=moment)
+                    else:
+                        _delete_setting(conn, f"hold_quota:{name}")
+                    _save_setting(conn, f"hold_ack:{name}", failure)
+                if profile is not None and held is None:
+                    held = quota_hold(profile, reading.snapshot if reading else None)
+                    key = f"hold_quota:{name}"
+                    if reading and held:
+                        entry = {**held.view(), "retry_at": held.retry_at(reading.read_at).isoformat()}
+                        _save_setting(conn, key, json.dumps(entry))
+                    elif held is None:
+                        _delete_setting(conn, key)
+                decisions[name] = held
+            held = decisions[name]
+        if held is None:
+            return _claim(conn, worker_id, attempt_id)
+        _save_setting(conn, f"held:{attempt_id}", json.dumps(held.view()))
+    return None
+
+
+def _claim(conn: sqlite3.Connection, worker_id: str, attempt_id: str) -> dict | None:
     now = utc_now()
     changed = conn.execute(
         "UPDATE attempts SET state = 'claimed', claimed_by = ?, claimed_at = ?, updated_at = ?"
         " WHERE attempt_id = ? AND state = 'queued'",
-        (worker_id, now, now, row["attempt_id"]),
+        (worker_id, now, now, attempt_id),
     ).rowcount
     if changed != 1:
         return None
-    _log(conn, row["attempt_id"], "queued", CLAIM_STATE, {"worker": worker_id})
-    return attempt_view(conn, row["attempt_id"])
+    _delete_setting(conn, f"held:{attempt_id}")
+    _log(conn, attempt_id, "queued", CLAIM_STATE, {"worker": worker_id})
+    return attempt_view(conn, attempt_id)
 
 
 def resend(conn: sqlite3.Connection, intent_key: str, created_by: str, confirm_unknown: bool = False) -> dict:
@@ -362,6 +501,7 @@ def attempt_view(conn: sqlite3.Connection, attempt_id: str) -> dict:
     session = session_info(conn, attempt_id, events, row["state"])
     worktree = worktree_info(conn, attempt_id, row["state"])
     stalled = stall_info(conn, attempt_id, row["state"])
+    held = _setting(conn, f"held:{attempt_id}") if row["state"] == "queued" else None
     messages = inbox_info(conn, attempt_id, row["state"])
     checks = check_info(conn, attempt_id, row["step_id"], row["state"])
     return {
@@ -386,6 +526,7 @@ def attempt_view(conn: sqlite3.Connection, attempt_id: str) -> dict:
         "session": session,
         "worktree": worktree,
         "stalled": stalled,
+        "held": json.loads(held) if held else None,
         "messages": messages,
         "model_choice": _model_choice(events),
         "checks": checks,

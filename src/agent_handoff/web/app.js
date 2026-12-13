@@ -506,6 +506,7 @@ function taskStatus(state, reasons = [], activeLabel) {
 }
 function attemptStatus(attempt) {
   if (!attempt) return ['waiting', 'Waiting to start'];
+  if (attempt.state === 'queued' && attempt.held) return ['waiting', holdLabel(attempt.held)];
   if (attempt.messages?.length) {
     if (attempt.messages.some((msg) => msg.type === 'question')) return ['attention', 'Question'];
     if (!attempt.stalled) return ['attention', 'Escalation'];
@@ -514,11 +515,32 @@ function attemptStatus(attempt) {
   const tones = { running: 'running', claimed: 'running', unknown_sent: 'attention', succeeded: 'done', failed: 'failed', cancelled: 'failed' };
   return [tones[attempt.state] || 'waiting', attempt.label];
 }
+function holdLabel({ reason, until }) {
+  if (reason === 'quota_low') {
+    const reset = new Date(until || NaN);
+    if (Number.isNaN(reset.getTime())) return 'Waiting: Codex quota is below the reserve';
+    const now = new Date();
+    const time = reset.toLocaleTimeString(undefined, { hour: '2-digit', minute: '2-digit', hourCycle: 'h23' });
+    const day = reset.toDateString() === now.toDateString() ? '' : reset.toLocaleDateString(undefined, {
+      month: 'short', day: 'numeric', year: reset.getFullYear() === now.getFullYear() ? undefined : 'numeric',
+    });
+    return `Waiting: Codex quota resets ${day ? day + ' ' : ''}${time}`;
+  }
+  const labels = {
+    busy: 'Waiting: another Codex task is running',
+    previous_failed: 'Waiting: the last Codex task failed; lift the pause to continue',
+    quota_unknown: 'Waiting: quota could not be read',
+    paused: 'Waiting: Codex is paused',
+  };
+  return labels[reason] || 'Queued';
+}
 function statusIcon(tone, className = 'status-icon') {
   return h('span', { className: `${className} tone-${tone}`, 'aria-hidden': 'true', text: statusIcons[tone] });
 }
 function statusLabel([tone, label], className = 'status-line') {
-  return h('span', { className: `${className} tone-${tone}` }, statusIcon(tone), label);
+  const text = document.createTextNode('');
+  text.textContent = label ?? '';
+  return h('span', { className: `${className} tone-${tone}` }, statusIcon(tone), text);
 }
 function reasonList(reasons) {
   return h('ul', { className: 'reasons', role: 'list' }, reasons.map((reason) =>
@@ -596,7 +618,7 @@ async function refreshOpenDetail(card) {
   const drawer = drawerRefresh;
   if (!drawer || drawer.id !== currentId) return;
   if (card) {
-    const fingerprint = JSON.stringify([card.status, card.reasons, card.step_states, card.active_label, card.revision, card.updated_at]);
+    const fingerprint = JSON.stringify([card.status, card.reasons, card.step_states, card.active_label, card.revision, card.updated_at, card.held]);
     if (drawer.fingerprint !== null && drawer.fingerprint !== fingerprint) drawer.due = true;
     drawer.fingerprint = fingerprint;
   }
@@ -1050,6 +1072,8 @@ function renderStep(step, chooseStep, sendLabel, results = [], openSteps = null,
       children.push(h('p', { text: 'Check the target before sending again' }), h('label', { className: 'checkbox' }, check, 'I understand it may be sent twice'), send);
     }
     if (latest.stalled) children.push(renderStalled(latest));
+    if (latest.state === 'queued') children.push(confirmAttemptAction(
+      'Withdraw', 'Withdraw this attempt?', (button) => abandonAttempt(latest.attempt_id, button)));
     if (latest.messages?.length) children.push(renderMessages(latest, replies));
     const agent = latest.target?.expect?.agent;
     const choice = modelChoiceText(latest);
@@ -1370,26 +1394,30 @@ function checkActions(attemptId, index, showCheck) {
   form.hidden = true;
   return h('div', { className: 'check-actions' }, actions, form);
 }
-function closeSessionControls(attemptId) {
-  const close = h('button', { type: 'button', className: 'danger', text: 'Close session', onclick: () => {
-    close.hidden = true;
+function confirmAttemptAction(label, question, submit) {
+  const opener = h('button', { type: 'button', className: 'danger', text: label, onclick: () => {
+    opener.hidden = true;
     confirmation.hidden = false;
     no.focus();
   } });
   const yes = h('button', { type: 'button', className: 'danger', text: 'Yes', onclick: async () => {
     no.disabled = true;
-    await updateAttemptControl(attemptId, 'close-session', yes, 'Session closed');
+    await submit(yes);
     no.disabled = false;
   } });
   const no = h('button', { type: 'button', className: 'secondary', text: 'No', onclick: () => {
     confirmation.hidden = true;
-    close.hidden = false;
-    close.focus();
+    opener.hidden = false;
+    opener.focus();
   } });
-  const confirmation = h('div', { className: 'actions', role: 'group', 'aria-label': 'Close it?' },
-    h('span', { className: 'note', text: 'Close it?' }), yes, no);
+  const confirmation = h('div', { className: 'actions', role: 'group', 'aria-label': question },
+    h('span', { className: 'note', text: question }), yes, no);
   confirmation.hidden = true;
-  return h('div', {}, close, confirmation);
+  return h('div', {}, opener, confirmation);
+}
+function closeSessionControls(attemptId) {
+  return confirmAttemptAction('Close session', 'Close it?',
+    (button) => updateAttemptControl(attemptId, 'close-session', button, 'Session closed'));
 }
 async function updateAttemptControl(attemptId, action, button, message) {
   if (button.disabled) return;

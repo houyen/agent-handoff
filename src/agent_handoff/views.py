@@ -184,6 +184,7 @@ def derive_status(conn: sqlite3.Connection, task_id: str, board: Board | None = 
     reasons: list[str] = []
     active_label: str | None = None
     active_agent: str | None = None
+    holds: dict[str, dict] = {}
     step_states: list[str] = []  # one per step, in order: waiting, running, stalled, attention, done, failed
     done_steps = 0
 
@@ -210,6 +211,8 @@ def derive_status(conn: sqlite3.Connection, task_id: str, board: Board | None = 
         state = latest["state"]
         if state in ACTIVE:
             shown = intents.attempt_view(conn, latest["attempt_id"])
+            if shown["held"]:
+                holds[shown["attempt_id"]] = shown["held"]
             active_label = active_label or shown["label"]
             active_agent = active_agent or agent_label(shown)
             messages = shown.get("messages") or []
@@ -282,6 +285,7 @@ def derive_status(conn: sqlite3.Connection, task_id: str, board: Board | None = 
         "steps_done": done_steps,
         "active_label": active_label,
         "active_agent": active_agent,
+        "held": holds or None,
         "step_states": step_states,
     }
 
@@ -339,6 +343,7 @@ def board_overview(
                 "active_label": derived["active_label"],
                 "agent": derived["active_agent"],
                 "step_states": derived["step_states"],
+                "held": derived["held"],
             }
         )
     return {
@@ -476,6 +481,7 @@ def attempt_detail(board: Board, attempt_id: str) -> dict:
         "task_id": view["task_id"],
         "step_id": view["step_id"],
         "state": view["state"],
+        "held": view["held"],
         "number": view["number"],
         "last_event": None if last is None else {"to": last["to"], "evidence": last["evidence"], "at": last["at"]},
         "messages": view["messages"],

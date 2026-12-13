@@ -11,6 +11,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from . import apply_diff, intents, repos, views
+from .agents import AgentRegistry
 from .roles import RoleBriefs
 from .attempts import ACTIVE_STATES
 from .blobs import list_blob_hashes, store_blob, verify_blob
@@ -25,6 +26,7 @@ from .errors import (
     RevisionConflict,
 )
 from .store import Store, utc_now
+from .quota_hold import QuotaReading
 from .usage import UsageLog
 
 ROLES = ("planner", "researcher", "implementer", "verifier", "recorder", "user")
@@ -79,8 +81,10 @@ def _validate_anchors(anchors: list[dict]) -> list[dict]:
 
 
 class Board:
-    def __init__(self, home: Path | str, shared_across_threads: bool = False, roles_dir: Path | str | None = None):
+    def __init__(self, home: Path | str, shared_across_threads: bool = False, roles_dir: Path | str | None = None,
+                 agent_registry: AgentRegistry | None = None):
         self.store = Store(home, shared_across_threads=shared_across_threads)
+        self.agent_registry = agent_registry if agent_registry is not None else AgentRegistry(self.store.home / "agents.json")
         self.briefs = RoleBriefs(roles_dir)
         self.usage = UsageLog(self.store)
 
@@ -824,15 +828,24 @@ class Board:
             )]
             return sum(1 for key in keys if intents.try_release(conn, key))
 
-    def claim_next(self, worker_id: str) -> dict | None:
+    def quota_read_needed(self, now: datetime) -> bool:
+        return intents.quota_read_needed(self.store.conn, self.agent_registry, now)
+
+    def claim_next(self, worker_id: str, reading: QuotaReading | None = None, now: datetime | None = None) -> dict | None:
         with self.store.transaction() as conn:
             row = conn.execute("SELECT value FROM settings WHERE key = 'dispatch_enabled'").fetchone()
             if row is not None and row["value"] != "1":
                 return None  # checked inside the claim's own transaction: a pause cannot be raced
-            return intents.claim_next(conn, worker_id)
+            return intents.claim_next(conn, worker_id, self.agent_registry, reading, now)
 
-    def transition_attempt(self, attempt_id: str, to_state: str, evidence: dict) -> dict:
+    def transition_attempt(self, attempt_id: str, to_state: str, evidence: dict, *, require_queued: bool = False) -> dict:
         with self.store.transaction() as conn:
+            if require_queued:
+                row = conn.execute("SELECT state FROM attempts WHERE attempt_id = ?", (attempt_id,)).fetchone()
+                if row is None:
+                    raise NotFound(f"attempt {attempt_id} not found")
+                if row["state"] != "queued":
+                    raise intents.NotStalled("the attempt is no longer queued")
             intents.transition(conn, attempt_id, to_state, evidence)
             view = intents.attempt_view(conn, attempt_id)
             if to_state == "succeeded":

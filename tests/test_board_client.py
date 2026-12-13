@@ -220,6 +220,17 @@ class BoardClientCliTest(TempDirTestCase):
         self.assertTrue(payload["ok"])
         return payload["result"]
 
+    def test_board_withdraw_cancels_a_queued_attempt_through_the_service(self):
+        task = self.seed.create_task(self.repo, "Withdraw from the CLI")["task_id"]
+        step = self.seed.add_step(task, "write it", "implementer")["step_id"]
+        queued = self.seed.submit_intent(task, step, {"adapter": "orca-orchestration", "session_ref": "agy"})
+        attempt, = queued["attempt_ids"]
+        self.assertEqual(self.ok("board", "withdraw", "--url", self.service.origin, "--attempt", attempt),
+                         {"attempt_id": attempt, "state": "cancelled"})
+        self.assertEqual(self.seed.get_attempt(attempt)["events"][-1]["evidence"]["reason"], "withdrawn")
+        self.assertEqual(self.orca.start_calls(), [])
+        self.assertEqual(self.orca.stops, [])
+
     def test_a_coordinator_can_fix_steps_and_rename_a_card_over_http(self):
         url = self.service.origin
         task_id = self.ok("board", "card", "create", "--url", url, "--repo", str(self.repo), "--title", "Typo titel")["task_id"]

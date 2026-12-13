@@ -1,3 +1,5 @@
+from unittest.mock import patch
+
 from orchestration_fake import FakeOrchestration
 from support import TempDirTestCase, make_git_repo
 from test_board_actions import ServiceCase
@@ -72,6 +74,33 @@ class StalledApiTest(ServiceCase):
     def test_a_working_agent_cannot_be_abandoned(self):
         _, attempt = self.sent_attempt()
         self.assertEqual(self.error_code("POST", f"/api/attempts/{attempt}/abandon", {}, status=400), "not_stalled")
+        self.assertEqual(self.orca.stops, [])
+
+    def test_withdrawal_refuses_a_claim_committed_after_it_reads_queued(self):
+        task = self.seed.create_task(self.repo_a, "Race a claim")["task_id"]
+        step = self.seed.add_step(task, "write it", "implementer")["step_id"]
+        target = {"adapter": "orca-orchestration", "session_ref": "codex-main"}
+        queued = self.seed.submit_intent(task, step, target)
+        attempt, = queued["attempt_ids"]
+        read_attempt = self.service.board.get_attempt
+
+        def claim_after_read(attempt_id):
+            view = read_attempt(attempt_id)
+            self.assertEqual(view["state"], "queued")
+            board = Board(self.home)
+            try:
+                self.assertEqual(board.claim_next("competing-worker")["attempt_id"], attempt_id)
+            finally:
+                board.close()
+            return view
+
+        with patch.object(self.service.board, "get_attempt", side_effect=claim_after_read):
+            self.assertEqual(self.error_code("POST", f"/api/attempts/{attempt}/abandon", {}, status=400),
+                             "not_stalled")
+        view = self.seed.get_attempt(attempt)
+        self.assertEqual(view["state"], "claimed")
+        self.assertEqual([event["to"] for event in view["events"]], ["queued", "claimed"])
+        self.assertEqual(self.orca.start_calls(), [])
         self.assertEqual(self.orca.stops, [])
 
     def test_unknown_attempts_and_non_user_tokens_are_refused(self):

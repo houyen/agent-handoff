@@ -317,6 +317,11 @@ def quota(
         sleep(min(interval, remaining))
 
 
+def withdraw_attempt(url: str | None, home: Path | str, attempt_id: str) -> dict:
+    path = f"/api/attempts/{quote(attempt_id, safe='')}/abandon"
+    return _post(url, home, "withdraw", path, {})
+
+
 def reply_attempt(
     url: str | None,
     home: Path | str,
