@@ -14,6 +14,7 @@ from datetime import datetime, timezone
 
 from . import views
 from .board import Board
+from .session_cleanup import OPEN_MARKS
 
 BUSINESS_EVENTS = frozenset({
     "task_created", "task_renamed", "step_added", "step_updated", "step_removed",
@@ -51,8 +52,9 @@ def _collect_stale_sessions(
         " JOIN settings sm ON sm.key = 'session:' || a.attempt_id"
         " LEFT JOIN settings ko ON ko.key = 'keepopen:' || a.attempt_id"
         " WHERE a.state = 'succeeded'"
-        "   AND sm.value IN ('kept_open', 'writer_open')"
-        "   AND ko.key IS NULL"
+        "   AND sm.value IN (?, ?)"
+        "   AND ko.key IS NULL",
+        OPEN_MARKS,
     ).fetchall()
     done_by_task: dict[str, bool] = {}
     entries: list[dict] = []
@@ -123,7 +125,8 @@ def _model_routing(rows: list[dict]) -> dict:
             "quota_limits_without_route": len(limited_attempts - routes_by_attempt.keys())}
 
 
-def usage_report(board: Board, repo_id: str | None = None, since: str | None = None) -> dict:
+def usage_report(board: Board, repo_id: str | None = None, since: str | None = None,
+                 *, session_observations: dict | None = None) -> dict:
     sql, args = "SELECT * FROM usage_events WHERE 1=1", []
     if repo_id:
         sql += " AND repo_id = ?"
@@ -190,6 +193,9 @@ def usage_report(board: Board, repo_id: str | None = None, since: str | None = N
     turnaround = {"count": len(gaps), "median": round(statistics.median(gaps), 1) if gaps else None,
                   "max": round(max(gaps), 1) if gaps else None}
     all_stale = _collect_stale_sessions(board)
+    observations = session_observations or {}
+    session_counts = Counter(observations.get(row["attempt_id"], {}).get("presence", "unconfirmed")
+                             for row in all_stale)
 
     return {
         "events": len(rows),
@@ -211,5 +217,8 @@ def usage_report(board: Board, repo_id: str | None = None, since: str | None = N
         "errors": [{"code": n, "count": c} for n, c in sorted(errors.items(), key=lambda kv: (-kv[1], kv[0]))],
         "stale_sessions": all_stale[:STALE_SESSION_LIMIT],
         "stale_sessions_total": len(all_stale),
+        "stale_sessions_confirmed_open": session_counts["open"],
+        "stale_sessions_confirmed_gone": session_counts["gone"],
+        "stale_sessions_unconfirmed": session_counts["unconfirmed"],
         "note": "Actions count successful POST requests, including replays. Turnaround is the gap to the next human POST on the same card. Card span covers the events in this report window.",
     }

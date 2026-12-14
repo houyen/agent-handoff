@@ -1,0 +1,342 @@
+import json
+import subprocess
+import sys
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+from threading import Event
+from unittest.mock import patch
+
+from agent_handoff import board_signin
+from agent_handoff.dispatch import Dispatcher
+from agent_handoff.errors import TransportError
+from agent_handoff.orca_cli import OrcaCli
+from agent_handoff.orca_worker_transport import OrcaWorkerTransport
+from agent_handoff.usage_report import usage_report
+from agent_handoff.worktree_manager import WorktreeManager
+import test_keep_open
+from support import SRC
+from test_board_actions import ServiceCase
+
+PATH = "/api/sessions/cleanup"
+
+
+class SessionCleanupTest(ServiceCase):
+    setUp = test_keep_open.KeepOpenTest.setUp
+    delegated_attempt = test_keep_open.KeepOpenTest.delegated_attempt
+    store_artifact = test_keep_open.KeepOpenTest.store_artifact
+
+    def marked(self, *, done=True, finished=True, mark="kept_open"):
+        task, attempt = self.delegated_attempt("implementer")
+        dispatch = list(self.orca.dispatches)[-1]
+        if not done:
+            self.seed.add_step(task, "Approve", "user")
+        if finished:
+            self.orca.set_state(dispatch, "succeeded")
+            self.orca.set_activity(dispatch, "idle")
+            self.seed.complete_attempt(attempt, "succeeded", {})
+        self.seed.set_session_mark(attempt, mark)
+        return task, attempt, dispatch
+
+    def share(self, attempt):
+        """Record the attempt as one that ran in a reused agent terminal."""
+        self.seed.store.execute_write(
+            "UPDATE attempt_events SET evidence_json = json_set(evidence_json, '$.ref.reused_terminal', json('true'))"
+            " WHERE attempt_id = ? AND json_extract(evidence_json, '$.ref.dispatch_id') IS NOT NULL", (attempt,))
+
+    def preview(self):
+        return self.result("GET", PATH)["sessions"]
+
+    def apply(self, path=PATH):
+        rows = []
+        while True:
+            batch = self.result("POST", path, {})
+            rows.extend(batch["sessions"])
+            if batch["next_after"] is None:
+                return rows
+            path = f"{PATH}?after={batch['next_after']}"
+
+    def test_finishing_later_reconciles_old_failed_mark_after_dispatcher_restart(self):
+        task, attempt = self.delegated_attempt("implementer")
+        dispatch = next(iter(self.orca.dispatches))
+        self.store_artifact(task)
+        self.orca.set_state(dispatch, "failed")
+        self.orca.set_activity(dispatch, "idle")
+        self.seed.complete_attempt(attempt, "failed", {})
+        self.service.collect_now()
+        self.assertEqual(self.seed.session_mark(attempt), "kept_open")
+        intent = self.seed.get_attempt(attempt)["intent_key"]
+        later = self.seed.resend(intent)["attempt_id"]
+        self.result("POST", "/api/dispatch/run", {})
+        self.seed.complete_attempt(later, "succeeded", {})
+        # A new dispatcher also sees marks made before downtime.
+        Dispatcher(self.seed, {"orca-orchestration": self.worker}).manage_sessions()
+        self.assertEqual(self.seed.session_mark(attempt), "released")
+        self.assertIn(dispatch, self.orca.releases)
+
+    def test_accepting_a_later_result_settles_a_previous_kept_mark(self):
+        task, attempt = self.delegated_attempt("implementer")
+        dispatch = next(iter(self.orca.dispatches))
+        self.orca.set_state(dispatch, "failed")
+        self.seed.complete_attempt(attempt, "failed", {})
+        self.seed.set_session_mark(attempt, "kept_open")
+        later = self.seed.resend(self.seed.get_attempt(attempt)["intent_key"])["attempt_id"]
+        self.result("POST", "/api/dispatch/run", {})
+        self.seed.complete_attempt(later, "failed", {})
+        self.result("POST", f"/api/attempts/{later}/accept-result", {"event_id": "ab10-accept"})
+        self.service.collect_now()
+        self.assertEqual(self.seed.session_mark(attempt), "released")
+
+    def test_preview_reads_only_and_apply_twice_releases_once(self):
+        _, live, live_dispatch = self.marked()
+        _, gone, gone_dispatch = self.marked(mark="writer_open")
+        self.orca.dispatches[gone_dispatch]["terminal_state"] = "released"
+        before = list(self.seed.store.conn.iterdump())
+        rows = {row["attempt_id"]: row for row in self.preview()}
+        self.assertEqual(list(self.seed.store.conn.iterdump()), before)
+        self.assertEqual(rows[live]["action"], "release")
+        self.assertEqual(rows[gone]["action"], "clear mark")
+        self.assertEqual(self.orca.releases, [])
+        self.assertEqual(len(self.apply()), 2)
+        self.assertEqual(self.apply(), [])
+        self.assertEqual(self.orca.releases, [live_dispatch])
+        self.assertEqual(self.orca.stops, [])
+        self.assertEqual(self.seed.session_mark(gone), "released")
+
+    def test_leave_reasons(self):
+        _, keep, _ = self.marked()
+        self.seed.request_keep_open(keep)
+        _, question, _ = self.marked()
+        self.seed.set_inbox_state(question, {"messages": [{"type": "question", "message_id": "q"}]})
+        _, unfinished, _ = self.marked(finished=False)
+        _, card, _ = self.marked(done=False)
+        task, handed, dispatch = self.marked()
+        self.seed.bind_session(task, "orca-terminal", self.orca.dispatches[dispatch]["assignee_handle"])
+        _, foreign, dispatch = self.marked()
+        ref = self.orca.dispatches[dispatch]
+        next(run for run in self.orca.runs if run["id"] == ref["run_id"])["objective"] = "[board:other.req-AT-1]"
+        _, dirty, _ = self.marked()
+        self.orca.workspaces = self.tmp / "workspaces"
+        self.orca.workspaces.mkdir()
+        manager = WorktreeManager(self.seed, OrcaCli(binary="/fake/orca", runner=self.orca), "ab10")
+        copy = manager.prepare(dirty, str(self.repo_a))
+        (Path(copy["path"]) / "unsaved.txt").write_text("Keep this work.\n")
+        _, unknown, dispatch = self.marked()
+        self.orca.dispatches[dispatch]["terminal_state"] = "release_unknown"
+        _, running, dispatch = self.marked()
+        self.orca.set_state(dispatch, "running")
+        _, handoff, dispatch = self.marked()
+        self.orca.dispatches[dispatch]["ownership"] = "user_owned"
+        _, host_keep, dispatch = self.marked()
+        self.orca.dispatches[dispatch]["retained_reason"] = "user_kept"
+        _, host_question, dispatch = self.marked()
+        self.orca.dispatches[dispatch]["agent_wait"] = {"reason": "prompt awaiting input"}
+        _, busy, dispatch = self.marked()
+        self.orca.set_activity(dispatch, "working")
+
+        rows = {row["attempt_id"]: row for row in self.apply()}
+        for attempt, reason in ((keep, "user keep-open"), (question, "open question"),
+                                (unfinished, "unfinished attempt"), (card, "unfinished card"),
+                                (handed, "terminal handed to the user"), (foreign, "another home or namespace"),
+                                (dirty, "unsaved working-copy changes"), (unknown, "unknown host state"),
+                                (running, "unfinished host worker"), (busy, "unfinished host worker"),
+                                (handoff, "terminal handed to the user"), (host_keep, "user keep-open"),
+                                (host_question, "open question")):
+            with self.subTest(attempt=attempt):
+                self.assertEqual((rows[attempt]["action"], rows[attempt]["reason"]), ("leave", reason))
+                self.assertEqual(self.seed.session_mark(attempt), "kept_open")
+        self.assertEqual(self.orca.releases, [])
+        self.assertEqual(self.orca.stops, [])
+        self.assertTrue((Path(copy["path"]) / "unsaved.txt").is_file())
+
+    def test_a_finished_card_closes_the_writer_and_removes_its_saved_copy(self):
+        """Implementers leave their work uncommitted: once the board has saved it, nothing may hold the session."""
+        task, attempt = self.delegated_attempt("implementer")
+        dispatch = list(self.orca.dispatches)[-1]
+        self.orca.workspaces = self.tmp / "workspaces"
+        self.orca.workspaces.mkdir()
+        manager = WorktreeManager(self.seed, OrcaCli(binary="/fake/orca", runner=self.orca), "ab10")
+        copy = Path(manager.prepare(attempt, str(self.repo_a))["path"])
+        (copy / "result.txt").write_text("The result.\n")
+        self.store_artifact(task)
+        self.orca.set_state(dispatch, "succeeded")
+        self.seed.complete_attempt(attempt, "succeeded", {})
+        dispatcher = Dispatcher(self.seed, {"orca-orchestration": self.worker}, worktrees=manager)
+        for _ in range(3):
+            dispatcher.manage_sessions()
+            dispatcher.manage_worktrees()
+        self.assertEqual(self.seed.session_mark(attempt), "released")
+        self.assertEqual(self.orca.releases, [dispatch])
+        saved = self.seed.get_attempt(attempt)["worktree"]
+        self.assertEqual(saved["state"], "removed")
+        patch_bytes = Path(self.seed.open_artifact(saved["diff_artifact_id"])["path"]).read_bytes()
+        self.assertIn(b"+The result.", patch_bytes)
+
+    def test_work_added_after_the_save_holds_the_session(self):
+        _, attempt, _ = self.marked()
+        self.orca.workspaces = self.tmp / "workspaces"
+        self.orca.workspaces.mkdir()
+        manager = WorktreeManager(self.seed, OrcaCli(binary="/fake/orca", runner=self.orca), "ab10")
+        copy = Path(manager.prepare(attempt, str(self.repo_a))["path"])
+        (copy / "result.txt").write_text("Saved.\n")
+        manager.capture(attempt)
+        self.assertEqual(self.preview()[0]["action"], "release")
+        (copy / "result.txt").write_text("Newer.\n")
+        (row,) = self.apply()
+        self.assertEqual((row["action"], row["reason"]), ("leave", "unsaved working-copy changes"))
+        manager.capture(attempt)
+        manager.keep(attempt)
+        self.assertEqual(self.apply()[0]["reason"], "working copy kept for the user")
+        self.assertEqual(self.orca.releases, [])
+
+    def test_host_failure_leaves_the_mark_and_never_releases(self):
+        _, attempt, _ = self.marked()
+        before = list(self.seed.store.conn.iterdump())
+        with patch.object(self.worker._orchestration, "worker_details", side_effect=TransportError("host timed out")):
+            (row,) = self.apply()
+        self.assertEqual((row["action"], row["reason"]), ("leave", "host check failed"))
+        self.assertEqual(list(self.seed.store.conn.iterdump()), before)
+        self.assertEqual(self.seed.session_mark(attempt), "kept_open")
+        self.assertEqual(self.orca.releases, [])
+
+    def test_a_retained_release_receipt_keeps_the_mark(self):
+        _, attempt, _ = self.marked()
+        with patch.object(self.worker, "release", return_value={"state": "retained"}):
+            (row,) = self.apply()
+        self.assertEqual((row["action"], row["reason"]), ("leave", "host release failed"))
+        self.assertEqual(self.seed.session_mark(attempt), "kept_open")
+
+    def test_host_disappearance_requires_a_successful_observation(self):
+        _, attempt, dispatch = self.marked()
+        self.orca.dispatches[dispatch]["terminal_state"] = "release_unknown"
+        self.orca.set_activity(dispatch, "idle", liveness="exited")
+        (row,) = self.apply()
+        self.assertEqual(row["action"], "clear mark")
+        self.assertEqual(self.seed.session_mark(attempt), "released")
+        self.assertEqual(self.orca.releases, [])
+
+    def test_a_terminal_lost_in_a_host_restart_is_cleared_even_when_it_was_shared(self):
+        _, owned, first = self.marked()
+        _, shared, second = self.marked()
+        for dispatch in (first, second):
+            self.orca.set_activity(dispatch, "idle", liveness="unverifiable")
+        self.orca.dispatches[second]["ownership"] = "external"
+        self.share(shared)
+        listed = self.worker._cli.call
+        handles = [{"handle": self.orca.dispatches[d]["assignee_handle"]} for d in (first, second)]
+
+        def rows_for(result):
+            call = lambda *a, **k: result if a[:2] == ("terminal", "list") else listed(*a, **k)
+            with patch.object(self.worker._cli, "call", side_effect=call):
+                return {r["attempt_id"]: (r["action"], r["reason"])
+                        for r in Dispatcher(self.seed, {"orca-orchestration": self.worker})
+                        .cleanup_sessions(apply=True)["sessions"]}
+
+        self.assertEqual(rows_for({"terminals": handles}),
+                         {owned: ("leave", "unknown host state"), shared: ("leave", "shared agent terminal")})
+        self.assertEqual({v for v in rows_for({"terminals": [], "truncated": True}).values()},
+                         {("leave", "host check failed")})
+        self.assertEqual({v for v in rows_for({"terminals": []}).values()}, {("clear mark", "")})
+        self.assertEqual(self.seed.session_mark(shared), "released")
+        self.assertEqual((self.orca.releases, self.orca.stops), ([], []))
+
+    def test_a_live_shared_terminal_is_never_closed_and_asked_about_rarely(self):
+        _, attempt, _ = self.marked()
+        self.share(attempt)
+        dispatcher = Dispatcher(self.seed, {"orca-orchestration": self.worker})
+        dispatcher.manage_sessions()
+        asked = len(self.orca.calls)
+        self.assertGreater(asked, 0)
+        dispatcher.manage_sessions()
+        self.assertEqual(len(self.orca.calls), asked)
+        self.assertEqual(self.seed.session_mark(attempt), "kept_open")
+        self.assertEqual(self.orca.releases, [])
+
+    def test_interruption_during_a_batch_can_resume_from_the_beginning(self):
+        attempts = [self.marked()[1] for _ in range(3)]
+        stopped = Event()
+        release = self.worker.release
+
+        def release_then_interrupt(ref):
+            receipt = release(ref)
+            stopped.set()
+            return receipt
+
+        dispatcher = Dispatcher(self.seed, {"orca-orchestration": self.worker})
+        dispatcher.stopping = stopped.is_set
+        with patch.object(self.worker, "release", side_effect=release_then_interrupt):
+            result = dispatcher.cleanup_sessions(apply=True)
+        self.assertEqual(len(result["sessions"]), 1)
+        self.assertIsNotNone(result["next_after"])
+        self.assertEqual(self.seed.session_mark(attempts[0]), "released")
+        self.assertEqual(len(self.apply()), 2)
+        self.assertEqual(len(self.orca.releases), 3)
+
+    def test_host_observation_and_release_leave_the_service_and_writer_locks_free(self):
+        self.marked()
+        observe = self.worker.cleanup_observation
+        release = self.worker.release
+
+        def take_locks():
+            for lock in (self.service.lock, self.service._write_lock):
+                acquired = lock.acquire(blocking=False)
+                if acquired:
+                    lock.release()
+                self.assertTrue(acquired)
+
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            def outside_locks(action, *args):
+                pool.submit(take_locks).result(timeout=5)
+                return action(*args)
+
+            with patch.object(self.worker, "cleanup_observation", side_effect=lambda *a: outside_locks(observe, *a)):
+                with patch.object(self.worker, "release", side_effect=lambda *a: outside_locks(release, *a)):
+                    self.assertEqual(self.apply()[0]["action"], "release")
+
+    def test_release_lost_reply_can_be_reconciled(self):
+        _, attempt, dispatch = self.marked()
+        release = self.worker.release
+
+        def lost(ref):
+            release(ref)
+            raise TransportError("reply lost")
+
+        with patch.object(self.worker, "release", side_effect=lost):
+            self.apply()
+        self.assertEqual(self.seed.session_mark(attempt), "kept_open")
+        self.assertEqual(self.apply()[0]["action"], "clear mark")
+        self.assertEqual(self.orca.releases, [dispatch])
+
+    def test_batches_resume_and_automatic_host_calls_are_bounded(self):
+        attempts = [self.marked()[1] for _ in range(10)]
+        self.orca.calls.clear()
+        dispatcher = Dispatcher(self.seed, {"orca-orchestration": self.worker})
+        dispatcher.manage_sessions()
+        self.assertLessEqual(len(self.orca.calls), 32)
+        self.assertGreater(len(self.orca.releases), 0)
+        self.assertLess(len(self.orca.releases), len(attempts))
+        # Simulate interruption before processing further pages. A fresh caller can resume.
+        self.apply()
+        self.assertTrue(all(self.seed.session_mark(a) == "released" for a in attempts))
+        self.assertEqual(len(self.orca.releases), len(attempts))
+
+    def test_preview_cli_prints_one_line_per_attempt_and_usage_labels_host_evidence(self):
+        task, attempt, _ = self.marked()
+        self.seed.store.execute_write("UPDATE tasks SET updated_at = ? WHERE task_id = ?",
+                                     ("2000-01-01T00:00:00+00:00", task))
+        report = usage_report(self.seed)
+        self.assertEqual(report["stale_sessions_unconfirmed"], 1)
+        (row,) = self.preview()
+        report = usage_report(self.seed, session_observations={attempt: row})
+        self.assertEqual(report["stale_sessions_confirmed_open"], 1)
+        self.assertEqual(report["stale_sessions_unconfirmed"], 0)
+        (self.home / board_signin.FILE_NAME).write_text(json.dumps({board_signin.KEY: self.token}))
+        result = subprocess.run(
+            [sys.executable, "-m", "agent_handoff", "--home", str(self.home), "board",
+             "sessions", "cleanup", "--url", self.service.origin],
+            env={"PYTHONPATH": str(SRC)}, capture_output=True, text=True, timeout=15,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        (line,) = result.stdout.splitlines()
+        for word in (task, attempt, "kept_open", "retained", "release"):
+            self.assertIn(word, line)
+        self.assertEqual(self.orca.releases, [])

@@ -44,6 +44,10 @@ def _git(worktree, *args, index=None, data=None, output=subprocess.PIPE):
     return result.stdout
 
 
+def has_uncommitted_changes(worktree) -> bool:
+    return bool(_git(worktree, "--no-optional-locks", "status", "--porcelain", "--untracked-files=all"))
+
+
 def _resolve(worktree, rev, kind):
     return _git(worktree, "rev-parse", "--verify", "--end-of-options",
                 f"{rev}^{{{kind}}}").strip().decode("ascii")

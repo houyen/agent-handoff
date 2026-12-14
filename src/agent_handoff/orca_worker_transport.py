@@ -599,6 +599,52 @@ class OrcaWorkerTransport:
         return {"idle": idle, "state": status.state, "stage": status.stage,
                 "liveness": status.liveness, "terminal_state": status.terminal_state}
 
+    def cleanup_observation(self, request_id: str, ref: dict) -> dict | None:
+        """Inspect the worker owned by this board using read-only host commands."""
+        run_id, task_id, dispatch_id = (ref.get(key) for key in ("run_id", "task_id", "dispatch_id"))
+        if not all((run_id, task_id, dispatch_id)):
+            raise TransportError("incomplete worker reference", code="bad_output")
+        if not self._orchestration.owns_run(self._key(request_id), run_id):
+            return None
+        details = self._orchestration.worker_details(dispatch_id)
+        dispatch = details.get("dispatch") or {}
+        if (dispatch.get("id"), dispatch.get("taskId"), dispatch.get("runId")) != (dispatch_id, task_id, run_id):
+            raise TransportError("worker dispatch does not match the recorded reference", code="bad_output")
+        worker = details.get("worker") or {}
+        resource = details.get("terminalResource") or {}
+        projection = details.get("projection") or {}
+        projected_resource = projection.get("resource") or {}
+        handle = worker.get("agentTerminalHandle") or resource.get("terminalHandle")
+        ownership = projected_resource.get("state") or resource.get("ownershipState")
+        terminal_state = projected_resource.get("terminalState") or resource.get("releaseState")
+        liveness = (projection.get("liveness") or {}).get("verdict")
+        activity = (projection.get("stage") or {}).get("activity")
+        gone = terminal_state == "released" or ownership == "released"
+        is_local = not details.get("server") and (projection.get("host") or {}).get("kind") == "local"
+        # After a host restart the verdict stays "unverifiable" for good, so a full terminal list settles it.
+        if not gone and handle and liveness in ("exited", "unverifiable") and is_local:
+            gone = handle not in self._listed_terminals()
+        handed_off = (ownership in ("transferred", "user_owned", "external")
+                      or handle in self._lanes.items().values())
+        observation = details.get("observation") or {}
+        question = bool(observation.get("agentWait")) or any(
+            msg["type"] == "question" for msg in self.pending_messages(ref)
+        )
+        return {"handle": handle, "gone": gone, "handed_off": handed_off, "open_question": question,
+                "keep_open": resource.get("retainedReason") == "user_kept",
+                "state": worker.get("state"), "terminal_state": terminal_state,
+                "liveness": liveness, "activity": activity, "owned": ownership == "owned"}
+
+    def _listed_terminals(self) -> set[str]:
+        """Every terminal the host knows. A partial list is an error: absence from it would prove nothing."""
+        listed = self._cli.call("terminal", "list")
+        rows = listed.get("terminals")
+        if not isinstance(rows, list) or any(not isinstance(row, dict) or not row.get("handle") for row in rows):
+            raise TransportError("invalid host terminal list", code="bad_output")
+        if listed.get("truncated") or (listed.get("hostScope") or {}).get("omittedHostIds"):
+            raise TransportError("the host terminal list is incomplete", code="bad_output")
+        return {row["handle"] for row in rows}
+
     def _read_worker_tail(self, dispatch_id: str, limit: int = 30) -> list:
         try:
             return self._orchestration.worker_tail(dispatch_id, limit=limit)
@@ -644,12 +690,12 @@ class OrcaWorkerTransport:
             raise TransportError("no dispatch reference to stop", code="invalid_request")
         self._orchestration.stop(dispatch_id)
 
-    def release(self, ref: dict) -> None:
+    def release(self, ref: dict) -> dict:
         """Release the finished worker's terminal now. The host treats a repeat as a no-op."""
         dispatch_id = ref.get("dispatch_id")
         if not dispatch_id:
             raise TransportError("no dispatch reference to release", code="invalid_request")
-        self._orchestration.release(dispatch_id)
+        return self._orchestration.release(dispatch_id)
 
     # ---- mailbox -------------------------------------------------------------------------
 

@@ -25,6 +25,7 @@ from .intents import AlreadyReplied, NotStalled, NotSupervised, SessionReleased,
 from .board import CHECK_DEFAULT_SECONDS, Board
 from .errors import BoardError, EventConflict, InvalidInput, TransportError
 from .quota_hold import QuotaReading
+from .session_cleanup import OPEN_MARKS, SessionCleanup
 from .store import utc_now
 from .worktree_manager import WorktreeManager, parse_isolated
 from .lifecycle import Action, Opener, SessionFacts, decide
@@ -105,6 +106,7 @@ class Dispatcher:
         self.delivery_changed = lambda: None
         self.stopping = lambda: False
         self._clock = clock or (lambda: datetime.now(timezone.utc))
+        self.session_cleanup_after = 0
 
     # ---- normal path ---------------------------------------------------------------------
 
@@ -629,6 +631,8 @@ class Dispatcher:
     def _worktree_ready(self, view: dict) -> bool:
         session = view["session"]
         transport = self.transports.get(view["target"]["adapter"])
+        if self._uses_done_card_cleanup(view, self.board.session_mark(view["attempt_id"])):
+            return False
         if view["result_accepted"] and session and hasattr(transport, "release") and not session["reusable"]:
             return self.board.session_mark(view["attempt_id"]) == "released"
         return self._host_quiet(view) and not self.checks_pending(view)
@@ -647,6 +651,19 @@ class Dispatcher:
             return False
         return info["state"] in ("succeeded", "failed") or info["idle"]
 
+    def cleanup_sessions(self, **options) -> dict:
+        return SessionCleanup(self.board, self.transports, self._clock, self.stopping).batch(**options)
+
+    def _uses_done_card_cleanup(self, view, mark):
+        if mark not in OPEN_MARKS:
+            return False
+        transport = self.transports.get(view["target"]["adapter"])
+        if not hasattr(transport, "cleanup_observation"):
+            return False
+        from . import views
+
+        return views.derive_status(self.board.store.conn, view["task_id"], self.board)["status"] == "done"
+
     def manage_sessions(self) -> list[dict]:
         """Apply the session lifecycle policy to finished attempts. Returns the attempts whose session was released.
 
@@ -654,7 +671,10 @@ class Dispatcher:
         result is stored as an artifact and the host shows the worker settled; a writing role stays open for the
         user. Decisions that cannot change are marked, so a settled attempt costs no further host calls.
         """
-        released: list[dict] = []
+        batch = self.cleanup_sessions(after=self.session_cleanup_after, apply=True, automatic=True)
+        self.session_cleanup_after = batch["next_after"] or 0
+        released = [self.board.get_attempt(row["attempt_id"]) for row in batch["sessions"]
+                    if row["action"] in ("release", "clear mark")]
         for view in self.board.attempts_in_states(("succeeded", "failed")):
             if self.stopping():
                 break
@@ -666,6 +686,8 @@ class Dispatcher:
             if not ref or not hasattr(transport, "release") or mark == "released":
                 continue
             kept = self.board.keep_open_requested(attempt_id)
+            if self._uses_done_card_cleanup(view, mark):
+                continue
             if mark == "kept_open" and (kept or not accepted):
                 continue
             if accepted and kept:

@@ -130,6 +130,7 @@ class AgentHandoffService:
         self.lock = threading.RLock()  # request connection
         self.host_lock = threading.Lock()  # session/worktree effects, including their keep flags
         self._dispatch_pass_lock = threading.Lock()  # one dispatcher may fetch quota between claims
+        self._session_cleanup_after = 0
         self._collect_pass_lock = threading.Lock()  # acceptance commands can outlive the host phase
         self._repo_lock = threading.Lock()  # repository discovery and session-card binding
         self._drain = threading.Condition()
@@ -304,7 +305,10 @@ class AgentHandoffService:
                     return []
                 dispatcher = self._new_dispatcher(board)
                 moved = [{"attempt_id": v["attempt_id"], "state": v["state"]} for v in dispatcher.collect_completions()]
-                for operation in (dispatcher.manage_sessions, dispatcher.manage_worktrees,
+                dispatcher.session_cleanup_after = self._session_cleanup_after
+                dispatcher.manage_sessions()
+                self._session_cleanup_after = dispatcher.session_cleanup_after
+                for operation in (dispatcher.manage_worktrees,
                                   dispatcher.watch_stalls, dispatcher.watch_inbox,
                                   dispatcher.record_quota, dispatcher.manage_lanes):
                     if self._stopping.is_set():
@@ -347,6 +351,8 @@ class AgentHandoffService:
             ("GET", r"^/api/targets$", self._get_targets),
             ("GET", r"^/api/quota$", self._get_quota),
             ("GET", r"^/api/sessions$", self._get_sessions),
+            ("GET", r"^/api/sessions/cleanup$", self._get_session_cleanup),
+            ("POST", r"^/api/sessions/cleanup$", self._post_session_cleanup),
             ("POST", r"^/api/sessions/card$", self._post_session_card),
             ("POST", r"^/api/tasks$", self._post_task),
             ("GET", r"^/api/tasks/([^/]+)$", self._get_task),
@@ -424,6 +430,22 @@ class AgentHandoffService:
         with self.lock:
             sessions = list_sessions(self.board, data.get("sessions") or [], hide=self._board_started_terminals())
         return {"available": data.get("available", False), "note": data.get("note", ""), "sessions": sessions}
+
+    def _session_cleanup(self, who, query, *, apply):
+        who.require_user()
+        if self._dispatcher_factory is None:
+            raise ApiError(409, "no_dispatcher", "no transport is configured")
+        raw_after = _first(query, "after") or "0"
+        if not raw_after.isascii() or not raw_after.isdecimal() or len(raw_after) > 18:
+            raise InvalidInput("after must be a non-negative batch cursor")
+        with self._host_action_board() as board:
+            return self._new_dispatcher(board).cleanup_sessions(after=int(raw_after), apply=apply)
+
+    def _get_session_cleanup(self, who, query, _body):
+        return self._session_cleanup(who, query, apply=False)
+
+    def _post_session_cleanup(self, who, query, _body):
+        return self._session_cleanup(who, query, apply=True)
 
     def _post_session_card(self, who, _query, body):
         who.require_user()
@@ -1148,7 +1170,10 @@ class AgentHandoffService:
                             service._deferred.workspace = None
                             with service.board.usage.acting(actor, surface):
                                 result = handler(who, parse_qs(parsed.query), body, *match.groups())
-                                if method == "POST":  # a click or command; polling reads are not counted
+                                if method == "POST" and (
+                                    handler != service._post_session_cleanup
+                                    or any(row["action"] != "leave" for row in result["sessions"])
+                                ):
                                     self._record_action(handler, parsed.path, result, started)
                             if isinstance(result, _Raw):
                                 return self._send(200, result.data, result.content_type, {"Content-Disposition": result.disposition})

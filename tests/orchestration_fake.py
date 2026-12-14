@@ -84,6 +84,8 @@ class FakeOrchestration:
 
     def set_state(self, dispatch_id: str, state: str, stage: str | None = None) -> None:
         self.dispatches[dispatch_id]["state"] = state
+        if state in ("succeeded", "failed"):
+            self.dispatches[dispatch_id]["activity"] = "idle"
         if stage is not None:
             self.dispatches[dispatch_id]["stage"] = stage
         else:
@@ -145,6 +147,7 @@ class FakeOrchestration:
             "terminal close": self._terminal_close,
             "orchestration run-create": self._run_create,
             "orchestration run-list": self._run_list,
+            "orchestration run-show": self._run_show,
             "orchestration worker-start": self._worker_start,
             "orchestration task-list": self._task_list,
             "orchestration dispatch-show": self._dispatch_show,
@@ -252,6 +255,12 @@ class FakeOrchestration:
     def _run_list(self, _o: dict) -> RunResult:
         return self._ok({"runs": self.runs})
 
+    def _run_show(self, o: dict) -> RunResult:
+        run = next((r for r in self.runs if r["id"] == o["id"]), None)
+        if run is None:
+            return self._error("not_found", "no such run")
+        return self._ok({"runId": run["id"], "objective": run["objective"]})
+
     def _worker_start(self, o: dict) -> RunResult:
         if self.fail_start_code:
             return self._error(self.fail_start_code, "start refused")
@@ -291,6 +300,20 @@ class FakeOrchestration:
 
     def _worker_show(self, o: dict) -> RunResult:
         dispatch = self.dispatches[o["dispatch"]]
+        if "full" in o:
+            return self._ok({
+                "dispatch": {"id": dispatch["id"], "taskId": dispatch["task_id"], "runId": dispatch["run_id"]},
+                "worker": {"state": dispatch["state"], "agentTerminalHandle": dispatch["assignee_handle"]},
+                "projection": {
+                    "resource": {"state": dispatch.get("ownership", "owned"),
+                                 "terminalState": dispatch["terminal_state"]},
+                    "stage": {"activity": dispatch["activity"]},
+                    "liveness": {"verdict": dispatch["liveness"]},
+                    "host": {"kind": "local"},
+                },
+                "observation": {"agentWait": dispatch.get("agent_wait")},
+                "terminalResource": {"retainedReason": dispatch.get("retained_reason")},
+            })
         default_stage = "settled" if dispatch["state"] in ("succeeded", "failed") else None
         return self._ok({"dispatchId": dispatch["id"], "taskId": dispatch["task_id"], "runId": dispatch["run_id"],
                          "state": dispatch["state"], "terminalState": dispatch["terminal_state"],
@@ -343,7 +366,7 @@ class FakeOrchestration:
             return self._error("dispatch_inactive", f"Dispatch is {dispatch['state']}; only a settled worker can release")
         self.releases.append(dispatch["id"])
         dispatch["terminal_state"] = "released"
-        return self._ok({"dispatchId": dispatch["id"], "terminalState": "released"})
+        return self._ok({"dispatchId": dispatch["id"], "state": "released", "terminalState": "released"})
 
     def _inbox(self, o: dict) -> RunResult:
         if self.fail_inbox_code:

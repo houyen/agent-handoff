@@ -238,6 +238,15 @@ class OrcaOrchestration:
                                profile=title_profile(str(task.get("title", ""))))
         return None
 
+    def owns_run(self, request_key: str, run_id: str) -> bool:
+        run = self._cli.call("orchestration", "run-show", "--id", run_id)
+        if _require(run, "runId") != run_id:
+            raise TransportError("worker run does not match the recorded reference", code="bad_output")
+        return _require(run, "objective") == run_objective(request_key)
+
+    def worker_details(self, dispatch_id: str) -> dict:
+        return self._cli.call("orchestration", "worker-show", "--dispatch", dispatch_id, "--full")
+
     def _find_run(self, objective: str) -> str | None:
         cursor = None
         for _ in range(MAX_RUN_PAGES):

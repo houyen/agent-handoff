@@ -217,6 +217,7 @@ def build_parser() -> argparse.ArgumentParser:
     report = groups.add_parser("report").add_subparsers(dest="action", required=True)
     report.add_parser("models", help="per model: attempts, outcomes, time and the quota the work used")
     usage_cmd = report.add_parser("usage", help="hand actions per card, attempt outcomes by role, turnaround and errors")
+    usage_cmd.add_argument("--url", help="verify stale sessions through the running service at this URL")
     usage_cmd.add_argument("--repo", help="only this repo id")
     usage_cmd.add_argument("--since", help="only events from this UTC date or time on, for example 2026-12-01")
     agent = groups.add_parser("agent").add_subparsers(dest="action", required=True)
@@ -380,6 +381,11 @@ def _add_board_parser(groups: argparse._SubParsersAction) -> None:
     reply_text.add_argument("--text-file", help="path to a UTF-8 file with the reply text")
     _add_board_common_args(reply, write=True)
 
+    sessions = board_groups.add_parser("sessions").add_subparsers(dest="action", required=True)
+    cleanup = sessions.add_parser("cleanup", help="preview leftover worker sessions, or reconcile them with --apply")
+    cleanup.add_argument("--apply", action="store_true", help="clear confirmed stale marks and release eligible workers")
+    _add_board_common_args(cleanup)
+
     wt = board_groups.add_parser("worktree").add_subparsers(dest="action", required=True)
     wt_remove = wt.add_parser("remove", help="remove a finished attempt's working copy")
     wt_remove.add_argument("--attempt", required=True)
@@ -446,6 +452,8 @@ def _read_text_arg(text: str | None, text_file: str | None) -> str:
 def _run_board(args: argparse.Namespace) -> dict | bytes:
     from . import board_client
 
+    if args.board_group == "sessions":
+        return {"sessions": list(board_client.cleanup_sessions(args.url, args.home, apply=args.apply))}
     if args.board_group == "card":
         if args.action == "create":
             return board_client.create_card(args.url, args.home, args.repo, args.title, event_id=args.event_id,
@@ -750,6 +758,7 @@ def _run_serve(args: argparse.Namespace) -> dict:
         workspace_opener=None if args.no_workspace or os.environ.get("AGENT_HANDOFF_NO_WORKSPACE")
         else open_workspace,
     )
+    service.board.instance_id()
     service.start()
     print(json.dumps({"ok": True, "result": {
         "url": service.launch_url,
@@ -818,7 +827,12 @@ def _run_args(args: argparse.Namespace) -> dict | bytes:
         if (args.group, args.action) == ("report", "usage"):
             from .usage_report import usage_report
 
-            return usage_report(board, repo_id=args.repo, since=args.since)
+            observations = None
+            if args.url:
+                from .board_client import cleanup_sessions
+
+                observations = {row["attempt_id"]: row for row in cleanup_sessions(args.url, args.home)}
+            return usage_report(board, repo_id=args.repo, since=args.since, session_observations=observations)
         if (args.group, args.action) == ("report", "models"):
             from .model_report import model_report
 
@@ -934,6 +948,13 @@ def main(argv: list[str] | None = None) -> int:
     raw_argv = sys.argv[1:] if argv is None else argv
     try:
         args = build_parser().parse_args(raw_argv)
+        if args.group == "board" and args.board_group == "sessions":
+            from .board_client import cleanup_sessions
+
+            for row in cleanup_sessions(args.url, args.home, apply=args.apply):
+                line = f"{row['task_id']} {row['attempt_id']} | {row['mark']} | {row['host']} | {row['action']}"
+                print(f"{line} ({row['reason']})" if row["reason"] else line, flush=True)
+            return 0
         result = _run_args(args)
     except BoardError as error:
         print(json.dumps({"ok": False, "error": {"code": error.code, "message": error.message}}), file=sys.stderr)

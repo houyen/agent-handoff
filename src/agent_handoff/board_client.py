@@ -88,6 +88,18 @@ def _get(url: str | None, home: Path | str, path: str) -> dict:
     return _result(_call("GET", base, token, path, client="cli")[0])
 
 
+def cleanup_sessions(url: str | None, home: Path | str, *, apply: bool = False):
+    """Yield each row in order, requesting one bounded service batch at a time."""
+    base, token = _settings(url, home)
+    after = 0
+    while after is not None:
+        path = f"/api/sessions/cleanup?after={after}"
+        method, body = ("POST", {}) if apply else ("GET", None)
+        batch = _result(_call(method, base, token, path, body, client="cli")[0])
+        yield from batch["sessions"]
+        after = batch["next_after"]
+
+
 def create_card(
     url: str | None,
     home: Path | str,
