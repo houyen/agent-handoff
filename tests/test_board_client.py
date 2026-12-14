@@ -14,7 +14,7 @@ from pathlib import Path
 from unittest import mock
 
 from orchestration_fake import FakeOrchestration
-from support import SRC, TempDirTestCase, make_git_repo
+from support import SRC, TempDirTestCase, git, make_git_repo
 from test_account_pool import ByCommand, POOL, USAGE_AGY, USAGE_AGY2
 from test_board_actions import ServiceCase
 from test_model_routing import ROLE_TIERS, TIERS
@@ -230,6 +230,99 @@ class BoardClientCliTest(TempDirTestCase):
         self.assertEqual(self.ok("board", "withdraw", "--url", self.service.origin, "--attempt", attempt),
                          {"attempt_id": attempt, "state": "cancelled"})
         self.assertEqual(self.seed.get_attempt(attempt)["events"][-1]["evidence"]["reason"], "withdrawn")
+
+    def send_args(self, isolation="none"):
+        task = self.seed.create_task(self.repo, "Send from the CLI")["task_id"]
+        step = self.seed.add_step(task, "Implement", "implementer")["step_id"]
+        return ("board", "send", "--url", self.service.origin, "--task", task, "--step", step,
+                "--target", "agy", "--isolation", isolation, "--text", "Ship it")
+
+    def test_board_resend_starts_one_new_attempt_after_withdrawal(self):
+        send = self.send_args()
+        initial = self.ok(*send)
+        first, = initial["attempt_ids"]
+        self.ok("board", "withdraw", "--url", self.service.origin, "--attempt", first)
+        rejected = self.run_cli(*send)
+        self.assertEqual(rejected.returncode, 2)
+        self.assertEqual(rejected.stdout, "")
+        self.assertEqual(json.loads(rejected.stderr)["error"]["code"], "resend_required")
+        resend = ("board", "resend", "--url", self.service.origin, "--attempt", first)
+        result = self.ok(*resend)
+        second = result["attempt_id"]
+        self.assertNotEqual(first, second)
+        self.assertEqual(result["intent_key"], initial["intent_key"])
+        self.assertEqual(self.ok(*resend), result)
+        self.service._run_dispatcher()
+        self.assertEqual(self.ok(*send)["attempt_ids"], [second])
+        self.assertEqual(self.seed.get_attempt(second)["state"], "accepted")
+        self.assertEqual(len(self.orca.start_calls()), 1)
+        self.assertEqual(len(self.seed.get_intent(initial["intent_key"])["attempts"]), 2)
+
+    def test_board_resend_can_explicitly_replace_a_withdrawn_attempt(self):
+        initial = self.ok(*self.send_args())
+        first, = initial["attempt_ids"]
+        self.seed.withdraw_attempt(first)
+        result = self.ok("board", "resend", "--url", self.service.origin, "--attempt", first)
+        self.assertNotEqual(result["attempt_id"], first)
+        self.assertEqual(self.seed.get_attempt(result["attempt_id"])["number"], 2)
+
+    def test_working_tree_send_caps_names_and_reports_the_full_count(self):
+        names = [f"draft-{number:02}.md" for number in range(55)]
+        for name in names:
+            (self.repo / name).touch()
+        sent = self.ok(*self.send_args("working_tree"))
+        self.assertEqual(sent["untracked"], {"paths": names[:50], "count": 55, "source": "preview"})
+        self.service._run_dispatcher()
+        worktree = self.seed.get_attempt(sent["attempt_ids"][0])["worktree"]
+        self.assertEqual(worktree["untracked"], {"paths": names[:50], "count": 55})
+
+    def test_working_tree_send_lists_untracked_files_and_omits_exclusions_from_the_diff(self):
+        for name in ("draft.md", "omit.md", "[literal].md"):
+            (self.repo / name).write_text("local draft\n", encoding="utf-8")
+        (self.repo / "README.md").write_text("local edit\n", encoding="utf-8")
+        (self.repo / "scratch").mkdir()
+        (self.repo / "scratch" / "note.md").write_text("local scratch\n", encoding="utf-8")
+        git(self.repo, "add", "README.md", "omit.md")
+        send = (*self.send_args("working_tree"), "--exclude", "omit.md",
+                "--exclude", "[literal].md", "--exclude", "README.md", "--exclude", "scratch")
+        sent = self.ok(*send)
+        self.assertEqual(sent["untracked"], {"paths": ["draft.md"], "count": 1, "source": "preview"})
+        attempt, = sent["attempt_ids"]
+        self.service._run_dispatcher()
+        row = worktree_store.get(self.seed.store.conn, attempt)
+        copy = Path(row["path"])
+        self.assertTrue((copy / "draft.md").exists())
+        self.assertFalse((copy / "omit.md").exists())
+        self.assertFalse((copy / "[literal].md").exists())
+        self.assertFalse((copy / "scratch").exists())
+        self.assertEqual((copy / "README.md").read_text(), "fixture\n")
+        self.assertEqual((self.repo / "README.md").read_text(), "local edit\n")
+        self.assertEqual(git(self.repo, "status", "--porcelain", "--", "omit.md"), "A  omit.md")
+        self.assertEqual(self.ok(*send)["untracked"], {"paths": ["draft.md"], "count": 1, "source": "snapshot"})
+        self.assertIn("draft.md", str(self.orca.start_calls() + self.orca.terminal_sends))
+        self.assertIn("untracked in the source checkout", str(self.orca.start_calls() + self.orca.terminal_sends))
+        (copy / "agent.md").write_text("agent change\n", encoding="utf-8")
+        self.seed.complete_attempt(attempt, "succeeded", {"via": "test"})
+        view = self.ok("board", "wait", "--url", self.service.origin, "--attempt", attempt, "--timeout", "0")
+        self.assertEqual(view["worktree"]["untracked"], {"paths": ["draft.md"], "count": 1})
+        with self.service._operation_board() as board:
+            saved = self.service._worktree_manager(board).capture(attempt)
+        patch = Path(self.seed.open_artifact(saved["diff_artifact_id"])["path"]).read_bytes()
+        self.assertEqual([line for line in patch.splitlines() if line.startswith(b"diff --git")],
+                         [b"diff --git a/agent.md b/agent.md"])
+
+    def test_working_tree_send_refuses_exclusions_that_escape_the_checkout(self):
+        outside = self.tmp / "outside"
+        outside.mkdir()
+        (self.repo / "link").symlink_to(outside, target_is_directory=True)
+        send = self.send_args("working_tree")
+        for path in ("../outside", "x/../../outside", str(outside), "link/note.md"):
+            with self.subTest(path=path):
+                rejected = self.run_cli(*send, "--exclude", path)
+                self.assertEqual(rejected.returncode, 2)
+                self.assertTrue(rejected.stderr.startswith("{"), rejected.stderr)
+                self.assertEqual(json.loads(rejected.stderr)["error"]["code"], "invalid_input")
+        self.assertIsNone(self.seed.store.conn.execute("SELECT 1 FROM attempts").fetchone())
 
     def test_board_artifact_get_downloads_latest_or_explicit_version(self):
         task = self.seed.create_task(self.repo, "Read an artifact from the CLI")["task_id"]

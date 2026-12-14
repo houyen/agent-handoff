@@ -182,6 +182,8 @@ class Dispatcher:
                 if base_mode == "head_with_diffs":
                     diffs = self._attempt_diff_paths(attempt_id)
                     row = self.worktrees.prepare(attempt_id, repo_path, base_mode, diffs=diffs)
+                elif target.get("exclude"):
+                    row = self.worktrees.prepare(attempt_id, repo_path, base_mode, exclude=target["exclude"])
                 else:
                     row = self.worktrees.prepare(attempt_id, repo_path, base_mode)
             except BoardError as error:
@@ -197,6 +199,14 @@ class Dispatcher:
             return current
         if not check["ok"]:
             return self.board.reject_attempt_inputs(attempt_id, check)
+        untracked = (current["worktree"] or {}).get("untracked")
+        if untracked and untracked["count"]:
+            names = ", ".join(json.dumps(path, ensure_ascii=True) for path in untracked["paths"])
+            remaining = untracked["count"] - len(untracked["paths"])
+            if remaining:
+                names += f" (and {remaining} more)"
+            text += (f"\n\nThe working-copy baseline includes {untracked['count']} file(s) that were "
+                     f"untracked in the source checkout and are tracked in the snapshot: {names}.")
         # The step's role and the tier chosen on the card, for a transport that picks the model itself. It writes
         # its choice and the reason back into `hints`.
         hints = None

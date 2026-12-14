@@ -912,6 +912,16 @@ class Board:
 
         return self.store.run_idempotent(event_id, "intent.resend", operation)
 
+    def resend_attempt(self, attempt_id: str, event_id: str | None = None) -> dict:
+        def operation() -> dict:
+            conn = self.store.conn
+            row = conn.execute("SELECT intent_key FROM attempts WHERE attempt_id = ?", (attempt_id,)).fetchone()
+            if row is None:
+                raise NotFound(f"attempt {attempt_id} not found")
+            return intents.resend(conn, row["intent_key"], "user", from_attempt=attempt_id)
+
+        return self.store.run_idempotent(event_id, "attempt.resend", operation)
+
     def attempts_in_states(self, states: tuple[str, ...], older_than_seconds: float | None = None) -> list[dict]:
         marks = ",".join("?" for _ in states)
         rows = self.store.conn.execute(

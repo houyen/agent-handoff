@@ -184,6 +184,7 @@ def send_step(
     *,
     tier: str | None = None,
     inputs: list[dict] | None = None,
+    exclude: list[str] | None = None,
     event_id: str | None = None,
 ) -> dict:
     path = f"/api/tasks/{quote(task_id, safe='')}/dispatch"
@@ -201,6 +202,8 @@ def send_step(
     }
     if inputs is not None:
         body["inputs"] = inputs
+    if exclude:
+        body["exclude"] = exclude
     return _post(url, home, "send", path, body, event_id=event_id)
 
 
@@ -320,6 +323,10 @@ def quota(
 def withdraw_attempt(url: str | None, home: Path | str, attempt_id: str) -> dict:
     path = f"/api/attempts/{quote(attempt_id, safe='')}/abandon"
     return _post(url, home, "withdraw", path, {})
+
+def resend_attempt(url: str | None, home: Path | str, attempt_id: str, *, event_id: str | None = None) -> dict:
+    path = f"/api/attempts/{quote(attempt_id, safe='')}/resend"
+    return _post(url, home, "resend", path, {}, event_id=event_id)
 
 
 def reply_attempt(

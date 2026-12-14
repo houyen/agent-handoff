@@ -514,9 +514,12 @@ class WorkingTreeBaseTest(ManagerBase):
     def test_a_crash_after_creating_the_worktree_recovers_with_the_same_base_mode(self):
         attempt, first = self.prepare()
         self.board.store.conn.execute("DELETE FROM attempt_worktrees")
+        (self.repo / "late.md").touch()
         again = self.manager.prepare(attempt, str(self.repo), "working_tree")
         self.assertEqual(len(self.orca.worktrees), 1)
         self.assertEqual((again["base_mode"], again["base_commit"]), ("working_tree", first["base_commit"]))
+        self.assertEqual(self.board.get_attempt(attempt)["worktree"]["untracked"],
+                         {"paths": ["draft.txt"], "count": 1})
 
     def test_removal_leaves_no_branch_behind_even_though_the_snapshot_commit_is_unmerged(self):
         attempt, row = self.prepare()

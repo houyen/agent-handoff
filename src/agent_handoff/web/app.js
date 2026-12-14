@@ -1370,6 +1370,12 @@ function renderWorktree(attempt) {
     if (worktree.note) lines.push(String(worktree.note));
   } else if (worktree.state === 'removed') lines.push('Working copy removed after its changes were saved.');
   if (worktree.base === 'working_tree' && worktree.state !== 'removed') lines.push("Started from the repository's uncommitted working state.");
+  const untracked = worktree.untracked;
+  if (untracked?.count) {
+    const shown = untracked.paths.map((path) => JSON.stringify(path)).join(', ');
+    const remaining = untracked.count - untracked.paths.length;
+    lines.push(`Included ${untracked.count} file(s) that were untracked in the source checkout. ${shown}${remaining > 0 ? ` and ${remaining} more` : ''}`);
+  }
   const leftOut = Array.isArray(worktree.left_out) ? worktree.left_out : [];
   if (leftOut.length && worktree.state !== 'removed') {
     const shown = leftOut.slice(0, 5).map(String).join(', ');

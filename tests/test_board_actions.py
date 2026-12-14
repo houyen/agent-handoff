@@ -430,6 +430,38 @@ class AttemptReplyRouteTest(ServiceCase):
 
 
 class SaveAndSendTest(ServiceCase):
+    def test_replaying_a_send_checks_the_latest_attempt_of_the_intent(self):
+        task, (step,) = self.make_card()
+        route = f"/api/tasks/{task}/dispatch"
+        body = {"step_id": step, "text": "ship", "target": TARGET, "event_id": "send-1"}
+        sent = self.result("POST", route, body)
+        first, = sent["attempt_ids"]
+        self.result("POST", "/api/dispatch/run", {})
+        self.assertEqual(self.result("POST", route, body), sent)
+        self.assertEqual(self.counts()["attempts"], 1)
+        self.seed.complete_attempt(first, "failed", {"via": "test"})
+        error = self.api("POST", route, body, expect=409)["error"]
+        self.assertEqual(error["code"], "resend_required")
+        self.assertIn(f"attempt {first} is failed", error["message"])
+        self.assertIn(f"board resend --attempt {first}", error["message"])
+        second = self.seed.resend(sent["intent_key"])["attempt_id"]
+        self.assertEqual(self.result("POST", route, body)["attempt_ids"], [second])
+        self.result("POST", "/api/dispatch/run", {})
+        self.seed.complete_attempt(second, "succeeded", {"via": "test"})
+        self.assertEqual(self.result("POST", route, body)["attempt_ids"], [second])
+        self.assertEqual(self.counts()["attempts"], 2)
+
+    def test_replaying_after_withdrawal_returns_a_conflict(self):
+        task, (step,) = self.make_card()
+        route = f"/api/tasks/{task}/dispatch"
+        body = {"step_id": step, "text": "ship", "target": TARGET, "event_id": "send-1"}
+        first, = self.result("POST", route, body)["attempt_ids"]
+        self.seed.withdraw_attempt(first)
+        error = self.api("POST", route, body, expect=409)["error"]
+        self.assertEqual(error["code"], "resend_required")
+        self.assertIn(f"attempt {first} is cancelled", error["message"])
+        self.assertEqual(self.counts()["attempts"], 1)
+
     def test_save_and_send_makes_one_decision_one_intent_and_no_delivery_until_the_dispatcher_runs(self):
         task, (step,) = self.make_card()
         body = {"step_id": step, "text": "keep empty", "target": TARGET, "event_id": "click-1"}

@@ -31,7 +31,7 @@ from urllib.parse import parse_qs, urlparse
 
 from . import views
 from .apply_diff import CheckoutNotClean, DiffDoesNotApply
-from .intents import AlreadyReplied, NotStalled
+from .intents import AlreadyReplied, NotStalled, latest_intent_attempt, worktree_info
 from .blobs import verify_blob
 from .board import ACCEPTANCE_CHECKS, ROLES, Board
 from .acceptance_checks import run_check
@@ -39,6 +39,8 @@ from .agents import is_pool_ref
 from .sessions import create_card_from_session, list_sessions
 from .process_lock import DispatcherLock
 from . import board_signin
+from .worktree_git import GitError, preview_untracked, snapshot_exclusions
+from .worktree_manager import parse_isolated
 from .errors import (
     ArtifactMissing,
     BoardError,
@@ -362,6 +364,7 @@ class AgentHandoffService:
             ("POST", r"^/api/tasks/([^/]+)/decisions$", self._post_decision),
             ("POST", r"^/api/tasks/([^/]+)/dispatch$", self._post_dispatch),
             ("POST", r"^/api/intents/([^/]+)/resend$", self._post_resend),
+            ("POST", r"^/api/attempts/([^/]+)/resend$", self._post_resend_attempt),
             ("POST", r"^/api/attempts/([^/]+)/accept-result$", self._post_accept_result),
             ("GET", r"^/api/attempts/([^/]+)$", self._get_attempt),
             ("POST", r"^/api/attempts/([^/]+)/checks/([0-9]+)/(rerun|accept)$", self._post_check_action),
@@ -696,8 +699,13 @@ class AgentHandoffService:
         if not event_id:
             raise InvalidInput("event_id is required: it is what makes a double click harmless")
         target = body.get("target") or {}
+        if not isinstance(target, dict):
+            raise InvalidInput("target must be an object")
         step_id = str(body.get("step_id", ""))
         inputs = _parse_dispatch_inputs(body.get("inputs"))
+        exclusions = body.get("exclude", [])
+        if not isinstance(exclusions, list):
+            raise InvalidInput("exclude must be a list of repository-relative paths")
         waiting = time.monotonic()
         with self.lock:
             acquired = time.monotonic()
@@ -706,6 +714,14 @@ class AgentHandoffService:
                 raise InvalidInput("a user step cannot be dispatched to an agent")
             if target.get("adapter") == "orca-orchestration":
                 target = self._profile_target(task_id, target)
+            else:
+                target.pop("exclude", None)
+            isolation = parse_isolated(target["session_ref"]) if target.get("adapter") == "orca-orchestration" else None
+            working_tree = isolation is not None and isolation.base == "working_tree"
+            if exclusions:
+                if not working_tree:
+                    raise InvalidInput("exclude requires working_tree isolation")
+                target["exclude"] = snapshot_exclusions(isolation.repo_path, exclusions)
             resolved = time.monotonic()
             if inputs is None:
                 inputs = self.board.default_dispatch_inputs(task_id, step_role=step_role)
@@ -714,6 +730,19 @@ class AgentHandoffService:
                 inputs=inputs, created_by="user", expected_revision=body.get("expected_revision"),
                 viewed_artifacts=body.get("viewed_artifacts"),
             )
+            latest = latest_intent_attempt(self.board.store.conn, result["intent_key"])
+            worktree = None
+            if latest is not None:
+                attempt_id, state = latest["attempt_id"], latest["state"]
+                if state in ("cancelled", "failed"):
+                    raise ApiError(
+                        409, "resend_required",
+                        f"The latest attempt {attempt_id} is {state}. To start a new attempt, run "
+                        f"agent-handoff board resend --attempt {attempt_id}.",
+                        {"attempt_id": attempt_id, "state": state, "intent_key": result["intent_key"]},
+                    )
+                result["attempt_ids"] = [attempt_id]
+                worktree = worktree_info(self.board.store.conn, attempt_id, state) if working_tree else None
             timings = {"request_lock": acquired - waiting, "target_resolution": resolved - acquired,
                        "save_request": time.monotonic() - resolved}
             attempt_ids = result["attempt_ids"]
@@ -721,6 +750,18 @@ class AgentHandoffService:
                 self.board._usage("dispatch_timing", task_id, step_id=step_id,
                                   attempt_id=attempt_ids[0] if attempt_ids else None, outcome=stage,
                                   duration_ms=int(elapsed * 1000))
+        if working_tree:
+            if worktree is not None:
+                untracked = worktree.get("untracked")
+                result["untracked"] = ({"source": "unavailable"} if untracked is None
+                                       else {**untracked, "source": "snapshot"})
+            else:
+                # Delivery creates the worktree after this response. The attempt shows the actual inventory.
+                try:
+                    preview = preview_untracked(isolation.repo_path, target.get("exclude", []))
+                    result["untracked"] = {**preview, "source": "preview"}
+                except GitError:
+                    result["untracked"] = {"source": "unavailable"}
         if self.auto_dispatch:
             self._dispatch_after_response()
         return result
@@ -839,6 +880,14 @@ class AgentHandoffService:
                 intent_key, created_by="user", confirm_unknown=bool(body.get("confirm_unknown")),
                 event_id=body.get("event_id"),
             )
+        if self.auto_dispatch:
+            self._dispatch_after_response()
+        return result
+
+    def _post_resend_attempt(self, who, _query, body, attempt_id):
+        who.require_user()
+        with self.lock:
+            result = self.board.resend_attempt(attempt_id, event_id=body.get("event_id"))
         if self.auto_dispatch:
             self._dispatch_after_response()
         return result

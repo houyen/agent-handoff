@@ -29,7 +29,7 @@ from typing import Callable, NamedTuple
 
 from .worktree_git import (
     DiffApplyError, GitError, PatchTooLarge, apply_diffs_and_commit, commit_tree, delete_branch, diff_between,
-    head_commit, oversize_paths, snapshot_tree, tree_without,
+    head_commit, oversize_paths, snapshot_tree, tree_without, untracked_summary,
 )
 
 ISOLATED_PREFIX = "isolated:"
@@ -171,6 +171,8 @@ class WorktreeManager:
         repo_path: str,
         base: str = "head",
         diffs: list[Path | str | bytes] | None = None,
+        *,
+        exclude: list[str] | None = None,
     ) -> dict:
         """The attempt's worktree record, creating the worktree if needed. Safe to call again after a crash.
 
@@ -198,7 +200,6 @@ class WorktreeManager:
             raise TransportError(f"cannot read the repository: {error}", code="worktree_git_failed") from error
         name = worktree_name(self._namespace, attempt_id)
         found = self._host.find(name)  # a crash after create and before register leaves one behind
-        left_out: list[str] = []
         resolved_repo = str(repo.resolve())
         if found is not None:
             worktree = found
@@ -207,7 +208,18 @@ class WorktreeManager:
             except GitError:
                 start = found.get("head") or head  # recovery: the worktree's own starting commit is the base
         elif base == "working_tree":
-            start = self._snapshot_commit(repo, head, attempt_id, left_out)
+            left_out: list[str] = []
+            untracked: list[str] = []
+            start = self._snapshot_commit(repo, head, attempt_id, left_out, untracked, exclude)
+            # Save the inventory before creating the worktree so a lost host reply can be recovered.
+            with self._board.store.transaction() as txn:
+                for key, value in ((f"leftout:{attempt_id}", left_out[:LEFT_OUT_LIMIT]),
+                                   (f"untracked:{attempt_id}", untracked_summary(untracked))):
+                    txn.execute(
+                        "INSERT INTO settings (key, value, updated_at) VALUES (?, ?, ?)"
+                        " ON CONFLICT (key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
+                        (key, json.dumps(value), utc_now()),
+                    )
             worktree = self._host.create(name, resolved_repo, start)
         elif base == "head_with_diffs":
             worktree = self._host.create(name, resolved_repo, head)
@@ -225,17 +237,9 @@ class WorktreeManager:
             start = head
             worktree = self._host.create(name, resolved_repo, start)
         with self._board.store.transaction() as txn:
-            row = store.register(
+            return store.register(
                 txn, attempt_id, name, worktree["path"], worktree.get("branch"), resolved_repo, start, base,
             )
-            if left_out:
-                # Paths only, never content. Shown on the card so the user knows what the agent could not see.
-                txn.execute(
-                    "INSERT INTO settings (key, value, updated_at) VALUES (?, ?, ?)"
-                    " ON CONFLICT (key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
-                    (f"leftout:{attempt_id}", json.dumps(left_out[:LEFT_OUT_LIMIT]), utc_now()),
-                )
-            return row
 
     @staticmethod
     def _read_diffs(diffs: list[Path | str | bytes]) -> list[bytes]:
@@ -257,12 +261,13 @@ class WorktreeManager:
             pass
         self._delete_own_branch({"name": name, "branch": worktree.get("branch"), "repo_path": repo_path})
 
-    def _snapshot_commit(self, repo: Path, head: str, attempt_id: str, left_out: list[str]) -> str:
+    def _snapshot_commit(self, repo: Path, head: str, attempt_id: str, left_out: list[str],
+                         untracked: list[str], exclude: list[str] | None) -> str:
         """HEAD itself when nothing is uncommitted, else an unreferenced commit holding the working state.
 
         Untracked files that look like secrets are left out of the copy and their paths added to `left_out`."""
         try:
-            tree = snapshot_tree(repo, left_out=left_out)
+            tree = snapshot_tree(repo, left_out=left_out, untracked=untracked, exclude=exclude, base_commit=head)
             changes = diff_between(repo, head, tree, self._max_snapshot_bytes)
             if not changes:
                 return head

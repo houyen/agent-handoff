@@ -97,6 +97,8 @@ def _clean_target(target: dict) -> dict:
         if tier not in ("auto", "strong", "balanced", "fast"):
             raise InvalidInput("target 'tier' must be auto, strong, balanced or fast")
         clean["tier"] = tier  # the model tier the user asked for; a transport that routes models reads it
+    if target.get("exclude"):
+        clean["exclude"] = target["exclude"]
     return clean
 
 
@@ -494,16 +496,23 @@ def _claim(conn: sqlite3.Connection, worker_id: str, attempt_id: str) -> dict | 
     return attempt_view(conn, attempt_id)
 
 
-def resend(conn: sqlite3.Connection, intent_key: str, created_by: str, confirm_unknown: bool = False) -> dict:
+def latest_intent_attempt(conn: sqlite3.Connection, intent_key: str) -> sqlite3.Row | None:
+    return conn.execute(
+        "SELECT attempt_id, state FROM attempts WHERE intent_key = ? ORDER BY number DESC LIMIT 1", (intent_key,)
+    ).fetchone()
+
+
+def resend(conn: sqlite3.Connection, intent_key: str, created_by: str, confirm_unknown: bool = False,
+           *, from_attempt: str | None = None) -> dict:
     """User-initiated new attempt with its own history. Never automatic, never while one is live."""
     intent = conn.execute("SELECT * FROM dispatch_intents WHERE intent_key = ?", (intent_key,)).fetchone()
     if intent is None:
         raise NotFound(f"intent {intent_key} not found")
     if intent["status"] in ("stale", "cancelled", "waiting"):
         raise IntentNotResendable(f"intent is {intent['status']}; create a new intent from the current inputs")
-    latest = conn.execute(
-        "SELECT attempt_id, state FROM attempts WHERE intent_key = ? ORDER BY number DESC LIMIT 1", (intent_key,)
-    ).fetchone()
+    latest = latest_intent_attempt(conn, intent_key)
+    if from_attempt is not None and (latest is None or latest["attempt_id"] != from_attempt):
+        raise IntentNotResendable(f"attempt {from_attempt} is no longer the latest attempt for this intent")
     if latest is not None and latest["state"] in ACTIVE_STATES:
         if latest["state"] == "unknown_sent" and confirm_unknown:
             transition(
@@ -723,12 +732,14 @@ def worktree_info(conn: sqlite3.Connection, attempt_id: str, attempt_state: str)
         return None
     state = "removed" if host_action_pending(conn, "worktree", attempt_id) else row["state"]
     branch = row["branch"][len("refs/heads/"):] if (row["branch"] or "").startswith("refs/heads/") else row["branch"]
+    untracked = _setting(conn, f"untracked:{attempt_id}")
     return {
         "state": state, "name": row["name"], "branch": branch,
         # Removal needs the changes saved first and the attempt finished.
         "can_remove": state in ("captured", "kept") and attempt_state in ("succeeded", "failed", "cancelled"),
         "diff_artifact_id": row["diff_artifact_id"], "note": row["note"], "base": row["base_mode"],
         "left_out": _left_out(conn, attempt_id),
+        **({"untracked": json.loads(untracked)} if untracked is not None else {}),
     }
 
 

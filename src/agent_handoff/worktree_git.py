@@ -6,6 +6,10 @@ import tempfile
 from pathlib import Path
 
 from .copy_guard import secret_reason
+from .errors import InvalidInput
+
+
+UNTRACKED_PATH_LIMIT = 50
 
 
 class GitError(Exception):
@@ -57,11 +61,57 @@ def _temp_index_parent(worktree) -> tuple[Path, Path]:
     return root, temp_parent
 
 
-def snapshot_tree(worktree, left_out: list | None = None) -> str:
+def snapshot_exclusions(worktree, paths: object) -> list[str]:
+    """Validate literal, checkout-relative exclusions before passing any of them to Git."""
+    if not isinstance(paths, list):
+        raise InvalidInput("exclude must be a list of repository-relative paths")
+    root = Path(worktree).resolve()
+    cleaned = set()
+    for raw in paths:
+        if not isinstance(raw, str) or not raw.strip() or "\0" in raw:
+            raise InvalidInput("each exclusion must be a non-empty repository-relative path")
+        path = Path(raw)
+        if path.is_absolute() or not path.parts or ".." in path.parts or ".git" in path.parts:
+            raise InvalidInput(f"invalid repository-relative exclusion: {raw!r}")
+        try:
+            parent = (root / path.parent).resolve()
+        except (OSError, RuntimeError):
+            raise InvalidInput(f"cannot resolve exclusion path: {raw!r}") from None
+        if not parent.is_relative_to(root):
+            raise InvalidInput(f"exclusion is outside the repository: {raw!r}")
+        cleaned.add(path.as_posix())
+    return sorted(cleaned)
+
+
+def untracked_summary(paths) -> dict:
+    names = sorted(paths)
+    return {"paths": names[:UNTRACKED_PATH_LIMIT], "count": len(names)}
+
+
+def _path_names(raw: bytes) -> set[str]:
+    return {os.fsdecode(name) for name in raw.split(b"\0") if name}
+
+
+def _is_excluded(path: str, exclusions) -> bool:
+    return any(path == name or path.startswith(name + "/") for name in exclusions)
+
+
+def preview_untracked(worktree, exclusions) -> dict:
+    root, _ = _temp_index_parent(worktree)
+    paths = _path_names(_git(root, "ls-files", "--others", "--exclude-standard", "-z"))
+    names = {path.rstrip("/") for path in paths}
+    return untracked_summary(
+        name for name in names if not _is_excluded(name, exclusions) and not secret_reason(root, name)
+    )
+
+
+def snapshot_tree(worktree, left_out: list | None = None, *, untracked: list[str] | None = None,
+                  exclude: list[str] | None = None, base_commit: str | None = None) -> str:
     """Capture the whole working state as a git tree.
 
     Pass a list as `left_out` to leave untracked files that look like secrets out of the tree; their paths are
-    appended to it. Leave it None to capture everything, as the agent's own worktree must be."""
+    appended to it. Leave it None to capture everything, as the agent's own worktree must be.
+    Excluded paths retain their base-commit contents. Report only untracked paths present in the resulting tree."""
     root, temp_parent = _temp_index_parent(worktree)
 
     # Preserve tracked names (including force-added ignored files), but discard
@@ -71,16 +121,34 @@ def snapshot_tree(worktree, left_out: list | None = None) -> str:
         with tempfile.TemporaryDirectory(dir=temp_parent) as folder:
             index = Path(folder) / "index"
             _git(root, "update-index", "-z", "--index-info", index=index, data=entries)
-            skipped = []
+            exclusions = snapshot_exclusions(root, exclude) if exclude else []
+            pathspecs = [f":(exclude,literal){name}" for name in exclusions]
+            _git(root, "add", "--all", "--", ".", *pathspecs, index=index)
+            added = set()
+            if left_out is not None or untracked is not None:
+                tracked = _path_names(b"\0".join(
+                    entry.partition(b"\t")[2] for entry in entries.split(b"\0") if entry
+                ))
+                added = _path_names(_git(root, "ls-files", "-z", index=index)) - tracked
             if left_out is not None:
-                untracked = _git(root, "ls-files", "--others", "--exclude-standard", "-z").split(b"\0")
-                skipped = [p for p in (os.fsdecode(u) for u in untracked if u) if secret_reason(root, p)]
-            _git(root, "add", "--all", "--", ".", index=index)
-            if skipped:
-                _git(root, "update-index", "--force-remove", "-z", "--stdin", index=index,
-                     data=b"".join(os.fsencode(p) + b"\0" for p in skipped))
-                left_out.extend(sorted(skipped))
-            return _git(root, "write-tree", index=index).strip().decode("ascii")
+                skipped = {path for path in added if secret_reason(root, path)}
+                if skipped:
+                    _git(root, "update-index", "--force-remove", "-z", "--stdin", index=index,
+                         data=b"".join(os.fsencode(path) + b"\0" for path in sorted(skipped)))
+                    left_out.extend(sorted(skipped))
+                    added -= skipped
+            tree = _git(root, "write-tree", index=index).strip().decode("ascii")
+            if exclusions:
+                if base_commit is None:
+                    raise GitError("Excluding files requires a base commit")
+                changed = _path_names(_git(root, "diff-tree", "-r", "--name-only", "-z", "--no-commit-id",
+                                           "--no-renames", base_commit, tree))
+                tree = tree_without(root, base_commit, tree, {p for p in changed if _is_excluded(p, exclusions)})
+            if untracked is not None:
+                if exclusions and added:
+                    added &= _path_names(_git(root, "ls-tree", "-r", "--name-only", "-z", tree))
+                untracked.extend(added)
+            return tree
     except OSError as exc:
         raise GitError(f"Cannot create snapshot for {root}: {exc}") from exc
 
