@@ -1,4 +1,4 @@
-"""Command line entry point. Prints one JSON object on stdout; errors go to stderr as JSON with exit code 2."""
+"""Command line entry point. Errors go to stderr as JSON with exit code 2."""
 
 from __future__ import annotations
 
@@ -12,6 +12,17 @@ from .board import ACCEPTANCE_CHECKS, ARTIFACT_KINDS, ROLES, Board
 from .errors import BoardError, InvalidInput
 
 DEFAULT_HOME = "~/.agent-handoff"
+
+
+def _reserve_percentage(value: str) -> float:
+    message = "expected a whole percentage from 0 to 99"
+    try:
+        percentage = int(value)
+    except ValueError:
+        raise argparse.ArgumentTypeError(message) from None
+    if not 0 <= percentage <= 99:
+        raise argparse.ArgumentTypeError(message)
+    return percentage / 100
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -226,6 +237,8 @@ def build_parser() -> argparse.ArgumentParser:
     add_agent.add_argument("--quota-command", help="single word that reads this account's quota (default: agy, or the first word of --launch-command)")
     add_agent.add_argument("--hold-for-quota", action="store_true", help="hold queued Codex work until quota is available")
     add_agent.add_argument("--max-active", type=int, default=1, help="active attempt limit (1 to 10) when holding for quota")
+    add_agent.add_argument("--reserve-five-hour", type=_reserve_percentage, help="5-hour quota reserve (0 to 99 percent)")
+    add_agent.add_argument("--reserve-weekly", type=_reserve_percentage, help="weekly quota reserve (0 to 99 percent)")
     add_agent.add_argument("--note", default="")
     add_agent.add_argument("--replace", action="store_true")
     for name in ("remove", "enable", "disable", "unblock", "check", "route"):
@@ -376,6 +389,11 @@ def _add_board_parser(groups: argparse._SubParsersAction) -> None:
     art_accept.add_argument("--version", type=int, required=True)
     art_accept.add_argument("--note", default="")
     _add_board_common_args(art_accept, write=True)
+    art_get = art.add_parser("get", help="download an artifact from the service")
+    art_get.add_argument("--artifact", required=True)
+    art_get.add_argument("--version", type=int, help="artifact version (default: latest)")
+    art_get.add_argument("--output", help="write to a new file (default: raw content on stdout)")
+    _add_board_common_args(art_get)
 
     check = board_groups.add_parser("check").add_subparsers(dest="action", required=True)
     rerun = check.add_parser("rerun", help="queue a machine check to run again")
@@ -413,7 +431,7 @@ def _read_text_arg(text: str | None, text_file: str | None) -> str:
         raise InvalidInput(f"cannot read --text-file {text_file!r}: {error.strerror or error}") from None
 
 
-def _run_board(args: argparse.Namespace) -> dict:
+def _run_board(args: argparse.Namespace) -> dict | bytes:
     from . import board_client
 
     if args.board_group == "card":
@@ -466,6 +484,8 @@ def _run_board(args: argparse.Namespace) -> dict:
         )
     if args.board_group == "worktree" and args.action == "remove":
         return board_client.remove_worktree(args.url, args.home, args.attempt, event_id=args.event_id)
+    if args.board_group == "artifact" and args.action == "get":
+        return board_client.get_artifact(args.url, args.home, args.artifact, args.version, args.output)
     if args.board_group == "artifact" and args.action == "apply":
         return board_client.apply_artifact(args.url, args.home, args.artifact, args.version, event_id=args.event_id)
     if args.board_group == "artifact" and args.action == "accept":
@@ -489,15 +509,17 @@ def _run_agent(args: argparse.Namespace) -> dict:
     if args.action == "list":
         return {"agents": [p.to_json() for p in registry.list()]}
     if args.action == "add":
+        reserves = {"reserve_five_hour": args.reserve_five_hour, "reserve_weekly": args.reserve_weekly}
         profile = AgentProfile.from_json({
             "name": args.name, "orca_agent": args.orca_agent, "launch": args.launch, "model": args.model,
             "effort": args.effort, "terminal_title": args.terminal_title, "launch_command": args.launch_command, "account": args.account, "fallback_models": args.fallback_model, "quota_command": args.quota_command, "pool": args.pool,
             **(ANTIGRAVITY_PRESET if args.preset == "antigravity" else {}),
             "expires_on": args.expires_on, "note": args.note,
             "hold_for_quota": args.hold_for_quota, "max_active": args.max_active,
+            **{name: value for name, value in reserves.items() if value is not None},
         })
-        registry.add(profile, replace=args.replace)
-        return profile.to_json()
+        preserve = tuple(name for name, value in reserves.items() if value is None)
+        return registry.add(profile, replace=args.replace, preserve_reserves=preserve).to_json()
     if args.action == "remove":
         registry.remove(args.name)
         return {"removed": args.name}
@@ -721,11 +743,11 @@ def _run_serve(args: argparse.Namespace) -> dict:
     return {"stopped": True}
 
 
-def run(argv: list[str]) -> dict:
+def run(argv: list[str]) -> dict | bytes:
     return _run_args(build_parser().parse_args(argv))
 
 
-def _run_args(args: argparse.Namespace) -> dict:
+def _run_args(args: argparse.Namespace) -> dict | bytes:
     if args.group == "serve":
         return _run_serve(args)
     if args.group == "doctor":
@@ -894,6 +916,9 @@ def main(argv: list[str] | None = None) -> int:
     except BoardError as error:
         print(json.dumps({"ok": False, "error": {"code": error.code, "message": error.message}}), file=sys.stderr)
         return 2
+    if isinstance(result, bytes):
+        sys.stdout.buffer.write(result)
+        return 0
     if args.group == "doctor":
         ok = not any(c.get("status") == "fail" for c in result["checks"])
         print(json.dumps({"ok": ok, "result": result}, sort_keys=True))

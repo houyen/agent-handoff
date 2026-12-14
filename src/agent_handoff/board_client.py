@@ -346,6 +346,28 @@ def remove_worktree(
     return _post(url, home, "worktree-remove", path, {}, event_id=event_id)
 
 
+def get_artifact(
+    url: str | None, home: Path | str, artifact_id: str, version: int | None = None, output: str | None = None,
+) -> dict | bytes:
+    if version is not None and (type(version) is not int or version < 1):
+        raise InvalidInput("--version must be a positive integer")
+    base, token = _settings(url, home)
+    selector = version if version is not None else "latest"
+    path = f"/api/artifacts/{quote(artifact_id, safe='')}/versions/{selector}/content"
+    raw, _ = _call("GET", base, token, path, client="cli")
+    if output is None:
+        return raw
+    target = Path(output).expanduser()
+    try:
+        with target.open("xb") as stream:
+            stream.write(raw)
+    except FileExistsError:
+        raise InvalidInput(f"output file already exists: {target}") from None
+    except OSError as error:
+        raise InvalidInput(f"cannot write output file {target}: {error.strerror or error}") from None
+    return {"artifact_id": artifact_id, "version": selector, "path": str(target), "size_bytes": len(raw)}
+
+
 def apply_artifact(
     url: str | None,
     home: Path | str,

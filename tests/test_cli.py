@@ -43,6 +43,26 @@ class CliTest(TempDirTestCase):
         self.assertEqual(shown["sessions"], [{"adapter": "orca", "session_ref": "pane-1"}])
         self.assertEqual(shown["artifacts"][0]["latest_version"], 1)
 
+    def test_agent_reserve_flags_and_replacement(self):
+        add = ("agent", "add", "--name", "reserve-test", "--orca-agent", "codex", "--model", "gpt")
+        default = self.ok(*add)
+        self.assertEqual((default["reserve_five_hour"], default["reserve_weekly"]), (.10, .10))
+        configured = self.ok(*add, "--replace", "--reserve-five-hour", "20", "--reserve-weekly", "99")
+        self.assertEqual((configured["reserve_five_hour"], configured["reserve_weekly"]), (.20, .99))
+        replaced = self.ok(*add, "--replace", "--reserve-weekly", "0")
+        self.assertEqual((replaced["reserve_five_hour"], replaced["reserve_weekly"]), (.20, 0))
+        self.assertEqual(self.ok(*add, "--replace"), replaced)
+        self.assertEqual(self.ok("agent", "list")["agents"], [replaced])
+
+    def test_agent_reserve_flags_reject_invalid_percentages(self):
+        add = ("agent", "add", "--name", "reserve-test", "--orca-agent", "codex", "--model", "gpt")
+        for flag, value in (("--reserve-five-hour", "-1"), ("--reserve-weekly", "100"),
+                            ("--reserve-weekly", "20.5")):
+            with self.subTest(flag=flag, value=value):
+                completed = self.run_cli(*add, flag, value)
+                self.assertEqual(completed.returncode, 2)
+                self.assertIn("whole percentage from 0 to 99", completed.stderr)
+
     def test_errors_are_json_on_stderr_with_exit_code_2(self):
         completed = self.run_cli("task", "show", "--task", "T-404")
         self.assertEqual(completed.returncode, 2)

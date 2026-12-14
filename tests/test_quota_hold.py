@@ -156,6 +156,26 @@ class QuotaHoldTest(ServiceCase):
         self.assertEqual(self.run_dispatch(), [second])
         self.assertEqual(len(self.reader.calls), 2)
 
+    def test_failed_profiles_pause_with_an_empty_queue_and_need_only_one_unblock(self):
+        self.profile("other")
+        first, second = self.queue("codex-main", "other")
+        self.assertEqual(self.run_dispatch(), [first, second])
+        self.seed.complete_attempt(first, "failed", {})
+        self.seed.complete_attempt(second, "failed", {})
+        reads = list(self.reader.calls)
+        self.assertEqual(self.run_dispatch(), [])
+        self.assertEqual(self.reader.calls, reads)
+        for name in ("codex-main", "other"):
+            with self.subTest(name=name):
+                self.assertEqual(self.registry.get(name).blocks.get("*", {}).get("cause"), "failed")
+                cli.run(["--home", str(self.home), "agent", "unblock", "--name", name])
+        self.assertEqual(self.run_dispatch(), [])
+        self.assertEqual(self.reader.calls, reads)
+        self.assertEqual(self.registry.get("codex-main").blocks, {})
+        self.assertEqual(self.registry.get("other").blocks, {})
+        attempts = self.queue("codex-main", "other")
+        self.assertEqual(self.run_dispatch(), attempts)
+
     def test_sign_in_pause_needs_one_unblock_and_a_new_failure_pauses_again(self):
         first, second, third = self.queue("codex-main", "codex-main", "codex-main")
         self.assertEqual(self.run_dispatch(), [first])

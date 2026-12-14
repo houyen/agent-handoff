@@ -194,6 +194,7 @@ class BoardClientCliTest(TempDirTestCase):
         env_extra: dict[str, str] | None = None,
         cwd: Path | None = None,
         pass_home: bool = True,
+        text: bool = True,
     ) -> subprocess.CompletedProcess:
         env = {
             k: v
@@ -207,10 +208,11 @@ class BoardClientCliTest(TempDirTestCase):
         if pass_home:
             cmd += ["--home", str(self.home)]
         cmd += list(args)
-        completed = subprocess.run(cmd, capture_output=True, text=True, env=env, cwd=cwd)
+        completed = subprocess.run(cmd, capture_output=True, text=text, env=env, cwd=cwd)
         # The user token must never appear in stdout or stderr.
-        self.assertNotIn(self.token, completed.stdout)
-        self.assertNotIn(self.token, completed.stderr)
+        token = self.token if text else self.token.encode()
+        self.assertNotIn(token, completed.stdout)
+        self.assertNotIn(token, completed.stderr)
         return completed
 
     def ok(self, *args: str, env_extra: dict[str, str] | None = None, cwd: Path | None = None, pass_home: bool = True) -> dict:
@@ -228,6 +230,40 @@ class BoardClientCliTest(TempDirTestCase):
         self.assertEqual(self.ok("board", "withdraw", "--url", self.service.origin, "--attempt", attempt),
                          {"attempt_id": attempt, "state": "cancelled"})
         self.assertEqual(self.seed.get_attempt(attempt)["events"][-1]["evidence"]["reason"], "withdrawn")
+
+    def test_board_artifact_get_downloads_latest_or_explicit_version(self):
+        task = self.seed.create_task(self.repo, "Read an artifact from the CLI")["task_id"]
+        source = self.tmp / "source.bin"
+        source.write_bytes(b"first version")
+        artifact = self.seed.add_artifact(task, source, "data_file")["artifact_id"]
+        binary = b"latest\x00\xff\r\nversion"
+        source.write_bytes(binary)
+        self.seed.add_artifact(task, source, "data_file")
+
+        get = ("board", "artifact", "get", "--url", self.service.origin, "--artifact")
+        latest = self.run_cli(*get, artifact, text=False)
+        self.assertEqual(latest.returncode, 0, latest.stderr)
+        self.assertEqual(latest.stdout, binary)
+        self.assertEqual(latest.stderr, b"")
+        explicit = self.run_cli(*get, artifact, "--version", "1")
+        self.assertEqual(explicit.returncode, 0, explicit.stderr)
+        self.assertEqual(explicit.stdout, "first version")
+
+        output = self.tmp / "download.bin"
+        saved = self.ok(*get, artifact, "--output", str(output))
+        self.assertEqual(saved["path"], str(output))
+        self.assertEqual(saved["size_bytes"], len(binary))
+        self.assertEqual(output.read_bytes(), binary)
+        collision = self.run_cli(*get, artifact, "--version", "1", "--output", str(output))
+        self.assertEqual(collision.returncode, 2)
+        self.assertEqual(collision.stdout, "")
+        self.assertIn("exists", json.loads(collision.stderr)["error"]["message"])
+        self.assertEqual(output.read_bytes(), binary)
+
+        missing = self.run_cli(*get, "A-99999")
+        self.assertEqual(missing.returncode, 2)
+        self.assertEqual(missing.stdout, "")
+        self.assertEqual(json.loads(missing.stderr)["error"]["code"], "not_found")
         self.assertEqual(self.orca.start_calls(), [])
         self.assertEqual(self.orca.stops, [])
 

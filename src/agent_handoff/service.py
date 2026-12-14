@@ -249,7 +249,7 @@ class AgentHandoffService:
             ("POST", r"^/api/tasks/([^/]+)/steps/([^/]+)/move$", self._post_step_move),
             ("POST", r"^/api/tasks/([^/]+)/rename$", self._post_task_rename),
             ("GET", r"^/api/artifacts/([^/]+)/versions/(\d+)/preview$", self._get_preview),
-            ("GET", r"^/api/artifacts/([^/]+)/versions/(\d+)/content$", self._get_content),
+            ("GET", r"^/api/artifacts/([^/]+)/versions/(\d+|latest)/content$", self._get_content),
             ("POST", r"^/api/artifacts/([^/]+)/versions/(\d+)/apply$", self._post_artifact_apply),
             ("POST", r"^/api/artifacts/([^/]+)/versions/(\d+)/accept$", self._post_artifact_accept),
             ("POST", r"^/api/tasks/([^/]+)/comments$", self._post_comment),
@@ -335,7 +335,7 @@ class AgentHandoffService:
         with self.lock:
             return views.attempt_detail(self.board, attempt_id)
 
-    def _artifact_blob(self, who, artifact_id: str, version: int) -> tuple[dict, Path]:
+    def _artifact_blob(self, who, artifact_id: str, version: int | None) -> tuple[dict, Path]:
         with self.lock:
             task_id = self.board.artifact_task(artifact_id)
             if task_id is None:
@@ -380,8 +380,9 @@ class AgentHandoffService:
         }
 
     def _get_content(self, who, _query, _body, artifact_id, version):
-        opened, path = self._artifact_blob(who, artifact_id, int(version))
-        return _Raw(path.read_bytes(), "application/octet-stream", f'attachment; filename="{artifact_id}-v{version}.bin"')
+        opened, path = self._artifact_blob(who, artifact_id, None if version == "latest" else int(version))
+        filename = f'attachment; filename="{artifact_id}-v{opened["version"]}.bin"'
+        return _Raw(path.read_bytes(), "application/octet-stream", filename)
 
     def _post_artifact_apply(self, who, _query, body, artifact_id, version):
         who.require_user()

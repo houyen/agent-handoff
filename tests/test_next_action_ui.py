@@ -16,7 +16,7 @@ class NextActionUiTest(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
 
     def test_next_action_uses_latest_attempt_and_first_matching_priority(self):
-        source = extract("function drawerDisclosure", "function nullNode")
+        source = extract("function holdLabel", "function statusIcon") + extract("function drawerDisclosure", "function nullNode")
         self.run_node(source, r"""
 const step = (n, attempt, extras = {}) => ({
   position: n, title: 'Step title ' + n, role: 'implementer', step_id: 'S-' + n,
@@ -34,6 +34,8 @@ const reconcile = step(6, { ...sent('unknown_sent'), primary_action: 'reconcile'
 const asking = step(7, { ...sent('running'), stalled: {},
   messages: [{ type: 'escalation', message_id: 'M-7' }] });
 const next = (steps) => nextAction({ steps });
+const busy = { reason: 'busy', until: null };
+const quota = { reason: 'quota_low', until: '2026-12-15T08:30:00Z' };
 for (const [steps, text, kind, stepId = null, messageId = null] of [
   [[done, waiting, running, failed, stopped, reconcile, asking], 'Step 7: the agent is asking you', 'answer', 'S-7', 'M-7'],
   [[step(1, { ...sent('running'), messages: [{ type: 'question', message_id: 'M-1' }] })],
@@ -44,7 +46,9 @@ for (const [steps, text, kind, stepId = null, messageId = null] of [
   [[step(1, sent('cancelled'))], 'Step 1 failed', 'retry', 'S-1'],
   [[done, waiting, running], 'Step 2 is yours: Step title 2', 'done', 'S-2'],
   [[running, waiting], 'Step 3 is running (codex)', null, 'S-3'],
-  [[step(1, sent('queued'))], 'Step 1 is running (codex)', null, 'S-1'],
+  [[step(1, sent('queued'))], 'Step 1 is queued (codex)', null, 'S-1'],
+  [[step(1, { ...sent('queued'), held: busy })], 'Step 1 is waiting: another Codex task is running', null, 'S-1'],
+  [[step(1, { ...sent('queued'), held: quota })], `Step 1 is ${holdLabel(quota).replace(/^Waiting/, 'waiting')}`, null, 'S-1'],
   [[step(1, sent('claimed'))], 'Step 1 is running (codex)', null, 'S-1'],
   [[step(1, sent('accepted'))], 'Step 1 is running (codex)', null, 'S-1'],
   [[done, step(2), step(3)], 'Next: step 2, Step title 2', 'send', 'S-2'],

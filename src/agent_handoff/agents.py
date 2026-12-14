@@ -15,7 +15,7 @@ import json
 import os
 import re
 import tempfile
-from dataclasses import asdict, dataclass, field, fields
+from dataclasses import asdict, dataclass, field, fields, replace as replace_fields
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 
@@ -223,13 +223,20 @@ class AgentRegistry:
         return profiles[name]
 
     @_mutating
-    def add(self, profile: AgentProfile, replace: bool = False) -> None:
-        profile.validate()
+    def add(
+        self, profile: AgentProfile, replace: bool = False, *, preserve_reserves: tuple[str, ...] = (),
+    ) -> AgentProfile:
         profiles = self._load()
-        if profile.name in profiles and not replace:
-            raise InvalidInput(f"agent {profile.name!r} already exists; remove it or replace explicitly")
+        previous = profiles.get(profile.name)
+        if previous is not None:
+            if not replace:
+                raise InvalidInput(f"agent {profile.name!r} already exists; remove it or replace explicitly")
+            if preserve_reserves:
+                profile = replace_fields(profile, **{field: getattr(previous, field) for field in preserve_reserves})
+        profile.validate()
         profiles[profile.name] = profile
         self._save(profiles)
+        return profile
 
     @_mutating
     def remove(self, name: str) -> None:

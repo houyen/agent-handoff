@@ -873,10 +873,15 @@ function nextAction(data, steps = liveSteps(data).map(stepProgress)) {
   const active = steps.find(({ running }) => running);
   if (active) {
     const { step, attempt } = active;
+    const queued = attempt.state === 'queued';
+    if (queued && attempt.held) {
+      const label = holdLabel(attempt.held);
+      return result(`Step ${step.position} is ${label[0].toLowerCase() + label.slice(1)}`, null, step);
+    }
     const ref = attempt.target?.session_ref || '';
     const agent = attempt.target?.expect?.agent || attempt.model_choice?.profile
       || (ref.startsWith('pool:') ? `${ref.slice(5)} pool` : ref.split('@')[0]) || 'agent';
-    return result(`Step ${step.position} is running (${agent})`, null, step);
+    return result(`Step ${step.position} is ${queued ? 'queued' : 'running'} (${agent})`, null, step);
   }
   return due ? result(`Next: step ${due.step.position}, ${due.step.title}`, 'send', due.step) : result('All steps done');
 }

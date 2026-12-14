@@ -315,64 +315,57 @@ def _delete_setting(conn: sqlite3.Connection, key: str) -> None:
     conn.execute("DELETE FROM settings WHERE key = ?", (key,))
 
 
-def _profile_hold(
-    conn: sqlite3.Connection, registry: AgentRegistry, name: str, now: datetime,
-) -> tuple[AgentProfile | None, Hold | None, str | None]:
-    """Return the holding profile, any existing hold, and any new failure to acknowledge."""
-    try:
-        profile = registry.get(name)
-    except NotFound:
-        return None, None, None
-    if not profile.hold_for_quota:
-        return None, None, None
+# The part after @ selects a worktree. All worktrees for one profile share its queue.
+_PROFILE_ATTEMPTS = (
+    " FROM attempts a JOIN dispatch_intents i ON i.intent_key = a.intent_key"
+    " WHERE json_extract(i.input_json, '$.target.adapter') = 'orca-orchestration'"
+    " AND (json_extract(i.input_json, '$.target.session_ref') = ?"
+    " OR instr(json_extract(i.input_json, '$.target.session_ref'), ?) = 1)"
+)
 
+
+def _profile_pause(
+    conn: sqlite3.Connection, registry: AgentRegistry, profile: AgentProfile, now: datetime,
+) -> tuple[AgentProfile | None, Hold | None, str | None]:
+    """Return the usable profile, any pause, and any new failure to acknowledge."""
+    name = profile.name
     ack = _setting(conn, f"hold_ack:{name}")
-    paused = False
+    pause = None
     try:
         registry.usable_model(name, now=now)
     except TransportError as error:
         if error.code in ("agent_disabled", "agent_expired", "unknown_agent"):
             return None, None, None
         auto_paused = ack and profile.blocks.get("*", {}).get("cause") == "failed"
-        if auto_paused:
-            return profile, Hold("previous_failed"), None
-        paused = True
+        pause = Hold("previous_failed" if auto_paused else "paused")
 
-    # The part after @ selects a worktree. All worktrees for one profile share its queue.
-    profile_attempts = (
-        " FROM attempts a JOIN dispatch_intents i ON i.intent_key = a.intent_key"
-        " WHERE json_extract(i.input_json, '$.target.adapter') = 'orca-orchestration'"
-        " AND (json_extract(i.input_json, '$.target.session_ref') = ?"
-        " OR instr(json_extract(i.input_json, '$.target.session_ref'), ?) = 1)"
-    )
-    params = (name, f"{name}@")
     ended = conn.execute(
-        "SELECT a.attempt_id, a.state" + profile_attempts
+        "SELECT a.attempt_id, a.state" + _PROFILE_ATTEMPTS
         + " AND a.state IN ('succeeded', 'failed', 'cancelled') ORDER BY a.updated_at DESC,"
         " (SELECT MAX(e.rowid) FROM attempt_events e WHERE e.attempt_id = a.attempt_id AND e.to_state = a.state)"
         " DESC LIMIT 1",
-        params,
+        (name, f"{name}@"),
     ).fetchone()
     failure = ended["attempt_id"] if ended and ended["state"] == "failed" and ended["attempt_id"] != ack else None
-    if paused:
-        return profile, Hold("paused"), failure
-    if failure is not None:
-        return profile, Hold("previous_failed"), failure
+    return profile, pause or (Hold("previous_failed") if failure is not None else None), failure
 
+
+def _queue_hold(conn: sqlite3.Connection, profile: AgentProfile, now: datetime) -> Hold | None:
+    name = profile.name
     active = conn.execute(
-        "SELECT COUNT(*)" + profile_attempts + " AND a.state IN ('claimed', 'accepted', 'running', 'unknown_sent')",
-        params,
+        "SELECT COUNT(*)" + _PROFILE_ATTEMPTS + " AND a.state IN ('claimed', 'accepted', 'running', 'unknown_sent')",
+        (name, f"{name}@"),
     ).fetchone()[0]
     if active >= profile.max_active:
-        return profile, Hold("busy"), None
+        return Hold("busy")
 
     saved = _setting(conn, f"hold_quota:{name}")
     if saved:
         entry = json.loads(saved)
         if now < datetime.fromisoformat(entry["retry_at"]):
             until = datetime.fromisoformat(entry["until"]) if entry["until"] else None
-            return profile, Hold(entry["reason"], until), None
-    return profile, None, None
+            return Hold(entry["reason"], until)
+    return None
 
 
 def _queued_attempts(conn: sqlite3.Connection):
@@ -385,6 +378,7 @@ def _queued_attempts(conn: sqlite3.Connection):
 
 
 def quota_read_needed(conn: sqlite3.Connection, registry: AgentRegistry, now: datetime) -> bool:
+    profiles = {profile.name: profile for profile in registry.list() if profile.hold_for_quota}
     seen = set()
     for row in _queued_attempts(conn):
         if row["adapter"] != "orca-orchestration":
@@ -393,9 +387,15 @@ def quota_read_needed(conn: sqlite3.Connection, registry: AgentRegistry, now: da
         if name in seen:
             continue
         seen.add(name)
-        profile, held, _ = _profile_hold(conn, registry, name, now)
-        if held is None:
-            return profile is not None
+        profile = profiles.get(name)
+        if profile is None:
+            return False
+        profile, paused, _ = _profile_pause(conn, registry, profile, now)
+        if paused is None:
+            if profile is None:
+                return False
+            if _queue_hold(conn, profile, now) is None:
+                return True
     return False
 
 
@@ -405,6 +405,20 @@ def claim_next(
 ) -> dict | None:
     """Check capacity and claim the oldest eligible attempt inside the same write transaction."""
     moment = now or datetime.now(timezone.utc)
+    pauses = {}
+    for registered in registry.list():
+        if not registered.hold_for_quota:
+            continue
+        name = registered.name
+        profile, paused, failure = _profile_pause(conn, registry, registered, moment)
+        if failure is not None:
+            if paused.reason == "previous_failed":
+                registry.block(name, "failed", when=moment)
+            else:
+                _delete_setting(conn, f"hold_quota:{name}")
+            _save_setting(conn, f"hold_ack:{name}", failure)
+        pauses[name] = (profile, paused)
+
     decisions: dict[str, Hold | None] = {}
     for row in _queued_attempts(conn):
         attempt_id = row["attempt_id"]
@@ -412,13 +426,9 @@ def claim_next(
         if row["adapter"] == "orca-orchestration":
             name = row["session_ref"].partition("@")[0]
             if name not in decisions:
-                profile, held, failure = _profile_hold(conn, registry, name, moment)
-                if failure is not None:
-                    if held.reason == "previous_failed":
-                        registry.block(name, "failed", when=moment)
-                    else:
-                        _delete_setting(conn, f"hold_quota:{name}")
-                    _save_setting(conn, f"hold_ack:{name}", failure)
+                profile, held = pauses.get(name, (None, None))
+                if profile is not None and held is None:
+                    held = _queue_hold(conn, profile, moment)
                 if profile is not None and held is None:
                     held = quota_hold(profile, reading.snapshot if reading else None)
                     key = f"hold_quota:{name}"

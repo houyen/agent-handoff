@@ -79,6 +79,8 @@ agent-handoff agent route --name pool:antigravity --role implementer
 
 Pass `--fallback-model` to `agent add` to name models to use when one hits its quota, and `agent unblock --name <profile>` to lift a pause.
 
+Set `--reserve-five-hour` and `--reserve-weekly` on `agent add` to whole percentages from 0 to 99, with omitted values retaining the existing reserves on replacement or defaulting to 10% on a new profile.
+
 Add `--hold-for-quota` to a Codex profile outside a pool to keep queued work waiting until a fresh quota reading shows room above the reserves. The board allows one active attempt by default. Set `--max-active` to a value from 1 to 10 to change the limit. Use `agent unblock --name <profile>` to resume after a failure or after signing in again. A quota pause with a known reset time ends automatically. Use **Withdraw** in the card drawer or `board withdraw --attempt AT-n` to cancel queued work.
 
 ### Sessions
@@ -132,6 +134,8 @@ agent-handoff board artifact accept --artifact A-2 --version 1 --note "Reviewed"
 Writes use a deterministic `event_id` by default. `board check rerun --attempt AT-n --index I` and `board check accept --attempt AT-n --index I [--note TEXT]` use a fresh ID for each invocation and a zero-based criterion index. Use `--event-id` to replay the same action. `board wait` exits `0` when the attempt finishes or has an open agent message, and `3` on timeout. Custom machine acceptance commands remain CLI-only via `agent-handoff step add --accept-run`.
 
 Use `board quota` to read every account's remaining quota and reset times, or `board quota --account codex` for one account. `board quota --account codex --wait` polls until one quota group has at least 20% of its 5-hour window and 10% of its weekly window left (`--min-five-hour`, `--min-weekly`, `--interval`, `--timeout` change the defaults). On timeout it exits `3`, and `ready_at` gives the earliest reset that could free a group, or `null` when that is unknown.
+
+Use `board artifact get --artifact A-1 [--version N] [--output PATH]` to write raw content to stdout or save it to a new file, using the latest version by default.
 
 ### Model Usage Report
 View per-model attempts, outcomes, elapsed time, and quota usage:
