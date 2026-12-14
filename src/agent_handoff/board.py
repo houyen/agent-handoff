@@ -413,6 +413,8 @@ class Board:
         created_by: str = "unknown",
         event_id: str | None = None,
         anchors: list[dict] | None = None,
+        *,
+        captured_base: str | None = None,
     ) -> dict:
         """Store a file as an immutable artifact version.
 
@@ -470,6 +472,11 @@ class Board:
                     ),
                 )
                 self._touch_task(task_id)
+            if captured_base is not None:
+                conn.execute(
+                    "INSERT INTO settings (key, value, updated_at) VALUES (?, ?, ?) ON CONFLICT (key) DO NOTHING",
+                    (f"diff_capture:{artifact_id}:{version}", captured_base, now),
+                )
             intents.release_waiting_for_task(conn, task_id)  # a waiting step may now have its input
             return {
                 "artifact_id": artifact_id,
@@ -570,9 +577,11 @@ class Board:
 
         return self.store.run_idempotent(event_id, "artifact.accept", operation)
 
-    def apply_diff_artifact(self, artifact_id: str, version: int, event_id: str | None = None) -> dict:
+    def apply_diff_artifact(
+        self, artifact_id: str, version: int, event_id: str | None = None, *, check: bool = False,
+    ) -> dict:
         """Apply a verified `diff` artifact version to the card's checkout and record a system comment."""
-        if event_id is not None:
+        if event_id is not None and not check:
             seen = self.store.conn.execute(
                 "SELECT kind, result_json FROM events WHERE event_id = ?", (event_id,)
             ).fetchone()
@@ -598,18 +607,30 @@ class Board:
             raise InvalidInput("no checkout of this repository exists on this machine")
 
         patch_bytes = Path(opened["path"]).read_bytes()
-        files = apply_diff.apply_patch(checkout, patch_bytes)
-        result = {"applied": True, "files": files}
-        comment_body = f"Applied {artifact['name']} v{opened['version']} to the checkout."
+        if check:
+            return apply_diff.check_patch(checkout, patch_bytes)
+        result: dict = {}
 
-        def record() -> dict:
-            self.store.conn.execute(
-                "INSERT INTO comments (task_id, author, author_kind, body, created_at) VALUES (?, ?, ?, ?, ?)",
-                (artifact["task_id"], "system", "system", comment_body, utc_now()),
+        def record_applied(files: list[str]) -> None:
+            nonlocal result
+            message = "Other uncommitted changes were left alone."
+            shown = ", ".join(
+                json.dumps(path) if any(ord(ch) < 32 or 0xD800 <= ord(ch) <= 0xDFFF for ch in path) else path
+                for path in files
             )
-            return result
+            comment_body = f"Applied {artifact['name']} v{opened['version']} to the checkout. Files: {shown}. {message}"
 
-        return self.store.run_idempotent(event_id, "artifact.apply", record)
+            def record() -> dict:
+                self.store.conn.execute(
+                    "INSERT INTO comments (task_id, author, author_kind, body, created_at) VALUES (?, ?, ?, ?, ?)",
+                    (artifact["task_id"], "system", "system", comment_body, utc_now()),
+                )
+                return {"applied": True, "files": files, "message": message}
+
+            result = self.store.run_idempotent(event_id, "artifact.apply", record)
+
+        apply_diff.apply_patch(checkout, patch_bytes, on_applied=record_applied)
+        return result
 
     def unreferenced_blobs(self) -> set[str]:
         """Blob files no artifact version points to (left by a crash between copy and commit)."""

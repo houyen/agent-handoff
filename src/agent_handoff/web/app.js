@@ -1370,6 +1370,7 @@ function renderWorktree(attempt) {
     if (worktree.note) lines.push(String(worktree.note));
   } else if (worktree.state === 'removed') lines.push('Working copy removed after its changes were saved.');
   if (worktree.base === 'working_tree' && worktree.state !== 'removed') lines.push("Started from the repository's uncommitted working state.");
+  if (worktree.diff_base_commit) lines.push(`Diff inputs were applied on top of commit ${worktree.diff_base_commit}.`);
   const untracked = worktree.untracked;
   if (untracked?.count) {
     const shown = untracked.paths.map((path) => JSON.stringify(path)).join(', ');
@@ -1685,12 +1686,11 @@ function applyArtifactButton(base) {
     if (button.disabled) return;
     button.disabled = true;
     try {
-      const { files } = await api(path, { method: 'POST', quiet: true, body: JSON.stringify({ event_id: actionId(key, {}) }) });
+      const { files, message } = await api(path, { method: 'POST', quiet: true, body: JSON.stringify({ event_id: actionId(key, {}) }) });
       pending.delete(key);
-      live(`Applied: ${files.length} files`);
+      live(`Applied ${files.length} file(s). ${message}`);
     } catch (error) {
-      live(error.code === 'checkout_not_clean'
-        ? 'Your folder has uncommitted changes; commit or stash them first.' : error.message, { persistent: true });
+      live(error.message, { persistent: true });
       button.disabled = false;
     }
   } });

@@ -2,17 +2,21 @@
 
 from __future__ import annotations
 
+import json
+import os
 import sqlite3
 import subprocess
+import sys
 from pathlib import Path
 
 import test_dispatch_recovery as base
 from orchestration_fake import FakeOrchestration
-from support import TempDirTestCase, git, make_git_repo
+from support import SRC, TempDirTestCase, git, make_git_repo
 from test_board_actions import ServiceCase
-from test_isolated_dispatch import IsolatedBase
+from test_isolated_dispatch import IsolatedBase, WorktreeApiTest as _WorktreeApiTest
 
 import agent_handoff.store as st
+from agent_handoff import board_signin
 from agent_handoff import attempt_worktrees as wt_store
 from agent_handoff.agents import AgentProfile, AgentRegistry
 from agent_handoff.board import Board
@@ -242,6 +246,81 @@ class HeadWithDiffsDispatchTest(IsolatedBase):
         res = self.board.add_artifact(self.task, src, kind, name=name, created_by="board")
         return {"artifact_id": res["artifact_id"], "version": res["version"]}
 
+    def _capture(self, mode):
+        self.target = {"adapter": "orca-orchestration", "session_ref": f"codex-main@{mode}:{self.repo}"}
+        attempt = self.send()["attempt_id"]
+        row = wt_store.get(self.board.store.conn, attempt)
+        Path(row["path"], "README.md").write_text("implemented\n")
+        self.board.complete_attempt(attempt, "succeeded", {"via": "test"})
+        self.orca.set_state(next(iter(self.orca.dispatches)), "succeeded")
+        saved = self.manager.capture(attempt)
+        ref = {"artifact_id": saved["diff_artifact_id"], "version": 1}
+        return attempt, row["base_commit"], ref
+
+    def _verify(self, refs):
+        step = self.board.add_step(self.task, "check result", "verifier")["step_id"]
+        intent = self.board.submit_intent(
+            task_id=self.task, step_id=step, inputs=refs,
+            target={"adapter": "orca-orchestration", "session_ref": f"codex-main@isolated-diff:{self.repo}"},
+        )
+        self.dispatcher.run_once()
+        return self.board.get_intent(intent["intent_key"])["attempts"][-1]
+
+    def test_head_moved_in_same_lines_uses_captured_base(self):
+        _, base, ref = self._capture("isolated")
+        self.repo.joinpath("README.md").write_text("HEAD moved\n")
+        git(self.repo, "commit", "-qam", "move HEAD")
+        branches = git(self.repo, "branch", "--list").splitlines()
+        attempt = self._verify([ref])
+        self.assertEqual(attempt["state"], "accepted")
+        self.assertEqual(attempt["worktree"]["diff_base_commit"], base)
+        self.assertEqual(len(git(self.repo, "branch", "--list").splitlines()), len(branches) + 1)
+        row = wt_store.get(self.board.store.conn, attempt["attempt_id"])
+        self.assertEqual(git(Path(row["path"]), "rev-parse", "HEAD^"), base)
+        self.assertIn(f"Diff inputs were applied on top of commit {base}.", "\n".join(self.orca.start_calls()[-1]))
+
+    def test_gone_base_reports_first_failing_diff_and_leaves_no_branch(self):
+        self.repo.joinpath("README.md").write_text("working snapshot\n")
+        source, base, ref = self._capture("isolated-wt")
+        self.manager.remove(source)
+        git(self.repo, "reflog", "expire", "--expire=now", "--all")
+        git(self.repo, "prune", "--expire=now")
+        with self.assertRaises(subprocess.CalledProcessError):
+            git(self.repo, "cat-file", "-e", base)
+        try_first = self._add_artifact("first.diff", "diff", _make_patch(self.repo, {"new": "first\n"}))
+        branches = git(self.repo, "branch", "--list")
+        attempt = self._verify([try_first, ref])
+        self.assertEqual(attempt["state"], "failed")
+        self.assertIn("diff 2 does not apply", attempt["events"][-1]["evidence"]["reason"])
+        self.assertEqual(self.orca.worktrees, [])
+        self.assertEqual(list(self.orca.workspaces.iterdir()), [])
+        self.assertEqual(git(self.repo, "branch", "--list"), branches)
+
+    def test_gone_base_of_the_only_captured_input_is_not_used(self):
+        self.repo.joinpath("README.md").write_text("working snapshot\n")
+        source, base, ref = self._capture("isolated-wt")
+        self.manager.remove(source)
+        git(self.repo, "reflog", "expire", "--expire=now", "--all")
+        git(self.repo, "prune", "--expire=now")
+        with self.assertRaises(subprocess.CalledProcessError):
+            git(self.repo, "cat-file", "-e", base)
+        attempt = self._verify([ref])
+        self.assertEqual(attempt["state"], "failed")
+        self.assertIn("diff 1 does not apply", attempt["events"][-1]["evidence"]["reason"])
+        self.assertEqual(self.orca.worktrees, [])
+        self.assertNotIn("fake/", git(self.repo, "branch", "--list"))
+
+    def test_uploaded_version_of_captured_artifact_cannot_supply_a_fallback(self):
+        self.repo.joinpath("README.md").write_text("working snapshot\n")
+        source, _, ref = self._capture("isolated-wt")
+        uploaded = self._add_artifact(
+            f"{source}.diff", "diff",
+            b"--- a/README.md\n+++ b/README.md\n@@ -1 +1 @@\n-working snapshot\n+uploaded\n",
+        )
+        self.assertEqual(uploaded, {"artifact_id": ref["artifact_id"], "version": 2})
+        attempt = self._verify([uploaded])
+        self.assertEqual(attempt["state"], "failed")
+
     def test_dispatcher_passes_pinned_diff_inputs_in_order(self):
         p1, p2 = _make_sequential_patches(
             self.repo,
@@ -307,6 +386,60 @@ class HeadWithDiffsDispatchTest(IsolatedBase):
         self.assertEqual(attempt["events"][-1]["evidence"]["code"], "diff_does_not_apply")
         self.assertEqual(self.orca.start_calls(), [])
         self.assertEqual(self.orca.worktrees, [])
+
+
+class ApplyCapturedResultHttpTest(ServiceCase):
+    setUp = _WorktreeApiTest.setUp
+
+    def test_working_snapshot_result_reaches_verifier_and_dirty_checkout_through_http_and_cli(self):
+        # Reuse the simulated Orca host and HTTP service, with a private temporary home.
+        repo = self.repo_a
+        board_signin._write_private(self.home / board_signin.FILE_NAME, {board_signin.KEY: self.token})
+        repo.joinpath("README.md").write_text("working baseline\n")
+        task = self.seed.create_task(repo, "Pass the result on")["task_id"]
+        implementer = self.seed.add_step(task, "implement", "implementer")["step_id"]
+        verifier = self.seed.add_step(task, "verify", "verifier")["step_id"]
+
+        def dispatch(step, isolation, inputs):
+            result = self.result("POST", f"/api/tasks/{task}/dispatch", {
+                "text": "Apply the decision", "step_id": step, "event_id": f"dispatch-{step}", "inputs": inputs,
+                "target": {"adapter": "orca-orchestration", "session_ref": "codex-main", "isolation": isolation},
+            })
+            self.result("POST", "/api/dispatch/run", {})
+            return result["attempt_ids"][0]
+
+        def cli(*args):
+            proc = subprocess.run(
+                [sys.executable, "-m", "agent_handoff", "--home", str(self.home), *args],
+                env=dict(os.environ, PYTHONPATH=str(SRC), AGENT_HANDOFF_URL=self.service.origin,
+                         AGENT_HANDOFF_TOKEN=self.token),
+                capture_output=True, text=True,
+            )
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            return json.loads(proc.stdout)["result"]
+
+        attempt = dispatch(implementer, "working_tree", [])
+        row = wt_store.get(self.seed.store.conn, attempt)
+        Path(row["path"], "README.md").write_text("implementer result\n")
+        cli("remote", "attempt", "complete", "--attempt", attempt, "--outcome", "succeeded", "--note", "done")
+        self.orca.set_state(next(iter(self.orca.dispatches)), "succeeded")
+        self.service.collect_now()
+        captured = wt_store.get(self.seed.store.conn, attempt)
+        artifact = captured["diff_artifact_id"]
+        verify = dispatch(verifier, "head_with_diffs", [{"artifact_id": artifact, "version": 1}])
+        shown = self.result("GET", f"/api/attempts/{verify}")
+        self.assertEqual(shown["state"], "accepted")
+        self.assertEqual(shown["worktree"]["diff_base_commit"], row["base_commit"])
+        verifier_row = wt_store.get(self.seed.store.conn, verify)
+        self.assertEqual(Path(verifier_row["path"], "README.md").read_text(), "implementer result\n")
+
+        git(repo, "commit", "-qam", "record working baseline")
+        repo.joinpath("other").write_text("leave this file staged\n")
+        git(repo, "add", "other")
+        result = cli("board", "artifact", "apply", "--url", self.service.origin, "--artifact", artifact, "--version", "1")
+        self.assertEqual(result["files"], ["README.md"])
+        self.assertEqual(repo.joinpath("README.md").read_text(), "implementer result\n")
+        self.assertEqual(git(repo, "show", ":other"), "leave this file staged")
 
 
 class MigrationV8Test(TempDirTestCase):

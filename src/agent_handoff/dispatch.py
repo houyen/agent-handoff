@@ -180,8 +180,10 @@ class Dispatcher:
             profile, repo_path, base_mode = isolated
             try:
                 if base_mode == "head_with_diffs":
-                    diffs = self._attempt_diff_paths(attempt_id)
-                    row = self.worktrees.prepare(attempt_id, repo_path, base_mode, diffs=diffs)
+                    diffs, captured_base = self._attempt_diff_paths(attempt_id)
+                    row = self.worktrees.prepare(
+                        attempt_id, repo_path, base_mode, diffs=diffs, captured_base=captured_base,
+                    )
                 elif target.get("exclude"):
                     row = self.worktrees.prepare(attempt_id, repo_path, base_mode, exclude=target["exclude"])
                 else:
@@ -199,7 +201,10 @@ class Dispatcher:
             return current
         if not check["ok"]:
             return self.board.reject_attempt_inputs(attempt_id, check)
-        untracked = (current["worktree"] or {}).get("untracked")
+        worktree = current["worktree"] or {}
+        if worktree.get("diff_base_commit"):
+            text += f"\n\nDiff inputs were applied on top of commit {worktree['diff_base_commit']}."
+        untracked = worktree.get("untracked")
         if untracked and untracked["count"]:
             names = ", ".join(json.dumps(path, ensure_ascii=True) for path in untracked["paths"])
             remaining = untracked["count"] - len(untracked["paths"])
@@ -249,11 +254,12 @@ class Dispatcher:
             evidence["delivered"] = "no"
         return self.board.transition_attempt(attempt_id, to_state, evidence, expected_state="claimed")
 
-    def _attempt_diff_paths(self, attempt_id: str) -> list[Path]:
-        """Verified blob paths of the attempt's pinned `diff` inputs, in input order."""
+    def _attempt_diff_paths(self, attempt_id: str) -> tuple[list[Path], str | None]:
+        """Verified pinned diffs in input order and their shared captured base, if any."""
         conn = self.board.store.conn
         inputs = self.board.attempt_context(attempt_id)["inputs"]
         paths: list[Path] = []
+        bases: set[str | None] = set()
         for ref in inputs:
             row = conn.execute(
                 "SELECT kind FROM artifacts WHERE artifact_id = ?", (ref["artifact_id"],)
@@ -261,9 +267,10 @@ class Dispatcher:
             if row is not None and row["kind"] == "diff":
                 opened = self.board.open_artifact(ref["artifact_id"], version=ref["version"])
                 paths.append(Path(opened["path"]))
+                bases.add(self.worktrees.captured_diff_base(opened))
         if not paths:
             raise TransportError("no diff artifacts among the attempt's inputs", code="no_diff_inputs")
-        return paths
+        return paths, bases.pop() if len(bases) == 1 else None
 
     def _fail(self, attempt_id: str, code: str, reason: str) -> dict:
         return self.board.transition_attempt(

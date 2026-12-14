@@ -260,22 +260,22 @@ assert.equal(apply(diff, [{ ...newer, verdict_reason_count: 1 }], ['verdict: 1 o
 assert.ok(apply(diff, [{ ...newer, verdict_reason_count: 0 }], ['verdict has no per-criterion lines']));
 assert.ok(apply(diff, [newer], ['A decision is needed']));
 
-let error = Object.assign(new Error('Dirty'), { code: 'checkout_not_clean' });
+let error = Object.assign(new Error('1 checkout path(s) have overlapping uncommitted changes: app.js'), { code: 'checkout_not_clean' });
 apiHandler = async (path, options) => {
   calls.push([path, options.method, JSON.parse(options.body).event_id]);
   if (error) throw error;
-  return { applied: true, files: ['app.js', 'style.css'] };
+  return { applied: true, files: ['app.js', 'style.css'], message: 'Other uncommitted changes were left alone.' };
 };
 const control = apply(diff, [newer]);
 await control.listeners.click();
-assert.equal(messages.at(-1), 'Your folder has uncommitted changes; commit or stash them first.');
+assert.equal(messages.at(-1), '1 checkout path(s) have overlapping uncommitted changes: app.js');
 assert.equal(control.disabled, false);
 error = Object.assign(new Error('Patch conflicts with checkout'), { code: 'diff_does_not_apply' });
 await control.listeners.click();
 assert.equal(messages.at(-1), 'Patch conflicts with checkout');
 error = null;
 await Promise.all([control.listeners.click(), control.listeners.click()]);
-assert.equal(messages.at(-1), 'Applied: 2 files');
+assert.equal(messages.at(-1), 'Applied 2 file(s). Other uncommitted changes were left alone.');
 assert.equal(calls.length, 3);
 assert.deepEqual(calls[0].slice(0, 2), ['/api/artifacts/A%2F1/versions/2/apply', 'POST']);
 assert.ok(calls[0][2]);

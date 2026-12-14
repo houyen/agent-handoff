@@ -497,6 +497,7 @@ def attempt_detail(board: Board, attempt_id: str) -> dict:
                 "name": worktree["name"],
                 "diff_artifact_id": worktree["diff_artifact_id"],
                 **({"untracked": worktree["untracked"]} if "untracked" in worktree else {}),
+                **({"diff_base_commit": worktree["diff_base_commit"]} if "diff_base_commit" in worktree else {}),
             }
         ),
     }

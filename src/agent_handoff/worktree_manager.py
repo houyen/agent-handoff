@@ -28,7 +28,8 @@ from .store import utc_now
 from typing import Callable, NamedTuple
 
 from .worktree_git import (
-    DiffApplyError, GitError, PatchTooLarge, apply_diffs_and_commit, commit_tree, delete_branch, diff_between,
+    DiffApplyError, GitError, PatchTooLarge, apply_diffs_and_commit, commit_exists, commit_tree, delete_branch,
+    diff_between, diff_snapshot_parent,
     head_commit, oversize_paths, snapshot_tree, tree_without, untracked_summary,
 )
 
@@ -173,13 +174,14 @@ class WorktreeManager:
         diffs: list[Path | str | bytes] | None = None,
         *,
         exclude: list[str] | None = None,
+        captured_base: str | None = None,
     ) -> dict:
         """The attempt's worktree record, creating the worktree if needed. Safe to call again after a crash.
 
         base="working_tree" starts the worktree from a snapshot of the repo's uncommitted state (tracked edits and
         untracked files not covered by .gitignore are copied into the agent's worktree). base="head_with_diffs" starts
-        from HEAD, applies `diffs` in order inside the new worktree, and commits the result as the base snapshot. In
-        both cases the snapshot becomes the base of the saved diff, so the diff holds only what the agent changed."""
+        from HEAD or a shared captured base, applies diffs in order, and creates a worktree at the resulting snapshot.
+        The snapshot becomes the base of the saved diff, so that diff holds only what the agent changed."""
         conn = self._board.store.conn
         existing = store.get(conn, attempt_id)
         if existing is not None:
@@ -201,8 +203,16 @@ class WorktreeManager:
         name = worktree_name(self._namespace, attempt_id)
         found = self._host.find(name)  # a crash after create and before register leaves one behind
         resolved_repo = str(repo.resolve())
+        diff_base = None
+        snapshot_message = f"agent-handoff: diff base snapshot for {attempt_id}"
         if found is not None:
             worktree = found
+            if base == "head_with_diffs":
+                try:
+                    diff_base = diff_snapshot_parent(found["path"], snapshot_message)
+                except GitError as error:
+                    self._cleanup_failed_worktree(worktree, name, resolved_repo)
+                    raise TransportError(str(error), code="worktree_git_failed") from error
             try:
                 start = head_commit(found["path"]) if Path(found["path"]).is_dir() else (found.get("head") or head)
             except GitError:
@@ -222,24 +232,62 @@ class WorktreeManager:
                     )
             worktree = self._host.create(name, resolved_repo, start)
         elif base == "head_with_diffs":
-            worktree = self._host.create(name, resolved_repo, head)
             try:
-                start = apply_diffs_and_commit(
-                    worktree["path"], patches, f"agent-handoff: diff base snapshot for {attempt_id}"
-                )
+                diff_base = head
+                try:
+                    start = apply_diffs_and_commit(repo, head, patches, snapshot_message)
+                except DiffApplyError as first_error:
+                    if captured_base is None or captured_base == head or not commit_exists(repo, captured_base):
+                        raise
+                    diff_base = captured_base
+                    try:
+                        start = apply_diffs_and_commit(repo, diff_base, patches, snapshot_message)
+                    except DiffApplyError:
+                        raise first_error from None
             except DiffApplyError as error:
-                self._cleanup_failed_worktree(worktree, name, resolved_repo)
                 raise TransportError(str(error), code="diff_does_not_apply") from error
             except GitError as error:
-                self._cleanup_failed_worktree(worktree, name, resolved_repo)
-                raise TransportError(f"cannot apply diffs to the worktree: {error}", code="worktree_git_failed") from error
+                raise TransportError(f"cannot build the diff snapshot: {error}", code="worktree_git_failed") from error
+            worktree = self._host.create(name, resolved_repo, start)
         else:
             start = head
             worktree = self._host.create(name, resolved_repo, start)
         with self._board.store.transaction() as txn:
-            return store.register(
+            row = store.register(
                 txn, attempt_id, name, worktree["path"], worktree.get("branch"), resolved_repo, start, base,
             )
+            if diff_base is not None:
+                txn.execute(
+                    "INSERT INTO settings (key, value, updated_at) VALUES (?, ?, ?) ON CONFLICT (key) DO NOTHING",
+                    (f"diff_base:{attempt_id}", diff_base, utc_now()),
+                )
+            return row
+
+    def captured_diff_base(self, opened: dict) -> str | None:
+        """Only the board's capture of this exact version can supply a fallback base."""
+        conn = self._board.store.conn
+        artifact, version = opened["artifact_id"], opened["version"]
+        recorded = conn.execute(
+            "SELECT value FROM settings WHERE key = ?", (f"diff_capture:{artifact}:{version}",),
+        ).fetchone()
+        if recorded:
+            return recorded["value"]
+
+        # Older captures lack a version record. Check the pinned blob against the saved tree.
+        row = conn.execute(
+            "SELECT w.repo_path, w.base_commit, w.tree_sha FROM attempt_worktrees w"
+            " JOIN artifact_versions v ON v.artifact_id = w.diff_artifact_id"
+            " WHERE w.diff_artifact_id = ? AND v.version = ? AND v.created_by = 'board'",
+            (artifact, version),
+        ).fetchone()
+        if row is not None and row["tree_sha"] is not None:
+            try:
+                patch = diff_between(row["repo_path"], row["base_commit"], row["tree_sha"], self._max_patch_bytes)
+            except GitError:
+                return None
+            if hashlib.sha256(patch).hexdigest() == opened["sha256"]:
+                return row["base_commit"]
+        return None
 
     @staticmethod
     def _read_diffs(diffs: list[Path | str | bytes]) -> list[bytes]:
@@ -315,7 +363,8 @@ class WorktreeManager:
             scratch.write_bytes(patch)
             try:
                 artifact_id = self._board.add_artifact(
-                    task_id, scratch, "diff", name=f"{attempt_id}.diff", created_by="board"
+                    task_id, scratch, "diff", name=f"{attempt_id}.diff", created_by="board",
+                    captured_base=row["base_commit"],
                 )["artifact_id"]
             finally:
                 scratch.unlink(missing_ok=True)

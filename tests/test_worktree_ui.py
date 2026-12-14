@@ -60,7 +60,10 @@ function paragraphs(node, out = []) { if (node.tagName === 'p') out.push(node.te
   const based = renderWorktree({ attempt_id: 'AT-1', worktree: { state: 'created', name: 'wt', base: 'working_tree', can_remove: false } });
   const headed = renderWorktree({ attempt_id: 'AT-1', worktree: { state: 'created', name: 'wt', base: 'head', can_remove: false } });
   const gone = renderWorktree({ attempt_id: 'AT-1', worktree: { state: 'removed', name: 'wt', base: 'working_tree', can_remove: false } });
-  result.render.base = { workingTree: paragraphs(based), head: paragraphs(headed), removed: paragraphs(gone) };
+  const withDiffs = renderWorktree({ attempt_id: 'AT-1', worktree: { state: 'created', name: 'wt',
+    base: 'head_with_diffs', diff_base_commit: 'abcd1234', can_remove: false } });
+  result.render.base = { workingTree: paragraphs(based), head: paragraphs(headed), removed: paragraphs(gone),
+    withDiffs: paragraphs(withDiffs) };
   const withButton = renderWorktree({ attempt_id: 'AT-1', worktree: { state: 'captured', name: 'wt', branch: 'b', can_remove: true, diff_artifact_id: 'AR-1', note: null } });
   const button = findByText(withButton, 'button', 'Remove working copy');
   result.render.button = { text: button.textContent, type: button.type };
@@ -191,6 +194,9 @@ class WorktreeBaseLineTest(unittest.TestCase):
 
     def test_a_head_start_says_nothing_extra(self):
         self.assertEqual(self.base["head"], ["Working copy in use: wt"])
+
+    def test_a_diff_start_shows_the_commit_used_before_applying_the_diffs(self):
+        self.assertIn("Diff inputs were applied on top of commit abcd1234.", self.base["withDiffs"])
 
     def test_a_removed_working_copy_does_not_repeat_it(self):
         self.assertEqual(self.base["removed"], ["Working copy removed after its changes were saved."])

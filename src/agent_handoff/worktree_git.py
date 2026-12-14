@@ -248,23 +248,38 @@ def commit_tree(worktree, tree, parent, message) -> str:
     return out.strip().decode("ascii")
 
 
-def apply_diffs_and_commit(worktree, patches: list[bytes], message: str) -> str:
-    """Apply `patches` in order inside `worktree` and commit the result as the worktree's base snapshot.
+def apply_diffs_and_commit(repo, base_commit: str, patches: list[bytes], message: str) -> str:
+    """Build a snapshot by applying patches in order to a temporary index seeded from the base."""
+    root, temp_parent = _temp_index_parent(repo)
+    try:
+        with tempfile.TemporaryDirectory(dir=temp_parent) as folder:
+            index = Path(folder) / "index"
+            _git(root, "read-tree", base_commit, index=index)
+            for number, patch in enumerate(patches, start=1):
+                try:
+                    _git(root, "-c", "core.protectHFS=true", "-c", "core.protectNTFS=true",
+                         "apply", "--cached", "-", index=index, data=patch)
+                except GitError as error:
+                    raise DiffApplyError(f"diff {number} does not apply: {error}") from error
+            tree = _git(root, "write-tree", index=index).strip().decode("ascii")
+    except OSError as error:
+        raise GitError(f"Cannot create diff snapshot for {root}: {error}") from error
+    return commit_tree(root, tree, base_commit, message)
 
-    Uses `git apply --index` so later diffs see earlier ones and no shell is invoked. Returns the new HEAD sha."""
-    for index, patch in enumerate(patches, start=1):
-        try:
-            _git(worktree, "apply", "--index", "-", data=patch)
-        except GitError as exc:
-            raise DiffApplyError(f"diff {index} does not apply: {exc}") from exc
-    _git(
-        worktree,
-        "-c", "user.name=agent-handoff",
-        "-c", "user.email=agent-handoff@localhost",
-        "-c", "commit.gpgsign=false",
-        "commit", "--allow-empty", "-m", message,
-    )
-    return head_commit(worktree)
+
+def commit_exists(repo, commit: str) -> bool:
+    try:
+        return _resolve(repo, commit, "commit") == commit
+    except GitError:
+        return False
+
+
+def diff_snapshot_parent(worktree, message: str) -> str:
+    """Recover the input base from a completed snapshot after a lost host reply."""
+    subject = _git(worktree, "log", "-1", "--format=%s").decode("utf-8").rstrip("\n")
+    if subject != message:
+        raise GitError("the worktree does not contain the attempt's diff snapshot")
+    return _resolve(worktree, "HEAD^", "commit")
 
 
 def delete_branch(repo, branch) -> None:

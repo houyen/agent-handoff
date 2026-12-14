@@ -496,8 +496,13 @@ class AgentHandoffService:
 
     def _post_artifact_apply(self, who, _query, body, artifact_id, version):
         who.require_user()
-        event_id = _require_event_id(body)
+        check = body.get("check", False)
+        if not isinstance(check, bool):
+            raise InvalidInput("check must be true or false")
+        event_id = None if check else _require_event_id(body)
         with self._host_action_board() as board:
+            if check:
+                return board.apply_diff_artifact(artifact_id, int(version), check=True)
             return board.apply_diff_artifact(artifact_id, int(version), event_id=event_id)
 
     def _post_artifact_accept(self, who, _query, body, artifact_id, version):

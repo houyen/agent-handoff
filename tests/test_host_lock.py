@@ -328,8 +328,9 @@ class HostLockTest(ServiceCase):
             self.host_board = board
             return original(board, *args, **kwargs)
 
-        def apply(*_):
+        def apply(*_, on_applied):
             self.block()
+            on_applied([])
             return []
 
         with (patch.object(Board, "apply_diff_artifact", apply_artifact),

@@ -389,6 +389,7 @@ def _add_board_parser(groups: argparse._SubParsersAction) -> None:
     art_apply = art.add_parser("apply", help="apply a diff artifact to the card's repository checkout")
     art_apply.add_argument("--artifact", required=True)
     art_apply.add_argument("--version", type=int, required=True)
+    art_apply.add_argument("--check", action="store_true", help="check whether the diff would apply without writing")
     _add_board_common_args(art_apply, write=True)
     art_accept = art.add_parser("accept", help="accept a verdict artifact version")
     art_accept.add_argument("--artifact", required=True)
@@ -500,7 +501,9 @@ def _run_board(args: argparse.Namespace) -> dict | bytes:
     if args.board_group == "artifact" and args.action == "get":
         return board_client.get_artifact(args.url, args.home, args.artifact, args.version, args.output)
     if args.board_group == "artifact" and args.action == "apply":
-        return board_client.apply_artifact(args.url, args.home, args.artifact, args.version, event_id=args.event_id)
+        return board_client.apply_artifact(
+            args.url, args.home, args.artifact, args.version, event_id=args.event_id, check=args.check,
+        )
     if args.board_group == "artifact" and args.action == "accept":
         return board_client.accept_artifact(
             args.url, args.home, args.artifact, args.version, note=args.note, event_id=args.event_id
@@ -946,6 +949,9 @@ def main(argv: list[str] | None = None) -> int:
         ok = result.get("reason") != "timeout"
         print(json.dumps({"ok": ok, "result": result}, sort_keys=True))
         return 0 if ok else 3
+    if (args.group == "board" and args.board_group == "artifact" and args.action == "apply" and args.check):
+        print(json.dumps({"ok": result["would_apply"], "result": result}, sort_keys=True))
+        return 0 if result["would_apply"] else 2
     print(json.dumps({"ok": True, "result": result}, sort_keys=True))
     return 0
 

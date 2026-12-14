@@ -66,7 +66,9 @@ def record_decision(conn: sqlite3.Connection, task_id: str, text: str, created_b
     return {"task_id": task_id, "revision": revision}
 
 
-def _validate_inputs(conn: sqlite3.Connection, task_id: str, inputs: list[dict]) -> list[dict]:
+def _validate_inputs(
+    conn: sqlite3.Connection, task_id: str, inputs: list[dict], *, preserve_order: bool = False,
+) -> list[dict]:
     clean: list[dict] = []
     for ref in inputs:
         if "artifact_id" in ref:
@@ -82,7 +84,7 @@ def _validate_inputs(conn: sqlite3.Connection, task_id: str, inputs: list[dict])
             clean.append({"artifact_name": str(ref["artifact_name"])})
         else:
             raise InvalidInput("each input needs 'artifact_id'+'version' or 'artifact_name'")
-    return sorted(clean, key=_canonical)
+    return clean if preserve_order else sorted(clean, key=_canonical)
 
 
 def _clean_target(target: dict) -> dict:
@@ -162,7 +164,9 @@ def create_intent(
         "task_id": task_id,
         "step_id": step_id,
         "decision_revision": decision_revision,
-        "inputs": _validate_inputs(conn, task_id, inputs),
+        "inputs": _validate_inputs(
+            conn, task_id, inputs, preserve_order=target["session_ref"].partition("@")[2].startswith("isolated-diff:"),
+        ),
         "target": _clean_target(target),
         "producer_intent": producer_intent,
     }
@@ -733,6 +737,7 @@ def worktree_info(conn: sqlite3.Connection, attempt_id: str, attempt_state: str)
     state = "removed" if host_action_pending(conn, "worktree", attempt_id) else row["state"]
     branch = row["branch"][len("refs/heads/"):] if (row["branch"] or "").startswith("refs/heads/") else row["branch"]
     untracked = _setting(conn, f"untracked:{attempt_id}")
+    diff_base = _setting(conn, f"diff_base:{attempt_id}")
     return {
         "state": state, "name": row["name"], "branch": branch,
         # Removal needs the changes saved first and the attempt finished.
@@ -740,6 +745,7 @@ def worktree_info(conn: sqlite3.Connection, attempt_id: str, attempt_state: str)
         "diff_artifact_id": row["diff_artifact_id"], "note": row["note"], "base": row["base_mode"],
         "left_out": _left_out(conn, attempt_id),
         **({"untracked": json.loads(untracked)} if untracked is not None else {}),
+        **({"diff_base_commit": diff_base} if diff_base is not None else {}),
     }
 
 
