@@ -5,8 +5,8 @@ from __future__ import annotations
 import json
 import os
 import sqlite3
-from contextlib import contextmanager
-from datetime import datetime, timezone
+from contextlib import contextmanager, nullcontext
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Callable, Iterator
 
@@ -21,10 +21,18 @@ def utc_now() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
 
 
+def host_action_pending(conn: sqlite3.Connection, kind: str, attempt_id: str) -> bool:
+    return conn.execute(
+        "SELECT 1 FROM settings WHERE key = ? AND value > ?",
+        (f"host-action:{kind}:{attempt_id}", utc_now()),
+    ).fetchone() is not None
+
+
 class Store:
     """Owns the database file and the content-addressed blob directory under one home folder."""
 
-    def __init__(self, home: Path | str, shared_across_threads: bool = False):
+    def __init__(self, home: Path | str, shared_across_threads: bool = False, write_lock=None):
+        self._write_lock = write_lock if write_lock is not None else nullcontext()
         self.home = Path(home).expanduser().resolve()
         self.db_path = self.home / "board.sqlite3"
         self.blob_dir = self.home / "blobs"
@@ -55,8 +63,10 @@ class Store:
             Path(f"{self.db_path}-shm"),
             self.home / "service.json",
         ):
-            if file_path.exists():
+            try:
                 os.chmod(file_path, 0o600)
+            except FileNotFoundError:
+                pass
 
     def close(self) -> None:
         self._conn.close()
@@ -87,14 +97,40 @@ class Store:
     @contextmanager
     def transaction(self) -> Iterator[sqlite3.Connection]:
         """Write transaction. BEGIN IMMEDIATE takes the write lock up front, so check-then-insert is safe."""
-        self._conn.execute("BEGIN IMMEDIATE")
+        with self._write_lock:
+            self._conn.execute("BEGIN IMMEDIATE")
+            try:
+                yield self._conn
+                self._conn.execute("COMMIT")
+            except BaseException:
+                if self._conn.in_transaction:
+                    self._conn.execute("ROLLBACK")
+                raise
+
+    @contextmanager
+    def host_action(self, kind: str, attempt_id: str, eligible: Callable[[], bool]) -> Iterator[bool]:
+        """Publish an irreversible action before releasing the writer gate to call the host."""
+        key = f"host-action:{kind}:{attempt_id}"
+        with self.transaction() as conn:
+            started = not host_action_pending(conn, kind, attempt_id) and eligible()
+            if started:
+                # Outlive Orca's longest removal timeout, but allow retry after a crash.
+                expires = (datetime.now(timezone.utc) + timedelta(minutes=5)).isoformat(timespec="seconds")
+                conn.execute(
+                    "INSERT OR REPLACE INTO settings (key, value, updated_at) VALUES (?, ?, ?)",
+                    (key, expires, utc_now()),
+                )
         try:
-            yield self._conn
-        except BaseException:
-            self._conn.execute("ROLLBACK")
-            raise
-        else:
-            self._conn.execute("COMMIT")
+            yield started
+        finally:
+            if started:
+                with self.transaction() as conn:
+                    conn.execute("DELETE FROM settings WHERE key = ? AND value = ?", (key, expires))
+
+    def execute_write(self, sql: str, parameters: tuple) -> None:
+        """Serialize a single statement with the service's other writers."""
+        with self._write_lock:
+            self._conn.execute(sql, parameters)
 
     def run_idempotent(self, event_id: str | None, kind: str, operation: Callable[[], dict]) -> dict:
         """Run `operation` inside one transaction. A repeated event id returns the first stored result."""

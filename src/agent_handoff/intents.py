@@ -17,7 +17,7 @@ from .attempts import ACTIVE_STATES, DISPLAY, InvalidTransition, check_transitio
 from .lifecycle import READ_ONLY_ROLES
 from .errors import BoardError, InvalidInput, NotFound, TransportError, VerifierNotIndependent
 from .quota_hold import Hold, QuotaReading, quota_hold
-from .store import utc_now
+from .store import host_action_pending, utc_now
 
 CLAIM_STATE = "claimed"
 
@@ -545,7 +545,8 @@ def attempt_view(conn: sqlite3.Connection, attempt_id: str) -> dict:
 
 def check_working_copy(conn: sqlite3.Connection, attempt_id: str) -> str | None:
     row = attempt_worktrees.get(conn, attempt_id)
-    if row is not None and row["state"] != "removed" and Path(row["path"]).is_dir():
+    if (row is not None and row["state"] != "removed"
+            and not host_action_pending(conn, "worktree", attempt_id) and Path(row["path"]).is_dir()):
         return row["path"]
     return None
 
@@ -579,7 +580,8 @@ def check_info(conn: sqlite3.Connection, attempt_id: str, step_id: str, attempt_
                 entry["status"] = "pending" if attempt_state == "succeeded" else "waiting"
                 if entry["status"] == "pending":
                     runs_in = runs_in or ("working copy" if check_working_copy(conn, attempt_id) else "checkout")
-                    entry["runs_in"] = runs_in
+                    pinned = _setting(conn, f"check-checkout:{attempt_id}:{index}")
+                    entry["runs_in"] = "checkout" if pinned else runs_in
         out.append(entry)
     return out
 
@@ -622,7 +624,7 @@ def session_info(conn: sqlite3.Connection, attempt_id: str, events: list[dict], 
             "SELECT key, value FROM settings WHERE key IN (?, ?)", (f"session:{attempt_id}", f"keepopen:{attempt_id}")
         )
     }
-    released = marks.get(f"session:{attempt_id}") == "released"
+    released = marks.get(f"session:{attempt_id}") == "released" or host_action_pending(conn, "session", attempt_id)
     requested = marks.get(f"keepopen:{attempt_id}") == "1"
     return {"can_keep_open": closes and not released and not requested and attempt_state != "cancelled", "keep_open_requested": requested,
             "released": released, "reusable": False, "closes_after_result": closes}
@@ -673,11 +675,12 @@ def worktree_info(conn: sqlite3.Connection, attempt_id: str, attempt_state: str)
     ).fetchone()
     if row is None:
         return None
+    state = "removed" if host_action_pending(conn, "worktree", attempt_id) else row["state"]
     branch = row["branch"][len("refs/heads/"):] if (row["branch"] or "").startswith("refs/heads/") else row["branch"]
     return {
-        "state": row["state"], "name": row["name"], "branch": branch,
+        "state": state, "name": row["name"], "branch": branch,
         # Removal needs the changes saved first and the attempt finished.
-        "can_remove": row["state"] in ("captured", "kept") and attempt_state in ("succeeded", "failed", "cancelled"),
+        "can_remove": state in ("captured", "kept") and attempt_state in ("succeeded", "failed", "cancelled"),
         "diff_artifact_id": row["diff_artifact_id"], "note": row["note"], "base": row["base_mode"],
         "left_out": _left_out(conn, attempt_id),
     }

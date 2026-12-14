@@ -95,6 +95,7 @@ if __name__ == "__main__":
     unittest.main()
 
 
+from threading import Event  # noqa: E402
 from test_board_actions import ServiceCase  # noqa: E402
 
 
@@ -102,16 +103,24 @@ class CardCreationOpensWorkspaceTest(ServiceCase):
     def setUp(self):
         super().setUp()
         self.opened = []
-        self.service.workspace_opener = lambda repo_id: self.opened.append(repo_id) or {"status": "opened", "repo_id": repo_id}
+        self.open_done = Event()
+
+        def open_workspace(repo_id):
+            self.opened.append(repo_id)
+            self.open_done.set()
+            return {"status": "opened", "repo_id": repo_id}
+
+        self.service.workspace_opener = open_workspace
 
     def create(self, **extra):
         body = {"title": "card", "repo_path": str(self.repo_a), "event_id": f"e-{len(self.opened)}-{extra}", **extra}
         return self.result("POST", "/api/tasks", body)
 
-    def test_creating_a_card_opens_the_workspace_of_its_repo_and_says_so(self):
+    def test_creating_a_card_reports_opening_and_opens_the_workspace_of_its_repo(self):
         created = self.create()
+        self.assertEqual(created["workspace"], {"status": "opening", "repo_id": created["repo_id"]})
+        self.assertTrue(self.open_done.wait(2))
         self.assertEqual(self.opened, [created["repo_id"]])
-        self.assertEqual(created["workspace"]["status"], "opened")
 
     def test_open_workspace_false_skips_it(self):
         created = self.create(open_workspace=False)
@@ -119,13 +128,23 @@ class CardCreationOpensWorkspaceTest(ServiceCase):
         self.assertNotIn("workspace", created)
 
     def test_a_failing_opener_never_fails_the_card(self):
+        logged = Event()
+        log = self.service._log
+
+        def capture_failure(message):
+            log(message)
+            if "workspace open failed" in message:
+                logged.set()
+
         def boom(repo_id):
             raise RuntimeError("orca exploded")
 
+        self.service._log = capture_failure
         self.service.workspace_opener = boom
         created = self.create()
-        self.assertEqual(created["workspace"]["status"], "unavailable")
-        self.assertTrue(created["task_id"])
+        self.assertEqual(created["workspace"]["status"], "opening")
+        self.assertTrue(logged.wait(2))
+        self.assertTrue(self.result("GET", f'/api/tasks/{created["task_id"]}')["task"])
 
     def test_without_an_opener_nothing_changes(self):
         self.service.workspace_opener = None

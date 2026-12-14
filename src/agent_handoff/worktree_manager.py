@@ -350,7 +350,8 @@ class WorktreeManager:
         with self._board.store.transaction() as txn:
             return store.mark_unkept(txn, attempt_id)
 
-    def remove(self, attempt_id: str, force: bool = False) -> dict:
+    def remove(self, attempt_id: str, force: bool = False, *,
+               eligible: Callable[[dict, dict], bool] | None = None) -> dict:
         """Remove the worktree if the attempt is finished and its saved changes are still exactly what is on disk."""
         conn = self._board.store.conn
         row = store.get(conn, attempt_id)
@@ -381,11 +382,23 @@ class WorktreeManager:
                 "The working copy changed after its changes were saved. They were saved again; "
                 "review the new diff, then remove it once more."
             )
-        if current is not None:
-            self._host.remove(row["path"])
-        self._delete_own_branch(row)
-        with self._board.store.transaction() as txn:
-            return store.mark_removed(txn, attempt_id)
+        def still_eligible():
+            latest = store.get(conn, attempt_id)
+            if latest != row:
+                return False
+            fresh = intents.attempt_view(conn, attempt_id)
+            return (fresh["state"] in TERMINAL_ATTEMPT_STATES
+                    and (force or not any(check["status"] == "pending" for check in fresh["checks"]))
+                    and (eligible is None or eligible(latest, fresh)))
+
+        with self._board.store.host_action("worktree", attempt_id, still_eligible) as started:
+            if not started:
+                raise WorktreeNotRemovable("the working copy is still needed or is already being removed")
+            if current is not None:
+                self._host.remove(row["path"])
+            self._delete_own_branch(row)
+            with self._board.store.transaction() as txn:
+                return store.mark_removed(txn, attempt_id)
 
     def _delete_own_branch(self, row: dict) -> None:
         """The host's own delete is a safe `git branch -d`, which keeps a branch whose commits are not merged into
@@ -404,46 +417,47 @@ class WorktreeManager:
 
     # ---- the periodic pass --------------------------------------------------------------------
 
-    def sweep(self, ready: Callable[[dict], bool] | None = None) -> list[dict]:
+    def sweep(self, ready: Callable[[dict], bool] | None = None, *,
+              stopping: Callable[[], bool] = lambda: False) -> list[dict]:
         """Save changes of finished attempts and remove worktrees that are safe to remove. Returns what it removed.
 
         `ready(attempt_view)` lets the caller hold removal back (changes are still saved); it is how the dispatcher
         waits for the host to show the worker quiet before its terminal is closed."""
-        from . import views  # local: views imports the board
-
         conn = self._board.store.conn
         removed: list[dict] = []
         for row in store.list_by_state(conn, ("created", "captured")):
+            if stopping():
+                break
             attempt_id = row["attempt_id"]
             view = intents.attempt_view(conn, attempt_id)
             if view["state"] not in TERMINAL_ATTEMPT_STATES:
                 continue
             try:
-                just_saved = row["state"] == "created"
-                if just_saved:
+                if row["state"] == "created":
                     row = self.capture(attempt_id)
                     if row["state"] != "captured":
                         continue
-                if _has_left_out_note(row) or self._board.keep_open_requested(attempt_id):
-                    continue
-                card_done = views.derive_status(conn, view["task_id"], self._board)["status"] == "done"
-                if view["state"] != "succeeded" and row["diff_artifact_id"] is None:
-                    # Keep untouched host-crash copies for forensics until the card finishes.
-                    untouched = just_saved and self._unchanged(row) and not _failed_without_agent_report(view)
-                    if (untouched or card_done) and (ready is None or ready(view)):
-                        removed.append(self.remove(attempt_id))
-                    continue
-                # The saved diff is on the card, so the copy is not needed once its own step is done; the card
-                # may wait on later steps (often a person's review) for days. Keeping it open is the user's call.
-                step_done = views.step_is_done(conn, view["task_id"], view["step_id"], self._board)
-                if (step_done or card_done) and (ready is None or ready(view)):
-                    removed.append(self.remove(attempt_id))
+                # An empty captured diff remains eligible for retry after a failed removal.
+                # remove() still verifies the current tree against that saved snapshot.
+                untouched = (view["state"] != "succeeded" and row["diff_artifact_id"] is None
+                             and not _failed_without_agent_report(view))
+                if not stopping() and self._eligible_for_sweep(row, view, untouched) and (ready is None or ready(view)):
+                    removed.append(self.remove(
+                        attempt_id, eligible=lambda latest, fresh: (
+                            not stopping() and self._eligible_for_sweep(latest, fresh, untouched)
+                        )
+                    ))
             except (WorktreeChanged, WorktreeNotRemovable, TransportError, GitError, BoardError):
                 continue  # try again on the next pass; the record says where it stands
         return removed
 
-    def _unchanged(self, row: dict) -> bool:
-        try:
-            return diff_between(row["path"], row["base_commit"], snapshot_tree(row["path"]), self._max_patch_bytes) == b""
-        except GitError:
+    def _eligible_for_sweep(self, row: dict, view: dict, untouched: bool) -> bool:
+        from . import views  # local: views imports the board
+
+        if row["state"] != "captured" or _has_left_out_note(row) or self._board.keep_open_requested(view["attempt_id"]):
             return False
+        conn = self._board.store.conn
+        card_done = views.derive_status(conn, view["task_id"], self._board)["status"] == "done"
+        if view["state"] != "succeeded" and row["diff_artifact_id"] is None:
+            return card_done or untouched
+        return card_done or views.step_is_done(conn, view["task_id"], view["step_id"], self._board)

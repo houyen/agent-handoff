@@ -1,11 +1,13 @@
 import subprocess
 from pathlib import Path
+from unittest.mock import patch
 
 from orchestration_fake import FakeOrchestration
 from support import TempDirTestCase, make_git_repo
 import test_dispatch_recovery as base
 
 from agent_handoff import attempt_worktrees as store
+from agent_handoff import intents
 from agent_handoff.errors import NotFound, TransportError
 from agent_handoff.orca_cli import OrcaCli
 from agent_handoff.worktree_git import snapshot_tree
@@ -361,6 +363,30 @@ class SweepTest(ManagerBase):
         self.finish(self.attempt, "failed")
         self.assertEqual([r["attempt_id"] for r in self.manager.sweep()], [self.attempt])
         self.assertEqual(self.orca.worktrees, [])
+
+    def test_an_untouched_failed_attempt_retries_removal_after_a_host_error(self):
+        (Path(self.row(self.attempt)["path"]) / "out.txt").unlink()
+        self.finish(self.attempt, "failed")
+        with patch.object(self.manager._host, "remove", side_effect=TransportError("busy", code="busy")):
+            self.assertEqual(self.manager.sweep(), [])
+        self.assertEqual(self.row(self.attempt)["state"], "captured")
+        self.assertEqual([row["attempt_id"] for row in self.manager.sweep()], [self.attempt])
+
+    def test_an_untouched_failed_copy_is_removed_after_the_step_is_sent_again(self):
+        (Path(self.row(self.attempt)["path"]) / "out.txt").unlink()
+        self.finish(self.attempt, "failed")
+        self.board.resend(self.board.get_attempt(self.attempt)["intent_key"])
+        self.assertEqual([row["attempt_id"] for row in self.manager.sweep()], [self.attempt])
+
+    def test_the_users_own_remove_works_while_a_check_is_pending(self):
+        self.finish(self.attempt)
+        self.manager.capture(self.attempt)
+        view = intents.attempt_view(self.board.store.conn, self.attempt)
+        with patch("agent_handoff.worktree_manager.intents.attempt_view",
+                   return_value={**view, "checks": [{"status": "pending"}]}):
+            with self.assertRaises(WorktreeNotRemovable):
+                self.manager.remove(self.attempt)
+            self.assertEqual(self.manager.remove(self.attempt, force=True)["state"], "removed")
 
     def test_a_host_failed_attempt_without_agent_report_keeps_its_untouched_worktree(self):
         (Path(self.row(self.attempt)["path"]) / "out.txt").unlink()

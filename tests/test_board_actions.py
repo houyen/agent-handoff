@@ -1,12 +1,16 @@
 import http.client
 import json
 import re
+import subprocess
+from functools import wraps
+from unittest.mock import patch
 from pathlib import Path
 
 from support import SRC, TempDirTestCase, make_git_repo
 
 from agent_handoff.board import Board
 from agent_handoff.dispatch import Dispatcher
+from agent_handoff.orca_cli import OrcaCli
 from agent_handoff.service import WEB_DIR, AgentHandoffService
 from agent_handoff.transport import TargetKind
 from agent_handoff.transport_fake import FakeTransport
@@ -32,6 +36,7 @@ class ServiceCase(TempDirTestCase):
             auto_dispatch=self.auto_dispatch,
             log=self.logs.append,
         )
+        self.guard_host_calls()
         self.service.start()
         self.addCleanup(self.service.stop)
         self.seed = Board(self.home)  # a second connection for seeding; WAL allows it next to the service
@@ -39,6 +44,28 @@ class ServiceCase(TempDirTestCase):
         self.repo_a = make_git_repo(self.tmp, "book-a")
         self.repo_b = make_git_repo(self.tmp / "other", "book-b")
         self.token = self.service.user_token
+
+    def guard_host_calls(self):
+        violations = []
+        self.addCleanup(lambda: self.assertEqual(violations, []))
+
+        def guard(owner, name):
+            original = getattr(owner, name)
+
+            @wraps(original)
+            def checked(*args, **kwargs):
+                for label, lock in (("service.lock", self.service.lock), ("writer gate", self.service._write_lock)):
+                    if lock._is_owned():
+                        violations.append(f"{owner.__name__}.{name} under {label}")
+                        raise AssertionError(violations[-1])
+                return original(*args, **kwargs)
+
+            self.enterContext(patch.object(owner, name, checked))
+
+        guard(subprocess.Popen, "__init__")
+        guard(OrcaCli, "call")
+        for method in ("describe", "send", "reconcile"):
+            guard(FakeTransport, method)
 
     # ---- helpers ----------------------------------------------------------------------------
 

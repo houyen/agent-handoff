@@ -20,7 +20,7 @@ from typing import Callable, Mapping
 
 from .acceptance_checks import run_check
 from .agent_quota import CodexQuotaReader
-from .attempts import ACTIVE_STATES, InvalidTransition
+from .attempts import ACTIVE_STATES, TERMINAL_STATES, InvalidTransition
 from .intents import AlreadyReplied, NotStalled, NotSupervised, SessionReleased, check_working_copy
 from .board import CHECK_DEFAULT_SECONDS, Board
 from .errors import BoardError, EventConflict, InvalidInput, TransportError
@@ -28,7 +28,7 @@ from .quota_hold import QuotaReading
 from .store import utc_now
 from .worktree_manager import WorktreeManager, parse_isolated
 from .lifecycle import Action, Opener, SessionFacts, decide
-from .transport import AGENT_KINDS, AmbiguousSend, Presence, Receipt, SessionTransport, Tri
+from .transport import AGENT_KINDS, AmbiguousSend, Presence, Receipt, ReconcileResult, SessionTransport, Tri
 
 PromptBuilder = Callable[[dict], str]
 
@@ -101,6 +101,9 @@ class Dispatcher:
         self.worktrees = worktrees
         self.idle_grace_seconds = idle_grace_seconds
         self.stall_after_seconds = stall_after_seconds
+        self.stall_pause_guard = None
+        self.delivery_changed = lambda: None
+        self.stopping = lambda: False
         self._clock = clock or (lambda: datetime.now(timezone.utc))
 
     # ---- normal path ---------------------------------------------------------------------
@@ -127,7 +130,15 @@ class Dispatcher:
         claimed = self.board.claim_next(self.worker_id, reading, self._clock())
         if claimed is None:
             return None
-        return self._deliver(claimed)
+        try:
+            return self._deliver(claimed)
+        except InvalidTransition:
+            current = self.board.get_attempt(claimed["attempt_id"])
+            if current["state"] not in TERMINAL_STATES:
+                raise
+            return current  # a concurrent outcome is authoritative
+        finally:
+            self.delivery_changed()
 
     def run_until_idle(self, limit: int = 1000) -> int:
         handled = 0
@@ -178,6 +189,14 @@ class Dispatcher:
             send_ref = f"{profile}@path:{row['path']}"
 
         text = self.prompt_builder(view)
+        # Describing a target or preparing a worktree may have taken long enough for another
+        # request to supersede the decision or finish the attempt.
+        check = self.board.check_attempt_inputs(attempt_id)
+        current = self.board.get_attempt(attempt_id)
+        if current["state"] != "claimed":
+            return current
+        if not check["ok"]:
+            return self.board.reject_attempt_inputs(attempt_id, check)
         # The step's role and the tier chosen on the card, for a transport that picks the model itself. It writes
         # its choice and the reason back into `hints`.
         hints = None
@@ -208,7 +227,7 @@ class Dispatcher:
                 evidence["ref"] = error.ref
             if error.detail:
                 evidence["terminal_tail"] = error.detail
-            return self.board.transition_attempt(attempt_id, "unknown_sent", evidence)
+            return self.board.transition_attempt(attempt_id, "unknown_sent", evidence, expected_state="claimed")
         except TransportError as error:
             return self._fail(attempt_id, error.code, error.message)
 
@@ -218,7 +237,7 @@ class Dispatcher:
             evidence["model_choice"] = hints["choice"]
         if to_state == "failed":
             evidence["delivered"] = "no"
-        return self.board.transition_attempt(attempt_id, to_state, evidence)
+        return self.board.transition_attempt(attempt_id, to_state, evidence, expected_state="claimed")
 
     def _attempt_diff_paths(self, attempt_id: str) -> list[Path]:
         """Verified blob paths of the attempt's pinned `diff` inputs, in input order."""
@@ -238,7 +257,7 @@ class Dispatcher:
 
     def _fail(self, attempt_id: str, code: str, reason: str) -> dict:
         return self.board.transition_attempt(
-            attempt_id, "failed", {"code": code, "reason": reason, "delivered": "no"}
+            attempt_id, "failed", {"code": code, "reason": reason, "delivered": "no"}, expected_state="claimed"
         )
 
     # ---- observing progress -------------------------------------------------------------
@@ -256,9 +275,12 @@ class Dispatcher:
             started_ms = info.attributes.get("state_started_ms")
             claimed_ms = _iso_to_ms(view["claimed_at"])
             if info.attributes.get("state") == "working" and started_ms and claimed_ms and started_ms >= claimed_ms:
-                upgraded.append(
-                    self.board.transition_attempt(view["attempt_id"], "running", {"via": "observed_working"})
-                )
+                try:
+                    upgraded.append(self.board.transition_attempt(
+                        view["attempt_id"], "running", {"via": "observed_working"}, expected_state="accepted",
+                    ))
+                except InvalidTransition:
+                    continue
         return upgraded
 
     # ---- following delegated work ---------------------------------------------------------
@@ -272,6 +294,8 @@ class Dispatcher:
         """
         moved: list[dict] = []
         for view in self.board.attempts_in_states(("accepted", "running", "unknown_sent")):
+            if self.stopping():
+                break
             transport = self.transports.get(view["target"]["adapter"])
             poll = getattr(transport, "completion", None)
             if poll is None:
@@ -306,32 +330,53 @@ class Dispatcher:
         flagged: list[dict] = []
         now = self._clock()
         for view in active:
+            if self.stopping():
+                break
             transport = self.transports.get(view["target"]["adapter"])
             ref = _latest_ref(view)
             if not ref or not hasattr(transport, "observe"):
                 continue
+            record_if_current = None
+            if self.stall_pause_guard is not None:
+                name = ref.get("profile") or view["target"]["session_ref"].split("@", 1)[0]
+                record_if_current = self.stall_pause_guard(name)
             try:
                 info = transport.observe(ref)
             except TransportError:
                 continue  # a host hiccup says nothing about the agent
             attempt_id = view["attempt_id"]
+            if not self.board._is_observable(attempt_id):
+                continue
             mark = self.board.stall_state(attempt_id)
             if not info["idle"]:
                 if mark is not None:
-                    self.board.set_stall_state(attempt_id, None)
+                    self.board.set_stall_state(attempt_id, None, observed=True)
                 continue
             mark = mark or {"first_idle": now.isoformat(), "flagged": False}
             mark.update(last_seen=now.isoformat(), host_state=info["state"], stage=info["stage"])
-            if not mark["flagged"] and (now - datetime.fromisoformat(mark["first_idle"])).total_seconds() >= self.stall_after_seconds:
+            newly_flagged = (
+                not mark["flagged"]
+                and (now - datetime.fromisoformat(mark["first_idle"])).total_seconds() >= self.stall_after_seconds
+            )
+            cause = None
+            if newly_flagged:
+                if self.stopping():
+                    break
                 mark["flagged"] = True
                 cause = self._diagnose(transport, view, ref)
                 if cause:
                     mark.update(cause=cause["cause"], excerpt=cause["excerpt"])
-                    if cause["cause"] == "quota":
-                        self.board._usage("model_quota_limit", view["task_id"], step_id=view["step_id"],
-                                          attempt_id=attempt_id, outcome="stall")
+            if self.board.set_stall_state(attempt_id, mark, observed=True) and newly_flagged:
                 flagged.append(view)
-            self.board.set_stall_state(attempt_id, mark)
+                record_cause = getattr(transport, "record_stop_cause", None)
+                if cause and record_cause is not None:
+                    if record_if_current is None:
+                        record_cause(view["target"]["session_ref"], ref, cause)
+                    else:
+                        record_if_current(lambda: record_cause(view["target"]["session_ref"], ref, cause))
+                if mark.get("cause") == "quota":
+                    self.board._usage("model_quota_limit", view["task_id"], step_id=view["step_id"],
+                                      attempt_id=attempt_id, outcome="stall")
         return flagged
 
     def watch_inbox(self) -> list[dict]:
@@ -346,6 +391,8 @@ class Dispatcher:
                 self.board.set_inbox_state(attempt_id, None)
         surfaced: list[dict] = []
         for view in active:
+            if self.stopping():
+                break
             transport = self.transports.get(view["target"]["adapter"])
             ref = _latest_ref(view)
             poll = getattr(transport, "pending_messages", None)
@@ -367,9 +414,10 @@ class Dispatcher:
             if pending or replied_ids:
                 new_state = {"messages": pending, "replied_ids": replied_ids}
                 if new_state != existing:
-                    self.board.set_inbox_state(attempt_id, new_state)
+                    if not self.board.set_inbox_state(attempt_id, new_state, observed=True):
+                        continue
             elif existing:
-                self.board.set_inbox_state(attempt_id, None)
+                self.board.set_inbox_state(attempt_id, None, observed=True)
             if any(m["message_id"] not in previous_ids for m in pending):
                 surfaced.append(view)
         return surfaced
@@ -430,11 +478,12 @@ class Dispatcher:
             replied_ids.append(message_id)
             remaining = [m for m in messages if not (isinstance(m, dict) and m.get("message_id") == message_id)]
             new_state = {"messages": remaining, "replied_ids": replied_ids}
-            self.board.store.conn.execute(
-                "INSERT INTO settings (key, value, updated_at) VALUES (?, ?, ?)"
-                " ON CONFLICT (key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
-                (f"inbox:{attempt_id}", json.dumps(new_state, sort_keys=True), utc_now()),
-            )
+            if self.board._is_observable(attempt_id):
+                self.board.store.conn.execute(
+                    "INSERT INTO settings (key, value, updated_at) VALUES (?, ?, ?)"
+                    " ON CONFLICT (key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
+                    (f"inbox:{attempt_id}", json.dumps(new_state, sort_keys=True), utc_now()),
+                )
             return {"attempt_id": attempt_id, "message_id": message_id, "replied": True, "messages": remaining}
 
         return self.board.store.run_idempotent(event_id, "attempt.reply", record)
@@ -442,11 +491,14 @@ class Dispatcher:
     @staticmethod
     def _diagnose(transport, view: dict, ref: dict) -> dict | None:
         """Ask the transport why the agent stopped. Once per stall; a host hiccup leaves the cause unknown."""
-        diagnose = getattr(transport, "diagnose_stop", None)
-        if diagnose is None:
-            return None
         try:
-            return diagnose(view["target"]["session_ref"], ref)
+            read_cause = getattr(transport, "read_stop_cause", None)
+            if read_cause is not None:
+                return read_cause(ref)
+            diagnose = getattr(transport, "diagnose_stop", None)
+            if diagnose is not None:
+                return diagnose(view["target"]["session_ref"], ref)
+            return None
         except TransportError:
             return None
 
@@ -456,10 +508,6 @@ class Dispatcher:
         """True while an attempt that succeeded still has a machine criterion the board has not run."""
         return view["state"] == "succeeded" and any(c["status"] == "pending" for c in view.get("checks") or [])
 
-    def _check_cwd(self, view: dict) -> str | None:
-        """Where a criterion runs: the attempt's own working copy if it still has one, else the repository checkout."""
-        return check_working_copy(self.board.store.conn, view["attempt_id"]) or self.board.repo_checkout_path(view["task_id"])
-
     def pending_checks(self) -> list[dict]:
         """The commands to run now, as plain jobs, so a caller can run them without holding any lock of its own."""
         jobs = []
@@ -468,14 +516,16 @@ class Dispatcher:
             if not pending:
                 continue
             items = self.board.attempt_context(view["attempt_id"])["step"]["acceptance"]
-            cwd = self._check_cwd(view)
+            checkout = self.board.repo_checkout_path(view["task_id"])
+            worktree = check_working_copy(self.board.store.conn, view["attempt_id"])
             for index in pending:
+                cwd = (worktree or checkout) if view["checks"][index]["runs_in"] == "working copy" else checkout
                 jobs.append({"attempt_id": view["attempt_id"], "index": index, "argv": items[index]["run"], "cwd": cwd,
                              "timeout_s": items[index].get("timeout_s", CHECK_DEFAULT_SECONDS), "text": items[index]["text"]})
         return jobs
 
     def record_check(self, attempt_id: str, index: int, result: dict) -> None:
-        self.board.set_check_mark(attempt_id, index, result)
+        self.board.set_check_mark(attempt_id, index, result, only_pending=True)
 
     def run_checks(self) -> list[dict]:
         """Run every pending machine criterion and keep the results. Returns the jobs that ran."""
@@ -489,6 +539,8 @@ class Dispatcher:
         idle = float(os.environ.get("AGENT_HANDOFF_LANE_IDLE_SECONDS", "7200"))
         closed: list[str] = []
         for transport in self.transports.values():
+            if self.stopping():
+                break
             close = getattr(transport, "close_idle_lanes", None)
             if close is not None:
                 try:
@@ -504,6 +556,8 @@ class Dispatcher:
         An account that cannot be read is noted once, so it is not asked again on every pass."""
         recorded: list[dict] = []
         for view in self.board.attempts_in_states(("succeeded", "failed")):
+            if self.stopping():
+                break
             choice = view.get("model_choice")
             if not choice or self.board.quota_mark(view["attempt_id"]) is not None:
                 continue
@@ -522,27 +576,38 @@ class Dispatcher:
         """Withdraw a queued attempt or cancel a stalled attempt and try to stop its worker."""
         view = self.board.get_attempt(attempt_id)
         if view["state"] == "queued":
-            return self.board.transition_attempt(
-                attempt_id, "cancelled", {"reason": "withdrawn", "via": "user", "delivered": "no"},
-                require_queued=True,
-            )
-        if not view["stalled"]:
+            return self.board.withdraw_attempt(attempt_id)
+        if view["state"] == "claimed" or not view["stalled"]:
             raise NotStalled("only a queued or stalled attempt can be abandoned")
         transport = self.transports.get(view["target"]["adapter"])
         ref = _latest_ref(view)
+        stopped = False
         if ref and hasattr(transport, "stop"):
             try:
                 transport.stop(ref)
+                stopped = True
             except TransportError:
                 pass  # the attempt is cancelled either way; a worker that will not stop is the host's to report
-        done = self.board.transition_attempt(attempt_id, "cancelled", {"reason": "abandoned_stalled", "via": "user"})
+        try:
+            done = self.board.transition_attempt(
+                attempt_id, "cancelled", {"reason": "abandoned_stalled", "via": "user"}
+            )
+        except InvalidTransition:
+            done = self.board.get_attempt(attempt_id)
+            if done["state"] not in TERMINAL_STATES:
+                raise
+            if stopped:
+                # The completion won the database race, but stop already closed the host session.
+                self.board.set_session_mark(attempt_id, "released")
+                done = self.board.get_attempt(attempt_id)
         self.board.set_stall_state(attempt_id, None)
         return done
 
     def manage_worktrees(self) -> list[dict]:
         """Save finished attempts' changes and remove worktrees that are safe to remove."""
         # A working copy stays until the criteria that run in it have run.
-        return (self.worktrees.sweep(ready=lambda v: self._host_quiet(v) and not self.checks_pending(v))
+        return (self.worktrees.sweep(ready=lambda v: self._host_quiet(v) and not self.checks_pending(v),
+                                    stopping=self.stopping)
                 if self.worktrees is not None else [])
 
     def _host_quiet(self, view: dict) -> bool:
@@ -568,6 +633,8 @@ class Dispatcher:
         """
         released: list[dict] = []
         for view in self.board.attempts_in_states(("succeeded", "failed")):
+            if self.stopping():
+                break
             transport = self.transports.get(view["target"]["adapter"])
             ref = _latest_ref(view)
             mark = self.board.session_mark(view["attempt_id"])
@@ -600,17 +667,18 @@ class Dispatcher:
             elif decision.action is Action.AUTO_RELEASE or writer_waits:
                 try:
                     if transport.settled(ref):
-                        transport.release(ref)
-                    elif self._stoppable(view["attempt_id"], transport, ref):
-                        # The agent recorded its result on the board but never told the host, so the host
-                        # still calls it unsettled and refuses `release`. The board stops it instead.
-                        transport.stop(ref)
+                        action = transport.release
+                    elif not self.stopping() and self._stoppable(view["attempt_id"], transport, ref):
+                        # The host still calls the worker unsettled and refuses release.
+                        action = transport.stop
                     else:
                         continue
+                    if self.stopping():
+                        break
+                    if self._finish_session(view["attempt_id"], action, ref, automatic=True):
+                        released.append(view)
                 except TransportError:
                     continue  # try again on the next pass
-                self.board.set_session_mark(view["attempt_id"], "released")
-                released.append(view)
         return released
 
     def _writer_finished(self, view: dict) -> bool:
@@ -634,12 +702,38 @@ class Dispatcher:
             raise InvalidInput("the attempt has not finished, so its session is still in use")
         transport = self.transports.get(view["target"]["adapter"])
         ref = _latest_ref(view)
-        if transport.settled(ref):
-            transport.release(ref)
-        else:
-            transport.stop(ref)
-        self.board.set_session_mark(attempt_id, "released")
+        action = transport.release if transport.settled(ref) else transport.stop
+        if not self._finish_session(attempt_id, action, ref):
+            raise InvalidInput("the attempt's session is already closing or is still needed")
         return self.board.get_attempt(attempt_id)["session"]
+
+    def _finish_session(self, attempt_id, action, ref, *, automatic=False):
+        def eligible():
+            fresh = self.board.get_attempt(attempt_id)
+            session = fresh["session"]
+            if (fresh["state"] not in ("succeeded", "failed") or _latest_ref(fresh) != ref
+                    or session is None or session["released"] or session["reusable"]):
+                return False
+            if not automatic:
+                return True
+            if self.board.keep_open_requested(attempt_id) or self.board.session_mark(attempt_id) == "kept_open":
+                return False
+            if self.board.session_mark(attempt_id) == "writer_open":
+                return not self.checks_pending(fresh) and self._writer_finished(fresh)
+            return decide(SessionFacts(
+                opener=Opener.BOARD_SUPERVISED,
+                state="done" if fresh["state"] == "succeeded" else "failed",
+                role=self.board.attempt_step_role(attempt_id),
+                artifact_submitted=self.board.attempt_artifact_stored(attempt_id),
+                keep_open_requested=False,
+                worker_done_received=True,
+            )).action is Action.AUTO_RELEASE
+
+        with self.board.store.host_action("session", attempt_id, eligible) as started:
+            if started:
+                action(ref)
+                self.board.set_session_mark(attempt_id, "released")
+            return started
 
     def _stoppable(self, attempt_id: str, transport, ref: dict) -> bool:
         """True once the host has shown this unsettled worker idle on two passes at least the grace time apart.
@@ -671,11 +765,22 @@ class Dispatcher:
         stuck = self.board.attempts_in_states(("claimed",), older_than_seconds=lease_seconds)
         stuck += self.board.attempts_in_states(("unknown_sent",))
         for view in stuck:
+            if self.stopping():
+                break
             transport = self.transports.get(view["target"]["adapter"])
             if transport is None:
                 continue
-            result = transport.reconcile(view["target"]["session_ref"], view["request_id"])
-            outcome = self._apply_reconcile(view, result)
+            try:
+                result = transport.reconcile(view["target"]["session_ref"], view["request_id"])
+            except TransportError:
+                # One attempt the host cannot answer for must not hold back the others: its delivery stays unknown.
+                result = ReconcileResult(Presence.UNKNOWN)
+            try:
+                outcome = self._apply_reconcile(view, result)
+            except InvalidTransition:
+                continue
+            finally:
+                self.delivery_changed()
             if outcome is not None:
                 resolved.append(outcome)
         return resolved
@@ -685,15 +790,20 @@ class Dispatcher:
         attempt_id = view["attempt_id"]
         if result.presence is Presence.DELIVERED and result.receipt is not None:
             to_state = _state_for(result.receipt)
-            return self.board.transition_attempt(attempt_id, to_state, _receipt_evidence(result.receipt, "reconcile"))
+            return self.board.transition_attempt(
+                attempt_id, to_state, _receipt_evidence(result.receipt, "reconcile"), expected_state=state
+            )
         if result.presence is Presence.ABSENT and result.absence_is_proof:
             evidence = {"delivery": "no", "proof": "host has no record of the request", "via": "reconcile"}
             if state == "claimed":
-                return self.board.transition_attempt(attempt_id, "queued", evidence)
+                return self.board.transition_attempt(attempt_id, "queued", evidence, expected_state=state)
             # unknown_sent proven absent: nothing was delivered, but a person decides whether to resend.
-            return self.board.transition_attempt(attempt_id, "failed", {**evidence, "code": "never_delivered"})
+            return self.board.transition_attempt(
+                attempt_id, "failed", {**evidence, "code": "never_delivered"}, expected_state=state
+            )
         if state == "claimed":
             return self.board.transition_attempt(
-                attempt_id, "unknown_sent", {"delivery": "unknown", "via": "recovery", "request_id": view["request_id"]}
+                attempt_id, "unknown_sent", {"delivery": "unknown", "via": "recovery", "request_id": view["request_id"]},
+                expected_state=state,
             )
         return None  # already unknown_sent and still unknown: leave it for a person

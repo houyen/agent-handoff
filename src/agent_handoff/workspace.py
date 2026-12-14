@@ -60,7 +60,7 @@ class WorkspaceOpener:
         except (TransportError, BoardError) as error:
             return {"status": "unavailable", "repo_id": repo_id, "code": getattr(error, "code", "error")}
         now = utc_now()
-        conn.execute(
+        self._board.store.execute_write(
             "INSERT OR REPLACE INTO settings (key, value, updated_at) VALUES (?, ?, ?)", (key, status, now)
         )
         self._board.usage.record("workspace_opened", repo_id=repo_id, outcome=status)

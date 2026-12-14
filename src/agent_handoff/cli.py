@@ -713,6 +713,10 @@ def _run_serve(args: argparse.Namespace) -> dict:
             board, args.home, lock=False, remote_url=service.origin, sender=sender.handle, quota=quota
         )
 
+    def open_workspace(repo_id: str) -> dict:
+        with service._operation_board() as board:
+            return _open_workspace(board, repo_id)
+
     registry = AgentRegistry(Path(args.home).expanduser() / "agents.json")
     service = AgentHandoffService(
         Path(args.home).expanduser(), port=args.port,
@@ -726,7 +730,7 @@ def _run_serve(args: argparse.Namespace) -> dict:
         dispatcher_factory=make_dispatcher, auto_dispatch=not args.no_dispatch,
         collect_interval=0.0 if args.no_dispatch else 15.0, persistent_token=True,
         workspace_opener=None if args.no_workspace or os.environ.get("AGENT_HANDOFF_NO_WORKSPACE")
-        else (lambda repo_id: _open_workspace(service.board, repo_id)),
+        else open_workspace,
     )
     service.start()
     print(json.dumps({"ok": True, "result": {

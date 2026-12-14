@@ -13,7 +13,7 @@ from pathlib import Path
 from . import apply_diff, intents, repos, views
 from .agents import AgentRegistry
 from .roles import RoleBriefs
-from .attempts import ACTIVE_STATES
+from .attempts import ACTIVE_STATES, InvalidTransition
 from .blobs import list_blob_hashes, store_blob, verify_blob
 from .errors import (
     ArtifactMissing,
@@ -25,7 +25,7 @@ from .errors import (
     NotFound,
     RevisionConflict,
 )
-from .store import Store, utc_now
+from .store import Store, host_action_pending, utc_now
 from .quota_hold import QuotaReading
 from .usage import UsageLog
 
@@ -82,8 +82,8 @@ def _validate_anchors(anchors: list[dict]) -> list[dict]:
 
 class Board:
     def __init__(self, home: Path | str, shared_across_threads: bool = False, roles_dir: Path | str | None = None,
-                 agent_registry: AgentRegistry | None = None):
-        self.store = Store(home, shared_across_threads=shared_across_threads)
+                 agent_registry: AgentRegistry | None = None, write_lock=None):
+        self.store = Store(home, shared_across_threads=shared_across_threads, write_lock=write_lock)
         self.agent_registry = agent_registry if agent_registry is not None else AgentRegistry(self.store.home / "agents.json")
         self.briefs = RoleBriefs(roles_dir)
         self.usage = UsageLog(self.store)
@@ -838,14 +838,17 @@ class Board:
                 return None  # checked inside the claim's own transaction: a pause cannot be raced
             return intents.claim_next(conn, worker_id, self.agent_registry, reading, now)
 
-    def transition_attempt(self, attempt_id: str, to_state: str, evidence: dict, *, require_queued: bool = False) -> dict:
+    def transition_attempt(self, attempt_id: str, to_state: str, evidence: dict, *,
+                           require_queued: bool = False, expected_state: str | None = None) -> dict:
         with self.store.transaction() as conn:
-            if require_queued:
+            if require_queued or expected_state is not None:
                 row = conn.execute("SELECT state FROM attempts WHERE attempt_id = ?", (attempt_id,)).fetchone()
                 if row is None:
                     raise NotFound(f"attempt {attempt_id} not found")
-                if row["state"] != "queued":
+                if require_queued and row["state"] != "queued":
                     raise intents.NotStalled("the attempt is no longer queued")
+                if expected_state is not None and row["state"] != expected_state:
+                    raise InvalidTransition(f"attempt {attempt_id} changed while waiting for the host")
             intents.transition(conn, attempt_id, to_state, evidence)
             view = intents.attempt_view(conn, attempt_id)
             if to_state == "succeeded":
@@ -864,6 +867,12 @@ class Board:
                 except Exception:  # noqa: BLE001 - measuring time must not roll back a transition
                     pass
             return view
+
+    def withdraw_attempt(self, attempt_id: str) -> dict:
+        return self.transition_attempt(
+            attempt_id, "cancelled", {"reason": "withdrawn", "via": "user", "delivered": "no"},
+            require_queued=True,
+        )
 
     def complete_attempt(self, attempt_id: str, outcome: str, evidence: dict) -> dict:
         """Record the outcome reported by the session (for example a worker_done report)."""
@@ -888,7 +897,9 @@ class Board:
                 age = (datetime.now(timezone.utc) - datetime.fromisoformat(row["updated_at"])).total_seconds()
                 if age < older_than_seconds:
                     continue
-            views.append(intents.attempt_view(self.store.conn, row["attempt_id"]))
+            view = intents.attempt_view(self.store.conn, row["attempt_id"])
+            if view["state"] in states:
+                views.append(view)
         return views
 
     def check_attempt_inputs(self, attempt_id: str) -> dict:
@@ -1297,16 +1308,23 @@ class Board:
         row = self.store.conn.execute("SELECT value FROM settings WHERE key = ?", (f"stall:{attempt_id}",)).fetchone()
         return json.loads(row["value"]) if row else None
 
-    def set_stall_state(self, attempt_id: str, mark: dict | None) -> None:
+    def _is_observable(self, attempt_id: str) -> bool:
+        row = self.store.conn.execute("SELECT state FROM attempts WHERE attempt_id = ?", (attempt_id,)).fetchone()
+        return row is not None and row["state"] in ("accepted", "running", "unknown_sent")
+
+    def set_stall_state(self, attempt_id: str, mark: dict | None, *, observed: bool = False) -> bool:
         with self.store.transaction() as conn:
+            if observed and not self._is_observable(attempt_id):
+                return False
             if mark is None:
                 conn.execute("DELETE FROM settings WHERE key = ?", (f"stall:{attempt_id}",))
-                return
-            conn.execute(
-                "INSERT INTO settings (key, value, updated_at) VALUES (?, ?, ?)"
-                " ON CONFLICT (key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
-                (f"stall:{attempt_id}", json.dumps(mark, sort_keys=True), utc_now()),
-            )
+            else:
+                conn.execute(
+                    "INSERT INTO settings (key, value, updated_at) VALUES (?, ?, ?)"
+                    " ON CONFLICT (key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
+                    (f"stall:{attempt_id}", json.dumps(mark, sort_keys=True), utc_now()),
+                )
+            return True
 
     def stall_attempt_ids(self) -> list[str]:
         return [r["key"][len("stall:"):] for r in self.store.conn.execute(
@@ -1316,16 +1334,19 @@ class Board:
         row = self.store.conn.execute("SELECT value FROM settings WHERE key = ?", (f"inbox:{attempt_id}",)).fetchone()
         return json.loads(row["value"]) if row else None
 
-    def set_inbox_state(self, attempt_id: str, state: dict | None) -> None:
+    def set_inbox_state(self, attempt_id: str, state: dict | None, *, observed: bool = False) -> bool:
         with self.store.transaction() as conn:
+            if observed and not self._is_observable(attempt_id):
+                return False
             if state is None:
                 conn.execute("DELETE FROM settings WHERE key = ?", (f"inbox:{attempt_id}",))
-                return
-            conn.execute(
-                "INSERT INTO settings (key, value, updated_at) VALUES (?, ?, ?)"
-                " ON CONFLICT (key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
-                (f"inbox:{attempt_id}", json.dumps(state, sort_keys=True), utc_now()),
-            )
+            else:
+                conn.execute(
+                    "INSERT INTO settings (key, value, updated_at) VALUES (?, ?, ?)"
+                    " ON CONFLICT (key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
+                    (f"inbox:{attempt_id}", json.dumps(state, sort_keys=True), utc_now()),
+                )
+            return True
 
     def inbox_attempt_ids(self) -> list[str]:
         return [r["key"][len("inbox:"):] for r in self.store.conn.execute(
@@ -1367,8 +1388,12 @@ class Board:
         row = self.store.conn.execute("SELECT value FROM settings WHERE key = ?", (f"check:{attempt_id}:{index}",)).fetchone()
         return json.loads(row["value"]) if row else None
 
-    def set_check_mark(self, attempt_id: str, index: int, result: dict) -> None:
+    def set_check_mark(self, attempt_id: str, index: int, result: dict, *, only_pending: bool = False) -> None:
         with self.store.transaction() as conn:
+            if only_pending:
+                checks = self.get_attempt(attempt_id)["checks"]
+                if not 0 <= index < len(checks) or checks[index]["status"] != "pending":
+                    return
             conn.execute(
                 "INSERT INTO settings (key, value, updated_at) VALUES (?, ?, ?)"
                 " ON CONFLICT (key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
@@ -1402,6 +1427,12 @@ class Board:
                 if check["status"] not in ("failed", "passed", "accepted"):
                     raise InvalidInput("only completed checks can be run again")
                 conn.execute("DELETE FROM settings WHERE key = ?", (key,))
+                cwd_key = f"check-checkout:{attempt_id}:{index}"
+                if host_action_pending(conn, "worktree", attempt_id):
+                    conn.execute("INSERT OR REPLACE INTO settings (key, value, updated_at) VALUES (?, '1', ?)",
+                                 (cwd_key, now))
+                else:
+                    conn.execute("DELETE FROM settings WHERE key = ?", (cwd_key,))
                 author = "system"
             else:
                 if check["status"] != "failed":

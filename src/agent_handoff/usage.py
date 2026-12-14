@@ -61,6 +61,10 @@ class UsageLog:
         self._context = threading.local()
         self.default = ("system", "system")  # used outside any `acting` block; a CLI process sets its own
 
+    @property
+    def origin(self) -> tuple[str, str]:
+        return getattr(self._context, "value", None) or self.default
+
     @contextmanager
     def acting(self, actor: str, surface: str):
         """Say who is acting and through what, for every event recorded in this thread inside the block."""
@@ -88,13 +92,13 @@ class UsageLog:
         """Store one event. False when the event is not allowed or storage failed; never raises.
 
         Without an explicit actor or surface the ones set by `acting` apply, else `default`."""
-        default_actor, default_surface = getattr(self._context, "value", None) or self.default
+        default_actor, default_surface = self.origin
         actor = actor or default_actor
         surface = surface or default_surface
         if event not in EVENTS or actor not in ACTORS or surface not in SURFACES:
             return False
         try:
-            self._store.conn.execute(
+            self._store.execute_write(
                 "INSERT INTO usage_events (ts, event, actor, surface, repo_id, task_id, step_role, attempt_id,"
                 " duration_ms, outcome, detail_json) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 (

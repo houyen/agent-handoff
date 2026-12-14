@@ -23,6 +23,7 @@ import time
 import secrets
 import sys
 import threading
+from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Callable
@@ -30,7 +31,7 @@ from urllib.parse import parse_qs, urlparse
 
 from . import views
 from .apply_diff import CheckoutNotClean, DiffDoesNotApply
-from .intents import AlreadyReplied
+from .intents import AlreadyReplied, NotStalled
 from .blobs import verify_blob
 from .board import ACCEPTANCE_CHECKS, ROLES, Board
 from .acceptance_checks import run_check
@@ -117,14 +118,29 @@ class AgentHandoffService:
         self.workspace_opener = workspace_opener  # opens a card's repo as an Orca workspace; None leaves Orca alone
         self._home = Path(home).expanduser()
         self._dispatcher_lock: DispatcherLock | None = None
-        self.board = Board(home, shared_across_threads=True, agent_registry=agent_registry)
+        self._write_lock = threading.RLock()
+        self.board = Board(home, shared_across_threads=True, agent_registry=agent_registry,
+                           write_lock=self._write_lock)
         self._agent_registry = agent_registry
         self._quota_reader = quota_reader
         self._codex_quota_reader = codex_quota_reader
         self._sessions_provider = sessions_provider or (lambda: {"available": False, "note": "no host connected", "sessions": []})
-        self.lock = threading.RLock()  # one writer at a time; SQLite stays behind this lock
-        self._dispatch_pass_lock = threading.Lock()  # one dispatcher may fetch quota outside the board lock
-        self._deferred = threading.local()  # per request thread: a send to start once the response is recorded
+        self.lock = threading.RLock()  # request connection
+        self.host_lock = threading.Lock()  # session/worktree effects, including their keep flags
+        self._dispatch_pass_lock = threading.Lock()  # one dispatcher may fetch quota between claims
+        self._collect_pass_lock = threading.Lock()  # acceptance commands can outlive the host phase
+        self._repo_lock = threading.Lock()  # repository discovery and session-card binding
+        self._drain = threading.Condition()
+        self._active_operations = 0
+        self._close_when_drained = False
+        self._board_closed = False
+        self._recover_pending = False
+        self._delivery_owner = None
+        self._recovering = False
+        self._delivery_progress = threading.Condition(self.lock)
+        self._registry_lock = threading.Lock()
+        self._unblock_versions = {}
+        self._deferred = threading.local()  # operation admission and work deferred until after a response
         # A long-running board keeps its token in the data folder so a bookmarked URL survives restarts.
         self.user_token = board_signin.load_or_create(self._home) if persistent_token else secrets.token_urlsafe(32)
         self._targets_provider = targets_provider or (lambda: {"available": False, "note": "no host connected", "targets": []})
@@ -166,10 +182,16 @@ class AgentHandoffService:
             lock = DispatcherLock(self._home)
             lock.acquire()
             self._dispatcher_lock = lock
+            with self.lock:
+                self._recover_pending = self.board.store.conn.execute(
+                    "SELECT 1 FROM attempts WHERE state IN ('claimed', 'unknown_sent') LIMIT 1"
+                ).fetchone() is not None
         self._thread = threading.Thread(
             target=lambda: self._server.serve_forever(poll_interval=0.05), name="agent-handoff-service", daemon=True
         )
         self._thread.start()
+        if self._recover_pending:
+            self._dispatch_in_background(recovery_only=True)
         if self._collect_interval > 0 and self._dispatcher_factory is not None:
             self._collector = threading.Thread(
                 target=self._collect_loop, name="agent-handoff-collect", daemon=True
@@ -183,53 +205,127 @@ class AgentHandoffService:
             except Exception as error:  # the loop must outlive one bad host answer
                 self._log(f"collect failed: {type(error).__name__}")
 
-    def collect_cycle(self) -> None:
-        """One pass of the background loop: record finished work, then, if this service dispatches, send what is ready.
+    @contextmanager
+    def _operation(self):
+        if getattr(self._deferred, "in_operation", False):
+            yield
+            return
+        with self._drain:
+            if self._stopping.is_set():
+                raise ApiError(503, "stopping", "the board service is stopping")
+            self._active_operations += 1
+        self._deferred.in_operation = True
+        try:
+            yield
+        finally:
+            self._deferred.in_operation = False
+            with self._drain:
+                self._active_operations -= 1
+                self._close_if_drained()
+                self._drain.notify_all()
 
-        Without the second part a step that waits for an input (a plan waiting for its research note) would only start
-        when someone happened to press a button."""
-        self.collect_now()
-        if self.auto_dispatch and self._dispatcher_factory is not None:
+    @contextmanager
+    def _operation_board(self):
+        """Give each operation its own connection for its full lifetime."""
+        with self._operation():
+            board = Board(self._home, agent_registry=self.board.agent_registry, write_lock=self._write_lock)
+            try:
+                with board.usage.acting(*self.board.usage.origin):
+                    yield board
+            finally:
+                board.close()
+
+    @contextmanager
+    def _host_action_board(self):
+        with self.host_lock:
+            if self._stopping.is_set():
+                raise ApiError(503, "stopping", "the board service is stopping")
+            with self._operation_board() as board:
+                yield board
+
+    def _close_if_drained(self) -> None:
+        if self._close_when_drained and not self._active_operations and not self._board_closed:
+            self.board.close()
+            self._board_closed = True
+            if self._dispatcher_lock is not None:
+                self._dispatcher_lock.release()
+                self._dispatcher_lock = None
+
+    def _new_dispatcher(self, board):
+        dispatcher = self._dispatcher_factory(board)
+        dispatcher.stall_pause_guard = self._stall_pause_guard
+        dispatcher.delivery_changed = self._notify_delivery_progress
+        dispatcher.stopping = self._stopping.is_set
+        return dispatcher
+
+    def _notify_delivery_progress(self):
+        with self._delivery_progress:
+            self._delivery_progress.notify_all()
+
+    def _stall_pause_guard(self, name):
+        with self._registry_lock:
+            version = self._unblock_versions.get(name, 0)
+
+        def record(action):
+            with self._registry_lock:
+                if self._unblock_versions.get(name, 0) == version:
+                    action()
+
+        return record
+
+    def collect_cycle(self) -> None:
+        """Collect finished work and send any newly ready attempts."""
+        with self._operation():
+            self.collect_now()
+            if self._stopping.is_set() or self._dispatcher_factory is None:
+                return
             with self.lock:
-                pending = self.board.dispatch_pending()
+                recovering = self._recover_pending and self.board.dispatch_enabled()
+                pending = self.auto_dispatch and self.board.dispatch_pending()
             if pending:
                 self._run_dispatcher()
+            elif recovering:
+                self._run_dispatcher(recovery_only=True)
 
     def collect_now(self) -> list[dict]:
-        """Record finished delegated work as attempt outcomes. Safe to run at any time, any number of times."""
+        """Record finished delegated work as attempt outcomes."""
         if self._dispatcher_factory is None:
             return []
-        with self.lock:
-            dispatcher = self._dispatcher_factory(self.board)
-            moved = [{"attempt_id": v["attempt_id"], "state": v["state"]} for v in dispatcher.collect_completions()]
-            dispatcher.manage_sessions()  # releases finished read-only sessions whose result is stored
-            dispatcher.manage_worktrees()  # saves finished attempts' changes, removes worktrees that are safe to remove
-            dispatcher.watch_stalls()  # flags agents that stopped without finishing their attempt
-            dispatcher.watch_inbox()  # surfaces pending agent questions and escalations
-            dispatcher.record_quota()  # what each finished attempt cost its account, for the model report
-            dispatcher.manage_lanes()  # closes per-model terminals nobody has used for hours
-            jobs = dispatcher.pending_checks()
-        # Acceptance commands can take minutes: they run without the lock, so the board stays usable meanwhile.
-        results = [(job, run_check(job["argv"], job["cwd"], job["timeout_s"])) for job in jobs]
-        if results:
-            with self.lock:
-                for job, result in results:
-                    dispatcher.record_check(job["attempt_id"], job["index"], result)
-        return moved
+        with self._collect_pass_lock, self._operation_board() as board:
+            with self.host_lock:
+                if self._stopping.is_set():
+                    return []
+                dispatcher = self._new_dispatcher(board)
+                moved = [{"attempt_id": v["attempt_id"], "state": v["state"]} for v in dispatcher.collect_completions()]
+                for operation in (dispatcher.manage_sessions, dispatcher.manage_worktrees,
+                                  dispatcher.watch_stalls, dispatcher.watch_inbox,
+                                  dispatcher.record_quota, dispatcher.manage_lanes):
+                    if self._stopping.is_set():
+                        return moved
+                    operation()
+                jobs = dispatcher.pending_checks()
+            # Acceptance commands can take minutes. The collect-pass lock prevents duplicate jobs.
+            for job in jobs:
+                if self._stopping.is_set():
+                    break
+                result = run_check(job["argv"], job["cwd"], job["timeout_s"])
+                dispatcher.record_check(job["attempt_id"], job["index"], result)
+            return moved
 
     def stop(self) -> None:
-        self._stopping.set()
-        if self._collector:
-            self._collector.join(timeout=5)
-        self._server.shutdown()
+        deadline = time.monotonic() + 15
+        with self._drain:
+            self._stopping.set()
+            self._drain.wait_for(lambda: self._active_operations == 0,
+                                 timeout=max(0, deadline - time.monotonic() - .1))
+        if self._thread and self._thread.is_alive():
+            self._server.shutdown()
         self._server.server_close()
-        if self._thread:
-            self._thread.join(timeout=5)
-        with self.lock:
-            self.board.close()
-        if self._dispatcher_lock is not None:
-            self._dispatcher_lock.release()
-            self._dispatcher_lock = None
+        with self._drain:
+            # If the budget ran out, the last operation closes the shared connection.
+            # It can still finish safely when stop() is used inside a long-lived process.
+            self._close_when_drained = True
+            self._close_if_drained()
 
     # ---- routing --------------------------------------------------------------------------
 
@@ -286,8 +382,8 @@ class AgentHandoffService:
 
     def repo_id_for_path(self, raw_path: str) -> str | None:
         """Return the registered repo_id containing `raw_path`, or None if unknown. Thread-safe and read-only."""
-        with self.lock:
-            return _repo_id_for_path(self.board, raw_path)
+        with self._operation_board() as board:
+            return _repo_id_for_path(board, raw_path)
 
     def _get_targets(self, who, _query, _body):
         who.require_user()
@@ -322,8 +418,8 @@ class AgentHandoffService:
         row = next((r for r in rows if r.get("handle") == handle), None)
         if row is None:
             raise NotFound(f"no such session: {handle!r}")
-        with self.lock:
-            return create_card_from_session(self.board, row, body.get("title"), event_id=body.get("event_id"))
+        with self._repo_lock, self._operation_board() as board:
+            return create_card_from_session(board, row, body.get("title"), event_id=body.get("event_id"))
 
     def _get_task(self, who, _query, _body, task_id):
         who.require_task(task_id)
@@ -387,8 +483,8 @@ class AgentHandoffService:
     def _post_artifact_apply(self, who, _query, body, artifact_id, version):
         who.require_user()
         event_id = _require_event_id(body)
-        with self.lock:
-            return self.board.apply_diff_artifact(artifact_id, int(version), event_id=event_id)
+        with self._host_action_board() as board:
+            return board.apply_diff_artifact(artifact_id, int(version), event_id=event_id)
 
     def _post_artifact_accept(self, who, _query, body, artifact_id, version):
         who.require_user()
@@ -407,8 +503,8 @@ class AgentHandoffService:
                 note=body.get("note", "") if action == "accept" else "",
             )
 
-    def _checkout_for_repo(self, repo_id: str) -> str:
-        conn = self.board.store.conn
+    def _checkout_for_repo(self, board: Board, repo_id: str) -> str:
+        conn = board.store.conn
         if conn.execute("SELECT 1 FROM repos WHERE repo_id = ?", (repo_id,)).fetchone() is None:
             raise InvalidInput(f"unknown repo_id: {repo_id}")
         for row in conn.execute("SELECT path FROM checkouts WHERE repo_id = ? ORDER BY checkout_id", (repo_id,)):
@@ -430,9 +526,9 @@ class AgentHandoffService:
         repo_path = raw_repo_path.strip() if isinstance(raw_repo_path, str) else ""
         if bool(repo_id) == bool(repo_path):
             raise InvalidInput("provide exactly one of repo_id or repo_path")
-        with self.lock:
+        with self._repo_lock, self._operation_board() as board:
             if repo_id:
-                target_path: Path | str = self._checkout_for_repo(repo_id)
+                target_path: Path | str = self._checkout_for_repo(board, repo_id)
             else:
                 candidate = Path(repo_path).expanduser()
                 try:
@@ -442,13 +538,30 @@ class AgentHandoffService:
                 if not is_dir:
                     raise InvalidInput(f"repo_path must be an existing directory: {repo_path}")
                 target_path = candidate
-            created = self.board.create_task(target_path, title, event_id=event_id)
-            if self.workspace_opener is not None and body.get("open_workspace", True) is not False:
-                try:
-                    created = {**created, "workspace": self.workspace_opener(created["repo_id"])}
-                except Exception:  # noqa: BLE001 - a card is never lost because Orca could not be reached
-                    created = {**created, "workspace": {"status": "unavailable", "code": "error"}}
-            return created
+            created = board.create_task(target_path, title, event_id=event_id)
+        if self.workspace_opener is not None and body.get("open_workspace", True) is not False:
+            repo_id = created["repo_id"]
+            self._deferred.workspace = (self.workspace_opener, repo_id, self.board.usage.origin)
+            created = {**created, "workspace": {"status": "opening", "repo_id": repo_id}}
+        return created
+
+    def _open_workspace_in_background(self, opener, repo_id, origin):
+        def open_workspace():
+            try:
+                with self.host_lock:
+                    if self._stopping.is_set():
+                        return
+                    with self._operation(), self.board.usage.acting(*origin):
+                        result = opener(repo_id)
+                        if result.get("status") == "unavailable":
+                            self._log(f"workspace open failed for {repo_id}: {result.get('code', 'unavailable')}")
+            except ApiError as error:
+                if error.code != "stopping":
+                    self._log(f"workspace open failed for {repo_id}: {error.code}")
+            except Exception as error:
+                self._log(f"workspace open failed for {repo_id}: {type(error).__name__}")
+
+        threading.Thread(target=open_workspace, name="agent-handoff-workspace", daemon=True).start()
 
     def _post_step(self, who, _query, body, task_id):
         who.require_user()
@@ -669,7 +782,21 @@ class AgentHandoffService:
         evidence = {"via": "http", "by": who.label or "user"}
         if body.get("note"):
             evidence["note"] = str(body["note"])[:500]
-        with self.lock:
+        # A quick agent can finish before its own receipt arrives. Wait for its
+        # state to change, independently of the rest of the host pass.
+        def delivery_recorded():
+            view = self.board.get_attempt(attempt_id)
+            return view["state"] != "claimed" or (
+                not self._recovering and (self._delivery_owner is None or view["claimed_by"] != self._delivery_owner)
+            )
+
+        with self._delivery_progress:
+            self._delivery_progress.wait_for(delivery_recorded)
+            if outcome == "succeeded" and self.board.get_attempt(attempt_id)["state"] == "claimed":
+                # Nobody is sending it any more (the service restarted), and a result proves it was delivered.
+                self.board.transition_attempt(
+                    attempt_id, "running", {"via": "completion_report"}, expected_state="claimed"
+                )
             return self.board.complete_attempt(attempt_id, outcome, evidence)
 
     def _post_unblock(self, who, _query, body, name):
@@ -679,8 +806,9 @@ class AgentHandoffService:
         model = body.get("model") if isinstance(body, dict) else None
         if model is not None and (not isinstance(model, str) or not model.strip()):
             raise InvalidInput("model must be a non-empty string")
-        with self.lock:
+        with self._registry_lock:
             self._agent_registry.clear_blocked(name, model=model)
+            self._unblock_versions[name] = self._unblock_versions.get(name, 0) + 1
         return {"agent": name, "unblocked": True}
 
     def _post_resend(self, who, _query, body, intent_key):
@@ -696,39 +824,39 @@ class AgentHandoffService:
 
     def _post_keep_open(self, who, _query, _body, attempt_id):
         who.require_user()
-        with self.lock:  # serialized with the session lifecycle pass, so a release cannot slip past the request
+        with self.host_lock, self.lock:
             return self.board.request_keep_open(attempt_id)
 
     def _post_keep_open_undo(self, who, _query, _body, attempt_id):
         who.require_user()
-        with self.lock:
+        with self.host_lock, self.lock:
             return self.board.cancel_keep_open(attempt_id)
 
     def _post_close_session(self, who, _query, _body, attempt_id):
         who.require_user()
         if self._dispatcher_factory is None:
             raise ApiError(409, "no_dispatcher", "no transport is configured")
-        with self.lock:
-            return self._dispatcher_factory(self.board).close_session(attempt_id)
+        with self._host_action_board() as board:
+            return self._dispatcher_factory(board).close_session(attempt_id)
 
-    def _worktree_manager(self):
+    def _worktree_manager(self, board: Board):
         if self._dispatcher_factory is None:
             raise ApiError(409, "no_dispatcher", "no worktree manager is configured")
-        manager = self._dispatcher_factory(self.board).worktrees
+        manager = self._dispatcher_factory(board).worktrees
         if manager is None:
             raise ApiError(409, "no_worktrees", "this service does not manage worktrees")
         return manager
 
     def _post_worktree_keep(self, who, _query, _body, attempt_id):
         who.require_user()
-        with self.lock:
-            row = self._worktree_manager().keep(attempt_id)
+        with self.host_lock, self._operation_board() as board:
+            row = self._worktree_manager(board).keep(attempt_id)
             return {"state": row["state"], "name": row["name"]}
 
     def _post_worktree_unkeep(self, who, _query, _body, attempt_id):
         who.require_user()
-        with self.lock:
-            row = self._worktree_manager().unkeep(attempt_id)
+        with self.host_lock, self._operation_board() as board:
+            row = self._worktree_manager(board).unkeep(attempt_id)
             return {"state": row["state"], "name": row["name"]}
 
     def _post_abandon(self, who, _query, _body, attempt_id):
@@ -736,7 +864,14 @@ class AgentHandoffService:
         if self._dispatcher_factory is None:
             raise ApiError(409, "no_dispatcher", "no transport is configured")
         with self.lock:
-            done = self._dispatcher_factory(self.board).abandon_stalled(attempt_id)
+            view = self.board.get_attempt(attempt_id)
+            if view["state"] == "queued":
+                done = self.board.withdraw_attempt(attempt_id)
+                return {"attempt_id": done["attempt_id"], "state": done["state"]}
+            if view["state"] == "claimed" or not view["stalled"]:
+                raise NotStalled("only a queued or stalled attempt can be abandoned")
+        with self._host_action_board() as board:
+            done = self._dispatcher_factory(board).abandon_stalled(attempt_id)
             return {"attempt_id": done["attempt_id"], "state": done["state"]}
 
     def _post_attempt_reply(self, who, _query, body, attempt_id):
@@ -744,8 +879,8 @@ class AgentHandoffService:
         event_id = _require_event_id(body)
         if self._dispatcher_factory is None:
             raise ApiError(409, "no_dispatcher", "no transport is configured")
-        with self.lock:
-            return self._dispatcher_factory(self.board).reply_to_attempt(
+        with self._host_action_board() as board:
+            return self._dispatcher_factory(board).reply_to_attempt(
                 attempt_id, body.get("message_id"), body.get("body"), event_id=event_id
             )
 
@@ -753,50 +888,85 @@ class AgentHandoffService:
         who.require_user()
         if self._dispatcher_factory is None:
             raise ApiError(409, "no_dispatcher", "no worktree manager is configured")
-        with self.lock:
-            manager = self._dispatcher_factory(self.board).worktrees
-            if manager is None:
-                raise ApiError(409, "no_worktrees", "this service does not manage worktrees")
-            row = manager.remove(attempt_id, force=True)  # the user's own Remove button
+        with self._host_action_board() as board:
+            row = self._worktree_manager(board).remove(attempt_id, force=True)  # the user's own Remove button
             return {"state": row["state"], "name": row["name"]}
 
     def _post_dispatch_run(self, who, _query, _body):
         who.require_user()
         return {"handled": self._run_dispatcher()}
 
-    def _run_dispatcher(self) -> list[dict]:
+    def _run_dispatcher(self, *, recovery_only=False) -> list[dict]:
         if self._dispatcher_factory is None:
             raise ApiError(409, "no_dispatcher", "no transport is configured for sending")
         with self._dispatch_pass_lock:
-            with self.lock:
-                dispatcher = self._dispatcher_factory(self.board)
-            reader = self._codex_quota_reader
-            handled = []
-            while True:
-                with self.lock:
+            if self._stopping.is_set():
+                return []
+            with self._operation_board() as board:
+                # Factory setup belongs to the serialized host path as well.
+                with self.host_lock:
+                    if self._stopping.is_set():
+                        return []
+                    dispatcher = self._new_dispatcher(board)
+                    if self._recover_pending and board.dispatch_enabled():
+                        with self._delivery_progress:
+                            self._recovering = True
+                        try:
+                            dispatcher.recover(lease_seconds=0)
+                            with self.lock:
+                                self._recover_pending = False
+                        finally:
+                            with self._delivery_progress:
+                                self._recovering = False
+                                self._delivery_progress.notify_all()
+                if recovery_only:
+                    return []
+                reader = self._codex_quota_reader
+                handled = []
+                while not self._stopping.is_set():
                     needs_read = reader is not None and dispatcher.quota_read_needed()
-                    if not needs_read:
-                        view = dispatcher.run_once()
-                if needs_read:
-                    reading = dispatcher.read_quota(reader)
-                    with self.lock:
-                        view = dispatcher.run_once(reading)
-                if view is None:
-                    return handled
-                handled.append({"attempt_id": view["attempt_id"], "state": view["state"]})
+                    reading = dispatcher.read_quota(reader) if needs_read else None
+                    with self.host_lock:
+                        if self._stopping.is_set():
+                            break
+                        with self._delivery_progress:
+                            self._delivery_owner = dispatcher.worker_id
+                        try:
+                            view = dispatcher.run_once(reading) if needs_read else dispatcher.run_once()
+                        finally:
+                            with self._delivery_progress:
+                                self._delivery_owner = None
+                                self._delivery_progress.notify_all()
+                    if view is None:
+                        break
+                    handled.append({"attempt_id": view["attempt_id"], "state": view["state"]})
+                return handled
 
-    def _dispatch_in_background(self) -> None:
-        if self._dispatcher_factory is not None:
-            threading.Thread(target=self._run_dispatcher, name="agent-handoff-dispatch", daemon=True).start()
+    def _dispatch_in_background(self, *, recovery_only=False) -> None:
+        if self._dispatcher_factory is not None and not self._stopping.is_set():
+            def dispatch():
+                try:
+                    if recovery_only:
+                        self._run_dispatcher(recovery_only=True)
+                    else:
+                        self._run_dispatcher()
+                except ApiError as error:
+                    if error.code != "stopping":
+                        self._log(f"dispatch failed: {error.code}")
+                except Exception as error:
+                    self._log(f"dispatch failed: {type(error).__name__}")
+
+            threading.Thread(target=dispatch, name="agent-handoff-dispatch", daemon=True).start()
 
     def _dispatch_after_response(self) -> None:
-        """Ask for a send to start once this request's usage record and response are written.
-
-        The send holds the service lock for as long as the host takes to answer. Started inside the handler, it takes
-        the lock before the request can record itself, and the reply waits for the whole send."""
+        """Start deferred dispatch after the queueing request has recorded and sent its response."""
         self._deferred.pending = True
 
-    def _start_deferred_dispatch(self) -> None:
+    def _start_deferred_actions(self) -> None:
+        workspace = getattr(self._deferred, "workspace", None)
+        if workspace is not None:
+            self._deferred.workspace = None
+            self._open_workspace_in_background(*workspace)
         if getattr(self._deferred, "pending", False):
             self._deferred.pending = False
             self._dispatch_in_background()
@@ -872,6 +1042,13 @@ class AgentHandoffService:
 
             # -- dispatch
             def _handle(self, method: str):
+                try:
+                    with service._operation():
+                        self._handle_accepted(method)
+                except ApiError as error:
+                    self._json(error.status, {"ok": False, "error": {"code": error.code, "message": error.message}})
+
+            def _handle_accepted(self, method: str):
                 self._principal = None
                 try:
                     self._check_host_and_origin()
@@ -886,9 +1063,12 @@ class AgentHandoffService:
                             who = service._authenticate(self.headers.get("X-Agent-Handoff-Token"))
                             self._principal = who
                             body = self._read_json() if method == "POST" else {}
+                            if service._stopping.is_set():
+                                raise ApiError(503, "stopping", "the board service is stopping")
                             actor, surface = _usage_origin(who, self.headers.get("X-Agent-Handoff-Client"))
                             started = time.monotonic()
                             service._deferred.pending = False
+                            service._deferred.workspace = None
                             with service.board.usage.acting(actor, surface):
                                 result = handler(who, parse_qs(parsed.query), body, *match.groups())
                                 if method == "POST":  # a click or command; polling reads are not counted
@@ -898,7 +1078,7 @@ class AgentHandoffService:
                             try:
                                 return self._json(200, {"ok": True, "result": result})
                             finally:
-                                service._start_deferred_dispatch()
+                                service._start_deferred_actions()
                     raise ApiError(404, "not_found", "no such endpoint")
                 except ApiError as error:
                     self._fail(error.status, error.code, error.message, error.data)

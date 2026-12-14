@@ -621,14 +621,17 @@ class OrcaWorkerTransport:
         A spent quota pauses the model that ran (until the time the agent announced, if it did); the next send then uses
         the next model the profile lists. A lost sign-in pauses the whole profile. Both stay until their time passes or
         the user runs `agent unblock` (or replaces the profile)."""
-        dispatch_id = ref.get("dispatch_id")
-        if not dispatch_id:
-            return None
-        found = classify_stop(self._orchestration.worker_tail(dispatch_id))
-        if found is None:
-            return None
-        self._apply_stop_cause(session_ref, ref, found)
+        found = self.read_stop_cause(ref)
+        if found is not None:
+            self.record_stop_cause(session_ref, ref, found)
         return found
+
+    def read_stop_cause(self, ref: dict) -> dict | None:
+        dispatch_id = ref.get("dispatch_id")
+        return classify_stop(self._orchestration.worker_tail(dispatch_id)) if dispatch_id else None
+
+    def record_stop_cause(self, session_ref: str, ref: dict, found: dict) -> None:
+        self._apply_stop_cause(session_ref, ref, found)
 
     def idle(self, ref: dict) -> bool:
         return self.observe(ref)["idle"]

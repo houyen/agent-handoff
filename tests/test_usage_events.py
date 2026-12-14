@@ -160,9 +160,8 @@ class ApiUsageEventsTest(ServiceCase):
 
         def launch_slow_send():
             def send():
-                with self.service.lock:
-                    time.sleep(0.3)
-                    self.service._run_dispatcher()
+                time.sleep(0.3)
+                self.service._run_dispatcher()
 
             thread = threading.Thread(target=send)
             workers.append(thread)
