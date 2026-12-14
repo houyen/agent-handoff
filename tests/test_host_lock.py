@@ -24,7 +24,7 @@ from agent_handoff.intents import NotStalled
 from agent_handoff.service import AgentHandoffService, Principal
 from agent_handoff.transport import TargetKind
 from agent_handoff.worktree_manager import WorktreeManager
-from support import SRC, TempDirTestCase, make_git_repo
+from support import SRC, TempDirTestCase, add_worktree, git, make_git_repo
 from test_board_actions import ServiceCase, TARGET
 
 
@@ -444,6 +444,27 @@ class HostLockTest(ServiceCase):
             self.resume.set()
         collect.result(5)
 
+    def test_shutdown_logs_a_workspace_open_waiting_for_the_host(self):
+        opener = Mock(return_value={"status": "opened"})
+        self.service.workspace_opener = opener
+        scheduled = Event()
+        start_open = self.service._open_workspace_in_background
+
+        def track_open(*args):
+            start_open(*args)
+            scheduled.set()
+
+        with patch.object(self.service, "_open_workspace_in_background", track_open), self.service.host_lock:
+            created = self.result("POST", "/api/tasks", {
+                "repo_path": str(self.repo_a), "title": "waiting", "event_id": "workspace-waiting",
+            })
+            self.assertEqual(created["workspace"]["status"], "opening")
+            self.assertTrue(scheduled.wait(2))
+            self.service.stop()
+        opener.assert_not_called()
+        self.assertEqual([line for line in self.logs if line.startswith("workspace open")],
+                         [f"workspace open skipped for {created['repo_id']}: service stopping"])
+
     def test_unblock_is_responsive_during_collection(self):
         task, (step,) = self.make_card()
         self.started(task, step)
@@ -511,6 +532,24 @@ class HostLockTest(ServiceCase):
         self.assertEqual(self._complete(stuck), 200)
         self.resume.set()
         self.service._run_dispatcher()
+        self.assertEqual(self.seed.get_attempt(stuck)["state"], "succeeded")
+        self.assertEqual(self.fake.delivery_count(TARGET["session_ref"]), 0)
+
+    def test_a_result_reported_during_recovery_is_kept_without_waiting(self):
+        reconcile = self.fake.reconcile
+
+        def blocked_reconcile(*args):
+            self.block()
+            return reconcile(*args)
+
+        self.fake.reconcile = blocked_reconcile
+        stuck, _ = self._restart_with_a_stale_claim(auto_dispatch=True)
+        self.assertTrue(self.entered.wait(2))
+        try:
+            self.assertEqual(self.worker.submit(self._complete, stuck).result(.5), 200)
+        finally:
+            self.resume.set()
+        self.service._run_dispatcher(recovery_only=True)
         self.assertEqual(self.seed.get_attempt(stuck)["state"], "succeeded")
         self.assertEqual(self.fake.delivery_count(TARGET["session_ref"]), 0)
 
@@ -744,12 +783,15 @@ class HostLockTest(ServiceCase):
 _SIGNAL_SERVICE = """
 from pathlib import Path
 from time import sleep
+from types import SimpleNamespace
+import subprocess
 import sys
 
 from agent_handoff import cli
 from agent_handoff.dispatch import Dispatcher
 from agent_handoff.transport import Presence, Receipt, ReconcileResult, TargetKind, Tri
 from agent_handoff.transport_fake import FakeTransport
+from agent_handoff.worktree_manager import WorktreeManager
 
 host = Path(sys.argv[1])
 fake = FakeTransport()
@@ -771,8 +813,20 @@ def reconcile(target, request_id):
 
 fake.send = delayed_send
 fake.reconcile = reconcile
-cli._make_dispatcher = lambda board, *args, **kwargs: Dispatcher(board, {"fake": fake})
-cli.run(["--home", sys.argv[2], "serve", "--port", "0", "--no-workspace"])
+
+def remove(path):
+    (host / "removing").touch()
+    while not (host / "remove-ready").exists():
+        sleep(.02)
+    subprocess.run(["git", "-C", path, "worktree", "remove", path], check=True)
+
+def dispatcher(board, *args, **kwargs):
+    worktrees = WorktreeManager(board, None, "test")
+    worktrees._host = SimpleNamespace(remove=remove)
+    return Dispatcher(board, {"fake": fake}, worktrees=worktrees)
+
+cli._make_dispatcher = dispatcher
+cli.run(["--home", sys.argv[2], "serve", "--port", "0", "--no-workspace", *sys.argv[3:]])
 """
 
 
@@ -785,17 +839,18 @@ class ServiceSignalTest(TempDirTestCase):
         self.host = self.tmp / "host"
         self.host.mkdir()
         task = self.seed.create_task(self.repo, "card")["task_id"]
-        step = self.seed.add_step(task, "write", "implementer")["step_id"]
+        step = self.seed.add_step(task, "write", "implementer", acceptance=[
+            {"text": "where", "check": "machine", "run": ["pwd"]}])["step_id"]
         self.attempt = self.seed.submit_intent(task, step, TARGET)["attempt_ids"][0]
         self.worker = ThreadPoolExecutor(max_workers=1)
         self.addCleanup(self.worker.shutdown)
 
-    def start_process(self, label):
+    def start_process(self, label, *options):
         output = self.tmp / f"{label}.out"
         errors = self.tmp / f"{label}.err"
         with output.open("w") as stdout, errors.open("w") as stderr:
             process = subprocess.Popen(
-                [sys.executable, "-c", _SIGNAL_SERVICE, str(self.host), str(self.home)],
+                [sys.executable, "-c", _SIGNAL_SERVICE, str(self.host), str(self.home), *options],
                 env={**os.environ, "PYTHONPATH": str(SRC)}, stdout=stdout, stderr=stderr,
             )
         self.addCleanup(self.stop_process, process)
@@ -815,13 +870,19 @@ class ServiceSignalTest(TempDirTestCase):
             sleep(.02)
 
     def trigger_send(self, info):
+        return self.post(info, "/api/dispatch/run", {})[0]
+
+    def post(self, info, path, body):
         connection = http.client.HTTPConnection("127.0.0.1", info["port"], timeout=8)
-        self.addCleanup(connection.close)
         token = info["url"].split("#token=")[1]
-        connection.request("POST", "/api/dispatch/run", "{}", {
-            "Content-Type": "application/json", "X-Agent-Handoff-Token": token,
-        })
-        return connection.getresponse().status
+        try:
+            connection.request("POST", path, json.dumps(body), {
+                "Content-Type": "application/json", "X-Agent-Handoff-Token": token,
+            })
+            response = connection.getresponse()
+            return response.status, json.loads(response.read())
+        finally:
+            connection.close()
 
     def send_in_flight(self):
         process, info = self.start_process("first")
@@ -857,3 +918,64 @@ class ServiceSignalTest(TempDirTestCase):
         self.start_process("restart")
         self.wait_for(lambda: self.state() == "running")
         self.assertEqual(len(sends.read_text().splitlines()), 1)
+
+    def test_sigkill_before_removal_unpins_rerun_only_on_dispatching_restart(self):
+        self.seed.claim_next("test")
+        self.seed.transition_attempt(self.attempt, "running", {})
+        wt = add_worktree(self.repo, self.tmp / "wt", "wt")
+        base = git(self.repo, "rev-parse", "HEAD")
+        with self.seed.store.transaction() as conn:
+            attempt_worktrees.register(conn, self.attempt, "wt", str(wt), None, str(self.repo), base)
+        self.seed.complete_attempt(self.attempt, "succeeded", {})
+        self.seed.set_check_mark(self.attempt, 0, {"exit": 0})
+        remove_path = f"/api/attempts/{self.attempt}/worktree/remove"
+        rerun_path = f"/api/attempts/{self.attempt}/checks/0/rerun"
+        process, info = self.start_process("first")
+        removing = self.worker.submit(self.post, info, remove_path, {})
+        self.wait_for((self.host / "removing").exists)
+        process.kill()
+        self.assertEqual(process.wait(5), -signal.SIGKILL)
+        with self.assertRaises(http.client.RemoteDisconnected):
+            removing.result(5)
+        self.assertTrue(wt.is_dir())
+
+        read_only, info = self.start_process("without-dispatch", "--no-dispatch")
+        status, body = self.post(info, rerun_path, {"event_id": "during-stale-marker"})
+        self.assertEqual(status, 200, body)
+        self.assertEqual(body["result"]["runs_in"], "checkout")
+        state = self.seed.get_attempt(self.attempt)
+        self.assertEqual(state["worktree"]["state"], "removed")
+        read_only.terminate()
+        self.assertEqual(read_only.wait(5), 0)
+
+        _, info = self.start_process("restart")
+        state = self.seed.get_attempt(self.attempt)
+        self.assertEqual(state["checks"][0]["runs_in"], "working copy")
+        self.assertTrue(state["worktree"]["can_remove"])
+        self.assertTrue(wt.is_dir())
+        (self.host / "remove-ready").touch()
+        status, body = self.post(info, remove_path, {})
+        self.assertEqual(status, 200, body)
+        self.assertEqual(body["result"]["state"], "removed")
+        self.assertFalse(wt.exists())
+
+    def test_dispatching_restart_keeps_marker_and_pin_for_a_missing_copy(self):
+        self.seed.claim_next("test")
+        self.seed.transition_attempt(self.attempt, "running", {})
+        base = git(self.repo, "rev-parse", "HEAD")
+        with self.seed.store.transaction() as conn:
+            attempt_worktrees.register(conn, self.attempt, "wt", str(self.tmp / "missing"), None,
+                                       str(self.repo), base)
+            conn.execute("INSERT INTO settings (key, value, updated_at) VALUES (?, ?, ?)",
+                         (f"host-action:worktree:{self.attempt}", "9999-01-01", "2026-01-01"))
+        self.seed.complete_attempt(self.attempt, "succeeded", {})
+        self.seed.set_check_mark(self.attempt, 0, {"exit": 0})
+        self.seed.update_machine_check(self.attempt, 0, "rerun", event_id="rerun-with-missing-copy")
+
+        self.start_process("restart")
+        state = self.seed.get_attempt(self.attempt)
+        self.assertEqual(state["worktree"]["state"], "removed")
+        self.assertEqual(state["checks"][0]["runs_in"], "checkout")
+        keys = {row["key"] for row in self.seed.store.conn.execute("SELECT key FROM settings")}
+        self.assertIn(f"host-action:worktree:{self.attempt}", keys)
+        self.assertIn(f"check-checkout:{self.attempt}:0", keys)

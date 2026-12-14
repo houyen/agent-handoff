@@ -127,6 +127,20 @@ class Store:
                 with self.transaction() as conn:
                     conn.execute("DELETE FROM settings WHERE key = ? AND value = ?", (key, expires))
 
+    def clear_stale_worktree_actions(self) -> None:
+        """While holding the dispatcher lock, restore copies the previous owner never removed."""
+        with self.transaction() as conn:
+            marked = conn.execute(
+                "SELECT w.attempt_id, w.path, s.key FROM attempt_worktrees w JOIN settings s"
+                " ON s.key = 'host-action:worktree:' || w.attempt_id WHERE w.state != 'removed'"
+            ).fetchall()
+            for row in marked:
+                if Path(row["path"]).is_dir():
+                    conn.execute(
+                        "DELETE FROM settings WHERE key = ? OR key GLOB ?",
+                        (row["key"], f"check-checkout:{row['attempt_id']}:*"),
+                    )
+
     def execute_write(self, sql: str, parameters: tuple) -> None:
         """Serialize a single statement with the service's other writers."""
         with self._write_lock:

@@ -27,8 +27,6 @@ class ServiceCase(TempDirTestCase):
 
     def setUp(self):
         super().setUp()
-        self.fake = FakeTransport()
-        self.fake.add_target("agent-1", TargetKind.CODEX_AGENT)
         self.logs: list[str] = []
         self.service = AgentHandoffService(
             self.home,
@@ -37,6 +35,7 @@ class ServiceCase(TempDirTestCase):
             log=self.logs.append,
         )
         self.guard_host_calls()
+        self.fake.add_target("agent-1", TargetKind.CODEX_AGENT)
         self.service.start()
         self.addCleanup(self.service.stop)
         self.seed = Board(self.home)  # a second connection for seeding; WAL allows it next to the service
@@ -46,26 +45,30 @@ class ServiceCase(TempDirTestCase):
         self.token = self.service.user_token
 
     def guard_host_calls(self):
-        violations = []
+        violations = self.host_call_violations = []
         self.addCleanup(lambda: self.assertEqual(violations, []))
 
-        def guard(owner, name):
-            original = getattr(owner, name)
-
+        def guard(original, label):
             @wraps(original)
             def checked(*args, **kwargs):
-                for label, lock in (("service.lock", self.service.lock), ("writer gate", self.service._write_lock)):
+                for lock_name, lock in (("service.lock", self.service.lock), ("writer gate", self.service._write_lock)):
                     if lock._is_owned():
-                        violations.append(f"{owner.__name__}.{name} under {label}")
+                        violations.append(f"{label} under {lock_name}")
                         raise AssertionError(violations[-1])
                 return original(*args, **kwargs)
 
-            self.enterContext(patch.object(owner, name, checked))
+            return checked
 
-        guard(subprocess.Popen, "__init__")
-        guard(OrcaCli, "call")
-        for method in ("describe", "send", "reconcile"):
-            guard(FakeTransport, method)
+        class GuardedFakeTransport(FakeTransport):
+            def __getattribute__(self, name):
+                method = super().__getattribute__(name)
+                if not name.startswith("_") and callable(method):
+                    return guard(method, f"FakeTransport.{name}")
+                return method
+
+        self.fake = GuardedFakeTransport()
+        for owner, name in ((subprocess.Popen, "__init__"), (OrcaCli, "call")):
+            self.enterContext(patch.object(owner, name, guard(getattr(owner, name), f"{owner.__name__}.{name}")))
 
     # ---- helpers ----------------------------------------------------------------------------
 
@@ -115,6 +118,23 @@ class ServiceCase(TempDirTestCase):
         return {t: conn.execute(f"SELECT COUNT(*) FROM {t}").fetchone()[0]
                 for t in ("tasks", "steps", "artifacts", "artifact_versions", "decisions", "dispatch_intents",
                           "attempts", "comments", "events")}
+
+
+class HostCallGuardTest(ServiceCase):
+    def test_guards_instance_hooks_and_new_transport_methods_under_both_locks(self):
+        hooks = ("release", "stop", "observe", "settled", "completion", "pending_messages",
+                 "reply_message", "close_idle_lanes")
+        for name in hooks:
+            setattr(self.fake, name, lambda: "called")
+        with patch.object(FakeTransport, "future_host_method", lambda _: "called", create=True):
+            for name in (*hooks, "future_host_method"):
+                call = getattr(self.fake, name)
+                self.assertEqual(call(), "called")
+                for lock in (self.service.lock, self.service._write_lock):
+                    with self.subTest(method=name, lock=lock), lock:
+                        with self.assertRaisesRegex(AssertionError, name):
+                            call()
+                        self.host_call_violations.pop()
 
 
 class BoardViewTest(ServiceCase):

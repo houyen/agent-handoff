@@ -132,11 +132,11 @@ class AgentHandoffService:
         self._repo_lock = threading.Lock()  # repository discovery and session-card binding
         self._drain = threading.Condition()
         self._active_operations = 0
+        self._waiting_workspaces: dict[object, str] = {}
         self._close_when_drained = False
         self._board_closed = False
         self._recover_pending = False
         self._delivery_owner = None
-        self._recovering = False
         self._delivery_progress = threading.Condition(self.lock)
         self._registry_lock = threading.Lock()
         self._unblock_versions = {}
@@ -181,11 +181,16 @@ class AgentHandoffService:
         if self._dispatcher_factory is not None and (self.auto_dispatch or self._collect_interval > 0):
             lock = DispatcherLock(self._home)
             lock.acquire()
+            try:
+                with self.lock:
+                    self.board.store.clear_stale_worktree_actions()
+                    self._recover_pending = self.board.store.conn.execute(
+                        "SELECT 1 FROM attempts WHERE state IN ('claimed', 'unknown_sent') LIMIT 1"
+                    ).fetchone() is not None
+            except BaseException:
+                lock.release()
+                raise
             self._dispatcher_lock = lock
-            with self.lock:
-                self._recover_pending = self.board.store.conn.execute(
-                    "SELECT 1 FROM attempts WHERE state IN ('claimed', 'unknown_sent') LIMIT 1"
-                ).fetchone() is not None
         self._thread = threading.Thread(
             target=lambda: self._server.serve_forever(poll_interval=0.05), name="agent-handoff-service", daemon=True
         )
@@ -316,6 +321,11 @@ class AgentHandoffService:
         deadline = time.monotonic() + 15
         with self._drain:
             self._stopping.set()
+            skipped = list(self._waiting_workspaces.values())
+            self._waiting_workspaces.clear()
+        for repo_id in skipped:
+            self._log(f"workspace open skipped for {repo_id}: service stopping")
+        with self._drain:
             self._drain.wait_for(lambda: self._active_operations == 0,
                                  timeout=max(0, deadline - time.monotonic() - .1))
         if self._thread and self._thread.is_alive():
@@ -546,12 +556,22 @@ class AgentHandoffService:
         return created
 
     def _open_workspace_in_background(self, opener, repo_id, origin):
+        request = object()
+        with self._drain:
+            stopping = self._stopping.is_set()
+            if not stopping:
+                self._waiting_workspaces[request] = repo_id
+        if stopping:
+            self._log(f"workspace open skipped for {repo_id}: service stopping")
+            return
+
         def open_workspace():
             try:
-                with self.host_lock:
-                    if self._stopping.is_set():
-                        return
-                    with self._operation(), self.board.usage.acting(*origin):
+                with self.host_lock, self._operation():
+                    with self._drain:
+                        if self._waiting_workspaces.pop(request, None) is None:
+                            return
+                    with self.board.usage.acting(*origin):
                         result = opener(repo_id)
                         if result.get("status") == "unavailable":
                             self._log(f"workspace open failed for {repo_id}: {result.get('code', 'unavailable')}")
@@ -786,18 +806,18 @@ class AgentHandoffService:
         # state to change, independently of the rest of the host pass.
         def delivery_recorded():
             view = self.board.get_attempt(attempt_id)
-            return view["state"] != "claimed" or (
-                not self._recovering and (self._delivery_owner is None or view["claimed_by"] != self._delivery_owner)
-            )
+            return (view["state"] != "claimed" or self._delivery_owner is None
+                    or view["claimed_by"] != self._delivery_owner)
 
         with self._delivery_progress:
             self._delivery_progress.wait_for(delivery_recorded)
-            if outcome == "succeeded" and self.board.get_attempt(attempt_id)["state"] == "claimed":
-                # Nobody is sending it any more (the service restarted), and a result proves it was delivered.
-                self.board.transition_attempt(
-                    attempt_id, "running", {"via": "completion_report"}, expected_state="claimed"
-                )
-            return self.board.complete_attempt(attempt_id, outcome, evidence)
+            # Reconciliation can run in parallel. Record the report before it can update the claim we read.
+            with self._write_lock:
+                if outcome == "succeeded" and self.board.get_attempt(attempt_id)["state"] == "claimed":
+                    self.board.transition_attempt(
+                        attempt_id, "running", {"via": "completion_report"}, expected_state="claimed"
+                    )
+                return self.board.complete_attempt(attempt_id, outcome, evidence)
 
     def _post_unblock(self, who, _query, body, name):
         who.require_user()
@@ -909,16 +929,9 @@ class AgentHandoffService:
                         return []
                     dispatcher = self._new_dispatcher(board)
                     if self._recover_pending and board.dispatch_enabled():
-                        with self._delivery_progress:
-                            self._recovering = True
-                        try:
-                            dispatcher.recover(lease_seconds=0)
-                            with self.lock:
-                                self._recover_pending = False
-                        finally:
-                            with self._delivery_progress:
-                                self._recovering = False
-                                self._delivery_progress.notify_all()
+                        dispatcher.recover(lease_seconds=0)
+                        with self.lock:
+                            self._recover_pending = False
                 if recovery_only:
                     return []
                 reader = self._codex_quota_reader
