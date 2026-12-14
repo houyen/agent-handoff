@@ -506,6 +506,7 @@ function taskStatus(state, reasons = [], activeLabel) {
 }
 function attemptStatus(attempt) {
   if (!attempt) return ['waiting', 'Waiting to start'];
+  if (attempt.result_accepted) return ['done', 'Failed, result accepted'];
   if (attempt.state === 'queued' && attempt.held) return ['waiting', holdLabel(attempt.held)];
   if (attempt.messages?.length) {
     if (attempt.messages.some((msg) => msg.type === 'question')) return ['attention', 'Question'];
@@ -844,7 +845,8 @@ function stepProgress(step) {
   const attempt = step.intent?.attempts?.at(-1);
   const checks = attempt?.checks || [];
   const done = step.role === 'user' ? Boolean(step.done)
-    : attempt?.state === 'succeeded' && !checks.some((check) => ['failed', 'pending'].includes(check.status));
+    : Boolean(attempt?.result_accepted)
+      || (attempt?.state === 'succeeded' && !checks.some((check) => ['failed', 'pending'].includes(check.status)));
   const running = ['queued', 'claimed', 'accepted', 'running'].includes(attempt?.state)
     || (attempt?.state === 'succeeded' && checks.some((check) => check.status === 'pending'));
   const message = attempt?.messages?.find((item) => item.type === 'question' || item.type === 'escalation');
@@ -852,7 +854,7 @@ function stepProgress(step) {
 }
 
 function failedAttempt(attempt) {
-  return ['failed', 'cancelled'].includes(attempt?.state);
+  return !attempt?.result_accepted && ['failed', 'cancelled'].includes(attempt?.state);
 }
 
 function nextAction(data, steps = liveSteps(data).map(stepProgress)) {
@@ -1065,6 +1067,12 @@ function renderStep(step, chooseStep, sendLabel, results = [], openSteps = null,
         || (evidence.note ? String(evidence.note) : 'Failed without an agent report');
       children.push(h('p', { text: detail }));
     }
+    if (latest.result_accepted) {
+      const { note, at } = latest.result_accepted;
+      children.push(h('p', { id: `accepted-result-${step.step_id}`, className: 'note', tabIndex: -1 },
+        'Accepted by you · ', h('time', { dateTime: at, title: at, text: relativeTime(at, Date.now()) || at }),
+        note ? ` · ${note}` : null));
+    }
     if ((latest.state === 'failed' || latest.state === 'unknown_sent') && evidence.terminal_tail) {
       children.push(h('details', { className: 'check-output' },
         h('summary', { text: 'Terminal output' }),
@@ -1091,11 +1099,12 @@ function renderStep(step, chooseStep, sendLabel, results = [], openSteps = null,
   const resendButton = latest?.can_resend
     ? h('button', { type: 'button', text: 'Send again', onclick: () => resend(step.intent.intent_key, false, resendButton) })
     : null;
-  if (resendButton || sendLabel) children.push(h('div', { className: 'actions' }, resendButton,
+  const accept = latest?.can_accept_result ? acceptResultControls(latest.attempt_id, step.step_id) : null;
+  if (resendButton || sendLabel || accept) children.push(h('div', { className: 'actions' }, resendButton, accept,
     sendLabel ? h('button', { type: 'button', className: 'secondary', text: sendLabel, onclick: chooseStep }) : null));
   const content = h('div', { className: 'step-content' }, children, results.map((artifact) => renderArtifact(artifact, cardData)));
   const body = openSteps ? h('details', { className: 'step-disclosure' },
-    h('summary', { id: `step-summary-${step.step_id}` }, number, ' ', step.title, ' ', statusLabel(['done', 'Done'], 'status-badge')),
+    h('summary', { id: `step-summary-${step.step_id}` }, number, ' ', step.title, ' ', statusLabel(latest?.result_accepted ? status : ['done', 'Done'], 'status-badge')),
     content) : content;
   if (openSteps) {
     body.open = openSteps.has(step.step_id);
@@ -1235,6 +1244,53 @@ async function postDrawerChange(taskId, path, payload, message, saved) {
   refreshBoard();
   return true;
 }
+function acceptResultControls(attemptId, stepId) {
+  const slot = h('div', { hidden: true });
+  const opener = h('button', { type: 'button', text: 'Accept result', 'aria-expanded': 'false', onclick: () => {
+    const editors = drawerRefresh?.editors;
+    const note = h('textarea', { rows: 2, 'aria-label': 'Optional note', placeholder: 'Optional note' });
+    const confirm = h('button', { type: 'submit', className: 'primary', text: 'Confirm' });
+    const cancel = h('button', { type: 'button', className: 'secondary', text: 'Cancel', onclick: () => {
+      editors?.delete(form);
+      slot.replaceChildren();
+      slot.hidden = true;
+      opener.hidden = false;
+      opener.setAttribute('aria-expanded', 'false');
+      opener.focus();
+    } });
+    const form = h('form', { className: 'verdict-accept-form', onsubmit: async (event) => {
+      event.preventDefault();
+      if (confirm.disabled) return;
+      const taskId = currentId;
+      const url = `/api/attempts/${encodeURIComponent(attemptId)}/accept-result`;
+      const payload = { note: note.value.trim() };
+      confirm.disabled = cancel.disabled = true;
+      try {
+        await api(url, { method: 'POST', body: JSON.stringify({ ...payload, event_id: actionId(url, payload) }) });
+        pending.delete(url);
+        editors?.delete(form);
+        live('Result accepted');
+        if (currentId === taskId) {
+          await loadDetail(taskId);
+          $(`accepted-result-${stepId}`)?.focus();
+        }
+        refreshBoard();
+      } catch {
+        confirm.disabled = cancel.disabled = false;
+      }
+    } }, h('p', { className: 'note',
+      text: 'The step will count as done. The working copy will be removed after its changes are saved unless it needs to stay open.' }),
+    note, h('div', { className: 'actions' }, confirm, cancel));
+    editors?.add(form);
+    slot.replaceChildren(form);
+    opener.hidden = true;
+    opener.setAttribute('aria-expanded', 'true');
+    slot.hidden = false;
+    note.focus();
+  } });
+  return h('div', {}, opener, slot);
+}
+
 function renderStalled(attempt) {
   const minutes = Math.max(1, Math.round(Number(attempt.stalled.idle_seconds || 0) / 60));
   const button = h('button', { type: 'button', className: 'danger', text: 'Stop waiting and cancel this attempt', onclick: () => abandonAttempt(attempt.attempt_id, button) });
@@ -1714,7 +1770,7 @@ function acceptanceLine(item, check) {
   const status = check?.status || (item.check === 'human' ? 'human' : item.run ? 'waiting' : 'unchecked');
   const labels = {
     passed: '✓ Passed', failed: '× Failed', pending: '… Checking', waiting: '… Runs after the attempt succeeds',
-    accepted: '✓ Accepted',
+    accepted: '✓ Accepted', skipped: 'Skipped after result acceptance',
     human: 'A person judges this', unchecked: 'Not checked by the program',
   };
   let detail = labels[status] || '';

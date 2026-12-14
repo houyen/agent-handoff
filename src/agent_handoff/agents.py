@@ -268,11 +268,12 @@ class AgentRegistry:
         self._save(profiles)
 
     @_mutating
-    def clear_blocked(self, name: str, model: str | None = None) -> None:
+    def clear_blocked(self, name: str, model: str | None = None, *, cause: str | None = None) -> None:
         profiles = self._load()
         if name not in profiles:
             raise NotFound(f"no agent named {name!r}")
-        blocks = {} if model is None else {k: v for k, v in profiles[name].blocks.items() if k != model}
+        blocks = {key: block for key, block in profiles[name].blocks.items()
+                  if (model is not None and key != model) or (cause is not None and block["cause"] != cause)}
         profiles[name] = AgentProfile.from_json({**profiles[name].to_json(), "blocks": blocks})
         self._save(profiles)
 

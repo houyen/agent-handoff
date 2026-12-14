@@ -14,7 +14,7 @@ import json
 import os
 import time
 import uuid
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Callable, Mapping
 
@@ -606,9 +606,15 @@ class Dispatcher:
     def manage_worktrees(self) -> list[dict]:
         """Save finished attempts' changes and remove worktrees that are safe to remove."""
         # A working copy stays until the criteria that run in it have run.
-        return (self.worktrees.sweep(ready=lambda v: self._host_quiet(v) and not self.checks_pending(v),
-                                    stopping=self.stopping)
+        return (self.worktrees.sweep(ready=self._worktree_ready, stopping=self.stopping)
                 if self.worktrees is not None else [])
+
+    def _worktree_ready(self, view: dict) -> bool:
+        session = view["session"]
+        transport = self.transports.get(view["target"]["adapter"])
+        if view["result_accepted"] and session and hasattr(transport, "release") and not session["reusable"]:
+            return self.board.session_mark(view["attempt_id"]) == "released"
+        return self._host_quiet(view) and not self.checks_pending(view)
 
     def _host_quiet(self, view: dict) -> bool:
         """True when closing the attempt's terminal cannot cut a worker off: the host shows it settled or idle, or
@@ -638,12 +644,23 @@ class Dispatcher:
             transport = self.transports.get(view["target"]["adapter"])
             ref = _latest_ref(view)
             mark = self.board.session_mark(view["attempt_id"])
-            if not ref or not hasattr(transport, "release") or mark in ("released", "kept_open"):
+            attempt_id = view["attempt_id"]
+            accepted = bool(view["result_accepted"])
+            if not ref or not hasattr(transport, "release") or mark == "released":
+                continue
+            kept = self.board.keep_open_requested(attempt_id)
+            if mark == "kept_open" and (kept or not accepted):
+                continue
+            if accepted and kept:
                 continue
             if mark == "writer_open" and not self._writer_finished(view):
                 continue
             if ref.get("reused_terminal"):
                 self.board.set_session_mark(view["attempt_id"], "kept_open")  # shared terminal: never closed here
+                continue
+            if accepted:
+                if self._release_automatically(view, transport, ref):
+                    released.append(view)
                 continue
             stored = self.board.attempt_artifact_stored(view["attempt_id"])
             decision = decide(SessionFacts(
@@ -651,7 +668,7 @@ class Dispatcher:
                 state="done" if view["state"] == "succeeded" else "failed",
                 role=self.board.attempt_step_role(view["attempt_id"]),
                 artifact_submitted=stored,
-                keep_open_requested=self.board.keep_open_requested(view["attempt_id"]),
+                keep_open_requested=kept,
                 worker_done_received=True,  # confirmed against the host below, only when it matters
             ))
             writer_waits = (
@@ -665,21 +682,53 @@ class Dispatcher:
             if decision.action is Action.KEEP_OPEN and stored and not writer_waits:
                 self.board.set_session_mark(view["attempt_id"], "kept_open")  # final: the user continues there
             elif decision.action is Action.AUTO_RELEASE or writer_waits:
-                try:
-                    if transport.settled(ref):
-                        action = transport.release
-                    elif not self.stopping() and self._stoppable(view["attempt_id"], transport, ref):
-                        # The host still calls the worker unsettled and refuses release.
-                        action = transport.stop
-                    else:
-                        continue
-                    if self.stopping():
-                        break
-                    if self._finish_session(view["attempt_id"], action, ref, automatic=True):
-                        released.append(view)
-                except TransportError:
-                    continue  # try again on the next pass
+                if self._release_automatically(view, transport, ref):
+                    released.append(view)
         return released
+
+    def _release_automatically(self, view: dict, transport, ref: dict) -> bool:
+        attempt_id = view["attempt_id"]
+        retry = self.board.session_retry(attempt_id)
+        release_tried = retry.get("release_tried", False)
+        stop_tried = False
+        if self.stopping() or (retry and self._clock() < datetime.fromisoformat(retry["at"])):
+            return False
+        try:
+            # A lost release reply can leave an exited process recorded as release_unknown.
+            observed = transport.observe(ref) if hasattr(transport, "observe") else {}
+            exited_after_release = observed.get("liveness") == "exited" and (
+                release_tried or observed.get("terminal_state") in ("release_unknown", "released")
+            )
+            settled = (observed["state"] in ("succeeded", "failed")
+                       if "liveness" in observed else transport.settled(ref))
+            if not exited_after_release and not settled and not self._stoppable(attempt_id, transport, ref):
+                return False
+            if self.stopping():
+                return False
+            if view["result_accepted"] and self.worktrees and not self.worktrees.save_for_session_release(attempt_id):
+                return False
+
+            def close(worker_ref):
+                nonlocal release_tried, stop_tried
+                if exited_after_release:
+                    return
+                if settled:
+                    release_tried = True
+                    transport.release(worker_ref)
+                else:
+                    stop_tried = True
+                    transport.stop(worker_ref)
+
+            return self._finish_session(attempt_id, close, ref, automatic=True)
+        except TransportError:
+            # An idle worker can become stoppable on the next pass. Back off if that stop is refused again.
+            delay = min(3600, max(60, 2 * retry["delay"])) if retry else (0 if stop_tried else 60)
+            self.board.set_session_retry(attempt_id, {
+                "at": (self._clock() + timedelta(seconds=delay)).isoformat(),
+                "delay": delay,
+                "release_tried": release_tried,
+            })
+            return False
 
     def _writer_finished(self, view: dict) -> bool:
         """True once a writing role's step (or its whole card) is accepted as done: nobody continues there any more."""
@@ -716,7 +765,12 @@ class Dispatcher:
                 return False
             if not automatic:
                 return True
-            if self.board.keep_open_requested(attempt_id) or self.board.session_mark(attempt_id) == "kept_open":
+            if self.board.keep_open_requested(attempt_id):
+                return False
+            if fresh["result_accepted"]:
+                copy = fresh["worktree"]
+                return copy is None or copy["state"] in ("captured", "removed")
+            if self.board.session_mark(attempt_id) == "kept_open":
                 return False
             if self.board.session_mark(attempt_id) == "writer_open":
                 return not self.checks_pending(fresh) and self._writer_finished(fresh)

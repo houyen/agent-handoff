@@ -366,3 +366,26 @@ class QuotaHoldTest(ServiceCase):
         for limit in (0, 11, True):
             with self.assertRaises(InvalidInput):
                 AgentProfile("other", "codex", model="gpt", max_active=limit).validate()
+
+    def test_accepting_a_failure_resumes_its_queue_without_clearing_another_profiles_pause(self):
+        self.profile("other")
+        first, second, other_first, other_second = self.queue("codex-main", "codex-main", "other", "other")
+        self.assertEqual(self.run_dispatch(), [first, other_first])
+        self.seed.complete_attempt(first, "failed", {})
+        self.seed.complete_attempt(other_first, "failed", {})
+        self.assertEqual(self.run_dispatch(), [])
+        self.result("POST", f"/api/attempts/{first}/accept-result", {"event_id": "accept"})
+        self.assertEqual(self.run_dispatch(), [second])
+        self.assertEqual(self.held(other_second)["reason"], "previous_failed")
+
+    def test_accepting_newer_failure_keeps_another_failure_on_the_same_profile_paused(self):
+        self.profile(max_active=2)
+        first, second, third = self.queue("codex-main", "codex-main", "codex-main")
+        self.assertEqual(self.run_dispatch(), [first, second])
+        self.seed.complete_attempt(first, "failed", {})
+        self.seed.complete_attempt(second, "failed", {})
+        self.result("POST", f"/api/attempts/{second}/accept-result", {"event_id": "accept-second"})
+        self.assertEqual(self.run_dispatch(), [])
+        self.assertEqual(self.held(third)["reason"], "previous_failed")
+        self.result("POST", f"/api/attempts/{first}/accept-result", {"event_id": "accept-first"})
+        self.assertEqual(self.run_dispatch(), [third])

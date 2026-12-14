@@ -362,6 +362,7 @@ class AgentHandoffService:
             ("POST", r"^/api/tasks/([^/]+)/decisions$", self._post_decision),
             ("POST", r"^/api/tasks/([^/]+)/dispatch$", self._post_dispatch),
             ("POST", r"^/api/intents/([^/]+)/resend$", self._post_resend),
+            ("POST", r"^/api/attempts/([^/]+)/accept-result$", self._post_accept_result),
             ("GET", r"^/api/attempts/([^/]+)$", self._get_attempt),
             ("POST", r"^/api/attempts/([^/]+)/checks/([0-9]+)/(rerun|accept)$", self._post_check_action),
             ("POST", r"^/api/attempts/([^/]+)/artifacts$", self._post_attempt_artifact),
@@ -838,6 +839,15 @@ class AgentHandoffService:
                 intent_key, created_by="user", confirm_unknown=bool(body.get("confirm_unknown")),
                 event_id=body.get("event_id"),
             )
+        if self.auto_dispatch:
+            self._dispatch_after_response()
+        return result
+
+    def _post_accept_result(self, who, _query, body, attempt_id):
+        who.require_user()
+        event_id = _require_event_id(body)
+        with self.lock:
+            result = self.board.accept_result(attempt_id, note=body.get("note", ""), event_id=event_id)
         if self.auto_dispatch:
             self._dispatch_after_response()
         return result

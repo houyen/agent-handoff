@@ -200,15 +200,15 @@ def derive_status(conn: sqlite3.Connection, task_id: str, board: Board | None = 
                 reasons.append(f"step {position}: a decision is needed")
             step_states.append("attention" if needs_decision else "waiting")
             continue
-        latest = conn.execute(
-            "SELECT a.state, a.attempt_id, i.status AS intent_status FROM attempts a"
-            " JOIN dispatch_intents i ON i.intent_key = a.intent_key WHERE i.step_id = ? ORDER BY a.seq DESC LIMIT 1",
-            (step["step_id"],),
-        ).fetchone()
+        latest = intents.latest_step_attempt(conn, step["step_id"])
         if latest is None:
             step_states.append("waiting")
             continue
         state = latest["state"]
+        if state == "failed" and intents.result_acceptance(conn, latest["attempt_id"]):
+            done_steps += 1
+            step_states.append("done")
+            continue
         if state in ACTIVE:
             shown = intents.attempt_view(conn, latest["attempt_id"])
             if shown["held"]:
@@ -291,7 +291,7 @@ def derive_status(conn: sqlite3.Connection, task_id: str, board: Board | None = 
 
 
 def step_is_done(conn: sqlite3.Connection, task_id: str, step_id: str, board: Board | None = None) -> bool:
-    """True when the step counts as done on its card: its latest attempt succeeded and no check failed or is pending."""
+    """True when the step counts as done on its card."""
     live = [r["step_id"] for r in conn.execute(
         "SELECT step_id FROM steps WHERE task_id = ? AND voided_at IS NULL ORDER BY position", (task_id,))]
     if step_id not in live:
@@ -386,8 +386,12 @@ def card_detail(board: Board, task_id: str) -> dict:
     capabilities = board.step_capabilities(task_id)
     for step in task["steps"]:
         latest = conn.execute(
-            "SELECT intent_key FROM dispatch_intents WHERE step_id = ? ORDER BY rowid DESC LIMIT 1", (step["step_id"],)
+            "SELECT intent_key, status FROM dispatch_intents WHERE step_id = ? ORDER BY rowid DESC LIMIT 1",
+            (step["step_id"],),
         ).fetchone()
+        newest_attempt = intents.latest_step_attempt(conn, step["step_id"])
+        if newest_attempt is not None and (latest["status"] != "waiting" or newest_attempt["state"] == "failed"):
+            latest = newest_attempt
         steps.append({
             **step,
             "intent": intents.intent_view(conn, latest["intent_key"]) if latest else None,

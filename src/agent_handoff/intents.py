@@ -190,8 +190,22 @@ def create_intent(
     return {"intent_key": intent_key, "created": existing is None}
 
 
+def latest_step_attempt(conn: sqlite3.Connection, step_id: str) -> sqlite3.Row | None:
+    return conn.execute(
+        "SELECT a.attempt_id, a.state, i.status AS intent_status, i.intent_key FROM attempts a"
+        " JOIN dispatch_intents i ON i.intent_key = a.intent_key JOIN steps s ON s.step_id = i.step_id"
+        " WHERE i.step_id = ? AND s.voided_at IS NULL ORDER BY a.seq DESC LIMIT 1",
+        (step_id,),
+    ).fetchone()
+
+
+def result_acceptance(conn: sqlite3.Connection, attempt_id: str) -> dict | None:
+    saved = _setting(conn, f"result_accepted:{attempt_id}")
+    return json.loads(saved) if saved else None
+
+
 def try_release(conn: sqlite3.Connection, intent_key: str) -> bool:
-    """Release a waiting intent when its inputs exist and its producer succeeded. Enqueues one attempt."""
+    """Release a waiting intent when its inputs exist and its producer has a usable result. Enqueues one attempt."""
     intent = conn.execute("SELECT * FROM dispatch_intents WHERE intent_key = ?", (intent_key,)).fetchone()
     if intent is None or intent["status"] != "waiting":
         return False
@@ -200,10 +214,16 @@ def try_release(conn: sqlite3.Connection, intent_key: str) -> bool:
     producer = bundle["producer_intent"]
     if producer is not None:
         latest = conn.execute(
-            "SELECT state FROM attempts WHERE intent_key = ? ORDER BY number DESC LIMIT 1", (producer,)
+            "SELECT a.attempt_id, a.state, i.step_id FROM attempts a JOIN dispatch_intents i"
+            " ON i.intent_key = a.intent_key WHERE i.intent_key = ? ORDER BY a.number DESC LIMIT 1", (producer,)
         ).fetchone()
-        if latest is None or latest["state"] != "succeeded":
-            return False  # failure or cancellation of the producer never satisfies the condition
+        if latest is None:
+            return False
+        if latest["state"] != "succeeded":
+            current = latest_step_attempt(conn, latest["step_id"])
+            if (current is None or current["attempt_id"] != latest["attempt_id"]
+                    or not result_acceptance(conn, latest["attempt_id"])):
+                return False
 
     resolved: list[dict] = []
     for ref in bundle["inputs"]:
@@ -341,7 +361,9 @@ def _profile_pause(
 
     ended = conn.execute(
         "SELECT a.attempt_id, a.state" + _PROFILE_ATTEMPTS
-        + " AND a.state IN ('succeeded', 'failed', 'cancelled') ORDER BY a.updated_at DESC,"
+        + " AND a.state IN ('succeeded', 'failed', 'cancelled')"
+        " AND NOT EXISTS (SELECT 1 FROM settings WHERE key = 'result_accepted:' || a.attempt_id)"
+        " ORDER BY a.updated_at DESC,"
         " (SELECT MAX(e.rowid) FROM attempt_events e WHERE e.attempt_id = a.attempt_id AND e.to_state = a.state)"
         " DESC LIMIT 1",
         (name, f"{name}@"),
@@ -377,6 +399,12 @@ def _queued_attempts(conn: sqlite3.Connection):
     )
 
 
+def _accepted_profile_pause(conn: sqlite3.Connection, profile: AgentProfile) -> bool:
+    ack = _setting(conn, f"hold_ack:{profile.name}")
+    return (profile.blocks.get("*", {}).get("cause") == "failed"
+            and ack is not None and result_acceptance(conn, ack) is not None)
+
+
 def quota_read_needed(conn: sqlite3.Connection, registry: AgentRegistry, now: datetime) -> bool:
     profiles = {profile.name: profile for profile in registry.list() if profile.hold_for_quota}
     seen = set()
@@ -390,6 +418,10 @@ def quota_read_needed(conn: sqlite3.Connection, registry: AgentRegistry, now: da
         profile = profiles.get(name)
         if profile is None:
             return False
+        if _accepted_profile_pause(conn, profile):
+            if _queue_hold(conn, profile, now) is None:
+                return True
+            continue
         profile, paused, _ = _profile_pause(conn, registry, profile, now)
         if paused is None:
             if profile is None:
@@ -410,6 +442,9 @@ def claim_next(
         if not registered.hold_for_quota:
             continue
         name = registered.name
+        if _accepted_profile_pause(conn, registered):
+            registry.clear_blocked(name, model="*", cause="failed")
+            registered = registry.get(name)
         profile, paused, failure = _profile_pause(conn, registry, registered, moment)
         if failure is not None:
             if paused.reason == "previous_failed":
@@ -508,18 +543,24 @@ def attempt_view(conn: sqlite3.Connection, attempt_id: str) -> dict:
         for e in conn.execute("SELECT * FROM attempt_events WHERE attempt_id = ? ORDER BY seq", (attempt_id,))
     ]
     display = DISPLAY[row["state"]]
-    session = session_info(conn, attempt_id, events, row["state"])
+    latest = latest_step_attempt(conn, row["step_id"]) if row["state"] == "failed" else None
+    current_failure = latest is not None and latest["attempt_id"] == attempt_id
+    acceptance = result_acceptance(conn, attempt_id) if row["state"] == "failed" else None
+    accepted = acceptance if current_failure else None
+    session = session_info(conn, attempt_id, events, row["state"], bool(accepted))
     worktree = worktree_info(conn, attempt_id, row["state"])
     stalled = stall_info(conn, attempt_id, row["state"])
     held = _setting(conn, f"held:{attempt_id}") if row["state"] == "queued" else None
     messages = inbox_info(conn, attempt_id, row["state"])
-    checks = check_info(conn, attempt_id, row["step_id"], row["state"])
+    checks = check_info(conn, attempt_id, row["step_id"], row["state"], bool(acceptance))
     return {
         "attempt_id": row["attempt_id"],
         "intent_key": row["intent_key"],
         "number": row["number"],
         "state": row["state"],
-        "label": display.label,
+        "label": "Failed, result accepted" if accepted else display.label,
+        "result_accepted": accepted,
+        "can_accept_result": current_failure and accepted is None,
         "primary_action": display.primary_action,
         "can_resend": display.can_resend,
         "request_id": row["request_id"],
@@ -551,11 +592,13 @@ def check_working_copy(conn: sqlite3.Connection, attempt_id: str) -> str | None:
     return None
 
 
-def check_info(conn: sqlite3.Connection, attempt_id: str, step_id: str, attempt_state: str) -> list[dict]:
+def check_info(conn: sqlite3.Connection, attempt_id: str, step_id: str, attempt_state: str,
+               result_accepted: bool = False) -> list[dict]:
     """One entry per acceptance criterion of the step, saying whether the program has checked it.
 
     status: human (a person judges it), unchecked (marked machine but with no command, so nothing checks it),
-    waiting (the attempt has not succeeded yet), pending (ready to run), passed, failed, or accepted."""
+    waiting (the attempt has not succeeded yet), skipped (the user accepted the result), pending (ready to run),
+    passed, failed, or accepted."""
     row = conn.execute("SELECT acceptance_json FROM steps WHERE step_id = ?", (step_id,)).fetchone()
     items = json.loads(row["acceptance_json"]) if row else []
     out = []
@@ -576,6 +619,8 @@ def check_info(conn: sqlite3.Connection, attempt_id: str, step_id: str, attempt_
                 entry["status"] = "passed" if result["exit"] == 0 and not result.get("timed_out") else "failed"
                 if "accepted" in result:
                     entry.update(status="accepted", accepted=result["accepted"])
+            elif result_accepted:
+                entry["status"] = "skipped"
             else:
                 entry["status"] = "pending" if attempt_state == "succeeded" else "waiting"
                 if entry["status"] == "pending":
@@ -603,7 +648,8 @@ def latest_host_ref(events: list[dict]) -> dict:
     return {}
 
 
-def session_info(conn: sqlite3.Connection, attempt_id: str, events: list[dict], attempt_state: str = "") -> dict | None:
+def session_info(conn: sqlite3.Connection, attempt_id: str, events: list[dict], attempt_state: str = "",
+                 result_accepted: bool = False) -> dict | None:
     """What the user may do about the host session behind an attempt, or None when the board does not supervise one."""
     ref = latest_host_ref(events)
     if not ref:
@@ -617,7 +663,7 @@ def session_info(conn: sqlite3.Connection, attempt_id: str, events: list[dict], 
         " JOIN steps s ON s.step_id = i.step_id WHERE a.attempt_id = ?", (attempt_id,)
     ).fetchone()
     # The lifecycle policy closes only read-only roles; a writing role's session is left open for the user.
-    closes = role is not None and role["role"] in READ_ONLY_ROLES
+    closes = result_accepted or (role is not None and role["role"] in READ_ONLY_ROLES)
     marks = {
         r["key"]: r["value"]
         for r in conn.execute(

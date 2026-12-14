@@ -596,7 +596,8 @@ class OrcaWorkerTransport:
         status = self._orchestration.worker_status(dispatch_id)
         gone = status.liveness == "exited" or (status.liveness == "unverifiable" and status.activity != "working")
         idle = status.state != "running" and (status.activity == "idle" or gone)
-        return {"idle": idle, "state": status.state, "stage": status.stage}
+        return {"idle": idle, "state": status.state, "stage": status.stage,
+                "liveness": status.liveness, "terminal_state": status.terminal_state}
 
     def _read_worker_tail(self, dispatch_id: str, limit: int = 30) -> list:
         try:

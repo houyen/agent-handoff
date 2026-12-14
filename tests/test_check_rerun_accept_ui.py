@@ -104,3 +104,51 @@ assert.equal(renderStepSendLabel(step, stepProgress(step)), null);
 step.intent.attempts[0].checks[0].status = 'accepted';
 assert.equal(nextAction({ steps: [step] }).text, 'All steps done');
 """)
+
+    def test_accept_result_is_a_drawer_action_with_a_note_and_confirmation(self):
+        self.run_node(
+            extract("function renderStep", "function renderStalled")
+            + extract("function attemptStatus", "function holdLabel")
+            + extract("function stepProgress", "function nextAction"),
+            r"""
+const currentId = 'T-1', drawerRefresh = { id: currentId, due: false }, pending = new Map();
+const statusIcon = () => null;
+const statusLabel = ([tone, label]) => h('span', { text: label });
+const modelChoiceText = () => null, relativeTime = (at) => at;
+const loadDetail = async () => {}, refreshBoard = () => {}, live = () => {};
+const actionId = () => 'event-1', calls = [];
+const api = async (...args) => { calls.push(args); };
+const failed = { state: 'failed', label: 'Failed', attempt_id: 'AT/1', can_accept_result: true, can_resend: true };
+const step = (...attempts) => ({ step_id: 'S-1', title: 'Build', role: 'implementer', intent: { attempts } });
+const button = (node, text) => find(node, (child) => child.tagName === 'button' && child.textContent === text);
+async function test() {
+  const row = renderStep(step(failed));
+  const opener = button(row, 'Accept result');
+  assert.ok(button(row, 'Send again'));
+  opener.listeners.click();
+  assert.match(row.textContent, /count as done/);
+  assert.match(row.textContent, /working copy will be removed after its changes are saved/);
+  assert.equal(document.activeElement.attrs['aria-label'], 'Optional note');
+  button(row, 'Cancel').listeners.click();
+  assert.equal(document.activeElement, opener);
+  opener.listeners.click();
+  document.activeElement.value = '  Reviewed locally  ';
+  const form = find(row, (node) => node.tagName === 'form');
+  await form.listeners.submit({ preventDefault() {} });
+  assert.deepEqual(calls, [['/api/attempts/AT%2F1/accept-result', {
+    method: 'POST', body: '{"note":"Reviewed locally","event_id":"event-1"}',
+  }]]);
+  const accepted = { ...failed, can_accept_result: false,
+    result_accepted: { at: '2026-12-14T00:00:00Z', note: 'Reviewed locally' } };
+  assert.equal(stepProgress(step(accepted)).done, true);
+  assert.equal(failedAttempt(accepted), false);
+  const done = renderStep(step(accepted), null, null, [], new Set());
+  assert.match(done.textContent, /Failed, result accepted/);
+  assert.match(done.textContent, /Reviewed locally/);
+  assert.equal(find(done, (node) => node.tagName === 'time').attrs.dateTime, accepted.result_accepted.at);
+  assert.equal(button(done, 'Accept result'), undefined);
+  assert.equal(button(renderStep(step(failed, { state: 'running' })), 'Accept result'), undefined);
+}
+test().catch((error) => { console.error(error); process.exitCode = 1; });
+""",
+        )

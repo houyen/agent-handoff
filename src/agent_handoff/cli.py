@@ -395,6 +395,11 @@ def _add_board_parser(groups: argparse._SubParsersAction) -> None:
     art_get.add_argument("--output", help="write to a new file (default: raw content on stdout)")
     _add_board_common_args(art_get)
 
+    accept_result = board_groups.add_parser("accept", help="accept the result of a failed attempt")
+    accept_result.add_argument("--attempt", required=True)
+    accept_result.add_argument("--note", default="")
+    _add_board_common_args(accept_result, write=True)
+
     check = board_groups.add_parser("check").add_subparsers(dest="action", required=True)
     rerun = check.add_parser("rerun", help="queue a machine check to run again")
     accept = check.add_parser("accept", help="accept a failed machine check")
@@ -492,6 +497,8 @@ def _run_board(args: argparse.Namespace) -> dict | bytes:
         return board_client.accept_artifact(
             args.url, args.home, args.artifact, args.version, note=args.note, event_id=args.event_id
         )
+    if args.board_group == "accept":
+        return board_client.accept_result(args.url, args.home, args.attempt, note=args.note, event_id=args.event_id)
     if args.board_group == "check":
         return board_client.update_check(
             args.url, args.home, args.attempt, args.index, args.action,

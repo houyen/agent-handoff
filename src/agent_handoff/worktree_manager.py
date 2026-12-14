@@ -317,6 +317,16 @@ class WorktreeManager:
         with self._board.store.transaction() as txn:
             return _save_captured(txn, attempt_id, tree, artifact_id, note)
 
+    def save_for_session_release(self, attempt_id: str) -> bool:
+        """Save the accepted result before closing its terminal, unless the copy needs to stay open."""
+        row = store.get(self._board.store.conn, attempt_id)
+        if row is None or row["state"] == "removed":
+            return True
+        if row["state"] in ("kept", "needs_attention") or _has_left_out_note(row):
+            return False
+        row = self.capture(attempt_id)
+        return row["state"] == "captured" and not _has_left_out_note(row)
+
     def _attention(self, attempt_id: str, note: str) -> dict:
         with self._board.store.transaction() as txn:
             current = store.get(txn, attempt_id)
@@ -458,6 +468,8 @@ class WorktreeManager:
             return False
         conn = self._board.store.conn
         card_done = views.derive_status(conn, view["task_id"], self._board)["status"] == "done"
+        if view["result_accepted"]:
+            return True
         if view["state"] != "succeeded" and row["diff_artifact_id"] is None:
             return card_done or untouched
         return card_done or views.step_is_done(conn, view["task_id"], view["step_id"], self._board)

@@ -397,6 +397,13 @@ def accept_artifact(
     return _post(url, home, "artifact-accept", path, {"note": note}, event_id=event_id)
 
 
+def accept_result(
+    url: str | None, home: Path | str, attempt_id: str, *, note: str = "", event_id: str | None = None,
+) -> dict:
+    path = f"/api/attempts/{quote(attempt_id, safe='')}/accept-result"
+    return _post(url, home, "attempt-accept-result", path, {"note": note}, event_id=event_id)
+
+
 def update_check(
     url: str | None,
     home: Path | str,

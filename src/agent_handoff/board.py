@@ -880,6 +880,32 @@ class Board:
             raise InvalidInput("outcome must be 'succeeded' or 'failed'")
         return self.transition_attempt(attempt_id, outcome, evidence)
 
+    def accept_result(self, attempt_id: str, note: str = "", event_id: str | None = None) -> dict:
+        if not isinstance(note, str):
+            raise InvalidInput("note must be text")
+
+        def operation() -> dict:
+            conn = self.store.conn
+            attempt = intents.attempt_view(conn, attempt_id)
+            if attempt["state"] != "failed":
+                raise InvalidInput("only a failed attempt's result can be accepted")
+            latest = intents.latest_step_attempt(conn, attempt["step_id"])
+            if latest is None or latest["attempt_id"] != attempt_id:
+                raise InvalidInput("only the latest attempt of an existing step can be accepted")
+            accepted = attempt["result_accepted"]
+            if accepted is None:
+                now = utc_now()
+                accepted = {"by": "user", "at": now, "note": note.strip()}
+                conn.execute(
+                    "INSERT INTO settings (key, value, updated_at) VALUES (?, ?, ?)",
+                    (f"result_accepted:{attempt_id}", json.dumps(accepted), now),
+                )
+                intents.release_waiting_for_task(conn, attempt["task_id"])
+                self._touch_task(attempt["task_id"])
+            return {"attempt_id": attempt_id, "accepted": accepted}
+
+        return self.store.run_idempotent(event_id, "attempt.accept_result", operation)
+
     def resend(self, intent_key: str, created_by: str = "user", confirm_unknown: bool = False, event_id: str | None = None) -> dict:
         def operation() -> dict:
             return intents.resend(self.store.conn, intent_key, created_by, confirm_unknown=confirm_unknown)
@@ -1382,6 +1408,20 @@ class Board:
                 " ON CONFLICT (key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
                 (f"session:{attempt_id}", mark, utc_now()),
             )
+            if mark == "released":
+                conn.execute("DELETE FROM settings WHERE key = ?", (f"session_retry:{attempt_id}",))
+
+    def session_retry(self, attempt_id: str) -> dict:
+        row = self.store.conn.execute(
+            "SELECT value FROM settings WHERE key = ?", (f"session_retry:{attempt_id}",)
+        ).fetchone()
+        return json.loads(row["value"]) if row else {}
+
+    def set_session_retry(self, attempt_id: str, retry: dict) -> None:
+        self.store.execute_write(
+            "INSERT OR REPLACE INTO settings (key, value, updated_at) VALUES (?, ?, ?)",
+            (f"session_retry:{attempt_id}", json.dumps(retry), utc_now()),
+        )
 
     def check_mark(self, attempt_id: str, index: int) -> dict | None:
         """The result of running one machine criterion of the attempt's step (see acceptance_checks)."""
