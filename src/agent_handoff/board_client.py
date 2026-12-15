@@ -120,6 +120,17 @@ def show_card(url: str | None, home: Path | str, task_id: str) -> dict:
     return _get(url, home, f"/api/tasks/{quote(task_id, safe='')}")
 
 
+def set_card_closure(
+    url: str | None, home: Path | str, task_id: str, action: str, *,
+    note: str | None = None, event_id: str | None = None,
+) -> dict:
+    path = f"/api/tasks/{quote(task_id, safe='')}/{action}"
+    body = {"note": note} if action == "close" else {}
+    # The same card can be closed, reopened, and closed again with the same reason.
+    return _post(url, home, f"card-{action}", path, body,
+                 event_id=uuid4().hex if event_id is None else event_id)
+
+
 def add_step(
     url: str | None,
     home: Path | str,
@@ -418,10 +429,12 @@ def accept_artifact(
 
 
 def accept_result(
-    url: str | None, home: Path | str, attempt_id: str, *, note: str = "", event_id: str | None = None,
+    url: str | None, home: Path | str, attempt_id: str, *, note: str = "", keep_worktree: bool = False,
+    event_id: str | None = None,
 ) -> dict:
     path = f"/api/attempts/{quote(attempt_id, safe='')}/accept-result"
-    return _post(url, home, "attempt-accept-result", path, {"note": note}, event_id=event_id)
+    body = {"note": note, "keep_worktree": keep_worktree}
+    return _post(url, home, "attempt-accept-result", path, body, event_id=event_id)
 
 
 def update_check(

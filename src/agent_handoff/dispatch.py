@@ -21,7 +21,7 @@ from typing import Callable, Mapping
 from .acceptance_checks import run_check
 from .agent_quota import CodexQuotaReader
 from .attempts import ACTIVE_STATES, TERMINAL_STATES, InvalidTransition
-from .intents import AlreadyReplied, NotStalled, NotSupervised, SessionReleased, check_working_copy
+from .intents import AlreadyReplied, NotStalled, NotSupervised, SessionReleased, check_working_copy, pending_inbox
 from .board import CHECK_DEFAULT_SECONDS, Board
 from .errors import BoardError, EventConflict, InvalidInput, TransportError
 from .quota_hold import QuotaReading
@@ -628,6 +628,32 @@ class Dispatcher:
         return (self.worktrees.sweep(ready=self._worktree_ready, stopping=self.stopping)
                 if self.worktrees is not None else [])
 
+    def settle_accepted_result(self, attempt_id: str) -> str:
+        """Try this attempt's normal cleanup paths now. The periodic pass retries any host hold."""
+        view = self.board.get_attempt(attempt_id)
+        session = view["session"]
+        if (session and not session["released"] and not session["reusable"]
+                and not self.board.keep_open_requested(attempt_id)):
+            mark = self.board.session_mark(attempt_id)
+            transport = self.transports.get(view["target"]["adapter"])
+            if self._uses_done_card_cleanup(view, mark):
+                if self.worktrees is None or self.worktrees.save_for_session_release(attempt_id):
+                    cleanup = SessionCleanup(self.board, self.transports, self._clock, self.stopping)
+                    cleanup.reconcile(view, mark, apply=True, automatic=True)
+            elif hasattr(transport, "release"):
+                self._release_automatically(view, transport, _latest_ref(view))
+
+        if self.worktrees is not None:
+            self.worktrees.sweep(ready=self._worktree_ready, stopping=self.stopping, attempt_id=attempt_id)
+        copy = self.board.get_attempt(attempt_id)["worktree"]
+        if copy is None:
+            return "none"
+        if copy["state"] == "removed":
+            return "removed"
+        if copy["state"] == "kept" or self.board.keep_open_requested(attempt_id):
+            return "kept"
+        return "pending"
+
     def _worktree_ready(self, view: dict) -> bool:
         session = view["session"]
         transport = self.transports.get(view["target"]["adapter"])
@@ -807,6 +833,9 @@ class Dispatcher:
             if self.board.keep_open_requested(attempt_id):
                 return False
             if fresh["result_accepted"]:
+                if any(message.get("type") == "question"
+                       for message in pending_inbox(self.board.store.conn, attempt_id)):
+                    return False
                 copy = fresh["worktree"]
                 return copy is None or copy["state"] in ("captured", "removed")
             if self.board.session_mark(attempt_id) == "kept_open":

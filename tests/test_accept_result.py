@@ -211,6 +211,75 @@ class AcceptedSessionTest(ServiceCase):
                     self.assertIn("left out of the diff", row["note"])
                     self.assertTrue((Path(copy["path"]) / "oversize.dat").is_file())
 
+    def test_accept_settles_a_retained_copy_now_and_cli_can_keep_it(self):
+        self.orca.workspaces = self.tmp / "workspaces"
+        self.orca.workspaces.mkdir()
+        (self.home / board_signin.FILE_NAME).write_text(json.dumps({board_signin.KEY: self.token}))
+
+        def dispatcher(board):
+            manager = WorktreeManager(board, OrcaCli(binary="/fake/orca", runner=self.orca), "accept")
+            return Dispatcher(board, {"orca-orchestration": self.worker}, worktrees=manager)
+
+        self.service._dispatcher_factory = dispatcher
+        for keep in (False, True):
+            with self.subTest(keep=keep):
+                task, attempt = self.delegated_attempt("implementer")
+                dispatch_id = list(self.orca.dispatches)[-1]
+                copy = dispatcher(self.seed).worktrees.prepare(attempt, str(self.repo_a))
+                (Path(copy["path"]) / "output.txt").write_text("Result to preserve\n")
+                self.orca.set_state(dispatch_id, "failed")
+                self.orca.set_activity(dispatch_id, "idle")
+                self.seed.complete_attempt(attempt, "failed", {})
+                self.seed.set_session_mark(attempt, "kept_open")
+                self.seed.set_session_retry(attempt, {
+                    "at": (datetime.now(timezone.utc) + timedelta(minutes=10)).isoformat(), "delay": 600,
+                })
+
+                done = subprocess.run(
+                    [sys.executable, "-m", "agent_handoff", "--home", str(self.home), "board", "accept",
+                     "--url", self.service.origin, "--attempt", attempt, *(["--keep-worktree"] if keep else [])],
+                    capture_output=True, text=True, env={"PYTHONPATH": str(SRC)}, timeout=30,
+                )
+                self.assertEqual(done.returncode, 0, done.stderr)
+                result = json.loads(done.stdout)["result"]
+                self.assertEqual(result["worktree"], "kept" if keep else "removed")
+                self.assertEqual(Path(copy["path"]).exists(), keep)
+                self.assertEqual(self.session(task)["released"], not keep)
+                self.service.collect_now()
+                self.assertEqual(Path(copy["path"]).exists(), keep)
+                row = self.seed.get_attempt(attempt)["worktree"]
+                artifact = self.seed.open_artifact(row["diff_artifact_id"])
+                self.assertIn(b"+Result to preserve", Path(artifact["path"]).read_bytes())
+
+    def test_accept_leaves_a_working_copy_with_edits_after_capture(self):
+        self.orca.workspaces = self.tmp / "workspaces"
+        self.orca.workspaces.mkdir()
+
+        def dispatcher(board):
+            manager = WorktreeManager(board, OrcaCli(binary="/fake/orca", runner=self.orca), "accept")
+            return Dispatcher(board, {"orca-orchestration": self.worker}, worktrees=manager)
+
+        self.service._dispatcher_factory = dispatcher
+        task, attempt = self.delegated_attempt("implementer")
+        dispatch_id = next(iter(self.orca.dispatches))
+        manager = dispatcher(self.seed).worktrees
+        copy = manager.prepare(attempt, str(self.repo_a))
+        output = Path(copy["path"]) / "output.txt"
+        output.write_text("Saved result\n")
+        self.orca.set_state(dispatch_id, "failed")
+        self.orca.set_activity(dispatch_id, "idle")
+        self.seed.complete_attempt(attempt, "failed", {})
+        self.seed.set_session_mark(attempt, "kept_open")
+        saved = manager.capture(attempt)["diff_artifact_id"]
+        output.write_text("Edits after capture\n")
+
+        result = self.result("POST", accept_path(attempt), {"event_id": "accept-dirty"})
+        self.assertEqual(result["worktree"], "pending")
+        self.assertFalse(self.session(task)["released"])
+        self.assertEqual(output.read_text(), "Edits after capture\n")
+        artifact = self.seed.open_artifact(saved)
+        self.assertIn(b"+Saved result", Path(artifact["path"]).read_bytes())
+
     def test_release_errors_back_off_until_host_confirms_process_exit(self):
         task, attempt = self.delegated_attempt("implementer")
         dispatch_id = next(iter(self.orca.dispatches))

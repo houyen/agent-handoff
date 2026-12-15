@@ -54,6 +54,25 @@ assert.equal(byClass(status, 'status-badge'), true);
 """)
 
 
+    def test_closed_card_renders_its_note_and_done_status(self):
+        self.run_node(r"""
+const currentId = null;
+const renderDecision = () => null;
+const renderComments = () => null;
+$('detail-content').contains = () => false;
+document.activeElement = $('detail-close');
+const task = { task_id: 'T-8', title: 'Closed elsewhere', status: 'done',
+  closure: { note: 'Completed in production' }, steps_total: 0, steps_done: 0 };
+const card = cardButton(task, 'done', Date.now());
+assert.match(card.textContent, /Completed in production/);
+assert.equal(card.draggable, false);
+renderDetail({ task, steps: [], artifacts: [], comments: [] }, {}, '');
+assert.match($('detail-content').textContent, /Closed: Completed in production/);
+assert.doesNotMatch($('detail-content').textContent, /Add a step to start/);
+assert.match($('detail-meta').textContent, /Done/);
+""")
+
+
 class CardNumbersSourceTest(unittest.TestCase):
     def test_attempt_history_includes_the_attempt_id(self):
         source = APP_JS.read_text(encoding="utf-8")

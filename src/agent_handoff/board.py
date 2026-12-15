@@ -10,7 +10,7 @@ import secrets
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-from . import apply_diff, intents, repos, views
+from . import apply_diff, attempt_worktrees, intents, repos, views
 from .agents import AgentRegistry
 from .roles import RoleBriefs
 from .attempts import ACTIVE_STATES, InvalidTransition
@@ -136,6 +136,7 @@ class Board:
         def operation() -> dict:
             conn = self.store.conn
             self._require_task(task_id)
+            intents.require_open_task(conn, task_id)
             position = conn.execute(
                 "SELECT COALESCE(MAX(position), 0) + 1 FROM steps WHERE task_id = ?", (task_id,)
             ).fetchone()[0]
@@ -169,6 +170,65 @@ class Board:
             return {"task_id": task_id, "title": title.strip()}
 
         return self.store.run_idempotent(event_id, "task.rename", operation)
+
+    def close_task(self, task_id: str, note: str, event_id: str | None = None) -> dict:
+        if not isinstance(note, str) or not note.strip():
+            raise InvalidInput("closing a card requires a note")
+
+        def operation() -> dict:
+            self._require_task(task_id)
+            conn = self.store.conn
+            closure = intents.task_closure(conn, task_id)
+            if closure is not None:
+                return {"task_id": task_id, "closure": closure}
+            attempts = conn.execute(
+                "SELECT a.attempt_id, a.state FROM attempts a JOIN dispatch_intents i ON a.intent_key = i.intent_key"
+                " WHERE i.task_id = ?", (task_id,),
+            ).fetchall()
+            if any(message.get("type") == "question" for attempt in attempts
+                   for message in intents.pending_inbox(conn, attempt["attempt_id"])):
+                raise InvalidInput("the card has an open question: answer it first")
+            if any(attempt["state"] in ACTIVE_STATES for attempt in attempts):
+                raise InvalidInput("the card has an attempt in progress: finish or cancel it first")
+            now = utc_now()
+            voided = [step["step_id"] for step in conn.execute(
+                "SELECT step_id FROM steps WHERE task_id = ? AND voided_at IS NULL"
+                " AND NOT EXISTS (SELECT 1 FROM dispatch_intents i JOIN attempts a ON a.intent_key = i.intent_key"
+                " JOIN attempt_events e ON e.attempt_id = a.attempt_id WHERE i.step_id = steps.step_id"
+                " AND e.to_state IN ('accepted', 'running', 'unknown_sent'))"
+                " AND NOT EXISTS (SELECT 1 FROM settings WHERE key = 'step_done:' || steps.step_id)"
+                " ORDER BY position", (task_id,),
+            )]
+            conn.executemany(
+                "UPDATE steps SET voided_at = ?, void_reason = ? WHERE step_id = ?",
+                [(now, note.strip(), step_id) for step_id in voided],
+            )
+            closure = {"at": now, "note": note.strip(), "voided_steps": voided}
+            conn.execute(
+                "INSERT INTO settings (key, value, updated_at) VALUES (?, ?, ?)",
+                (f"task_closed:{task_id}", json.dumps(closure), now),
+            )
+            self._touch_task(task_id)
+            return {"task_id": task_id, "closure": closure}
+
+        return self.store.run_idempotent(event_id, "task.close", operation)
+
+    def reopen_task(self, task_id: str, event_id: str | None = None) -> dict:
+        def operation() -> dict:
+            self._require_task(task_id)
+            conn = self.store.conn
+            closure = intents.task_closure(conn, task_id)
+            if closure is not None:
+                conn.executemany(
+                    "UPDATE steps SET voided_at = NULL, void_reason = NULL WHERE task_id = ? AND step_id = ?",
+                    [(task_id, step_id) for step_id in closure["voided_steps"]],
+                )
+                conn.execute("DELETE FROM settings WHERE key = ?", (f"task_closed:{task_id}",))
+                intents.release_waiting_for_task(conn, task_id)
+                self._touch_task(task_id)
+            return {"task_id": task_id, "closure": None}
+
+        return self.store.run_idempotent(event_id, "task.reopen", operation)
 
     def _usage(self, event: str, task_id: str, *, step_id: str | None = None, attempt_id: str | None = None,
                outcome: str | None = None, detail: dict | None = None, duration_ms: int | None = None) -> None:
@@ -691,6 +751,7 @@ class Board:
 
         def operation() -> dict:
             self._require_task(task_id)
+            intents.require_open_task(self.store.conn, task_id)
             self._require_user_step(task_id, step_id)
             existing = self.step_done(step_id)
             if existing is not None:
@@ -901,9 +962,12 @@ class Board:
             raise InvalidInput("outcome must be 'succeeded' or 'failed'")
         return self.transition_attempt(attempt_id, outcome, evidence)
 
-    def accept_result(self, attempt_id: str, note: str = "", event_id: str | None = None) -> dict:
+    def accept_result(self, attempt_id: str, note: str = "", event_id: str | None = None, *,
+                      keep_worktree: bool = False) -> dict:
         if not isinstance(note, str):
             raise InvalidInput("note must be text")
+        if not isinstance(keep_worktree, bool):
+            raise InvalidInput("keep_worktree must be a boolean")
 
         def operation() -> dict:
             conn = self.store.conn
@@ -921,9 +985,17 @@ class Board:
                     "INSERT INTO settings (key, value, updated_at) VALUES (?, ?, ?)",
                     (f"result_accepted:{attempt_id}", json.dumps(accepted), now),
                 )
+                conn.execute("DELETE FROM settings WHERE key = ?", (f"session_retry:{attempt_id}",))
                 intents.release_waiting_for_task(conn, attempt["task_id"])
                 self._touch_task(attempt["task_id"])
-            return {"attempt_id": attempt_id, "accepted": accepted}
+            copy = attempt_worktrees.get(conn, attempt_id)
+            if keep_worktree and copy is not None and copy["state"] != "removed":
+                conn.execute(
+                    "INSERT OR IGNORE INTO settings (key, value, updated_at) VALUES (?, '1', ?)",
+                    (f"keepopen:{attempt_id}", utc_now()),
+                )
+            unblocked = intents.lift_accepted_failure_block(conn, self.agent_registry, attempt)
+            return {"attempt_id": attempt_id, "accepted": accepted, "profile_unblocked": unblocked}
 
         return self.store.run_idempotent(event_id, "attempt.accept_result", operation)
 

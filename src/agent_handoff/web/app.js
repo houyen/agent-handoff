@@ -590,12 +590,13 @@ function cardButton(card, column, nowMs) {
       states.length ? h('span', { className: 'step-bar', role: 'img', 'aria-label': `Steps: ${states.join(', ')}` },
         states.map((state) => h('span', { className: `step-segment tone-${state}` }))) : null,
       h('span', { className: 'step-count', text: `${card.steps_done}/${card.steps_total} steps` })),
+    card.closure ? h('span', { className: 'note', text: card.closure.note }) : null,
     h('span', { className: 'card-status' }, statusLabel(status),
       reasons.length > 1 ? h('span', { className: 'badge more-reasons' },
         h('span', { 'aria-hidden': 'true', text: `+${reasons.length - 1}` }),
         h('span', { className: 'sr-only', text: `${reasons.length - 1} more ${reasons.length === 2 ? 'reason' : 'reasons'}` })) : null));
   button.dataset.taskId = card.task_id;
-  button.draggable = true;
+  button.draggable = !card.closure;
   return button;
 }
 // Open drawer refresh
@@ -619,7 +620,7 @@ async function refreshOpenDetail(card) {
   const drawer = drawerRefresh;
   if (!drawer || drawer.id !== currentId) return;
   if (card) {
-    const fingerprint = JSON.stringify([card.status, card.reasons, card.step_states, card.active_label, card.revision, card.updated_at, card.held]);
+    const fingerprint = JSON.stringify([card.status, card.reasons, card.step_states, card.active_label, card.revision, card.updated_at, card.held, card.closure]);
     if (drawer.fingerprint !== null && drawer.fingerprint !== fingerprint) drawer.due = true;
     drawer.fingerprint = fingerprint;
   }
@@ -763,7 +764,9 @@ function renderDetail(data, targetData, banner, activeSteps = liveSteps(data), r
   };
   const progress = activeSteps.map(stepProgress);
   const nextActionInfo = nextAction(data, progress);
-  const next = !verdicts.length || otherReasons.length ? renderNextAction(nextActionInfo, activeSteps, chooseStep) : null;
+  const next = !task.closure && (!verdicts.length || otherReasons.length)
+    ? renderNextAction(nextActionInfo, activeSteps, chooseStep) : null;
+  const closure = task.closure ? h('p', { className: 'note', text: `Closed: ${task.closure.note}` }) : null;
   const review = verdicts.length ? renderReviewBlock(verdicts, activeSteps, chooseStep, reviewState) : null;
   const nextCard = !review && reviewState.next;
   const nextReview = nextCard ? h('button', { id: 'next-review-card', type: 'button', className: 'secondary',
@@ -778,13 +781,13 @@ function renderDetail(data, targetData, banner, activeSteps = liveSteps(data), r
       const item = progressById.get(step.step_id);
       if (!item) return renderStep(step);
       const { attempt, done } = item;
-      const label = renderStepSendLabel(step, due);
+      const label = task.closure ? null : renderStepSendLabel(step, due);
       const fold = done && attempt?.state === 'succeeded' && !attempt.messages?.length
         && !attempt.stalled && attempt.primary_action !== 'reconcile';
       return renderStep(step, label ? () => chooseStep(step.step_id) : null, label,
         resultsByStep.get(step.step_id), fold ? openSteps : null, data, drawer?.replies);
     })) : h('p', { className: 'empty', text: 'No steps yet' }),
-    drawerDisclosure(drawer?.folds, 'add-step', 'Add step', renderAddStep(task.task_id, data.checks, drawer?.addStep),
+    task.closure ? null : drawerDisclosure(drawer?.folds, 'add-step', 'Add step', renderAddStep(task.task_id, data.checks, drawer?.addStep),
       () => !activeSteps.length || drawer?.addStep.hasDraft?.()));
   const historyGroups = steps.filter((step) => step.intent?.attempts?.length).map((step) =>
     h('div', { className: 'history-group' }, h('h4', { text: step.title }),
@@ -799,19 +802,21 @@ function renderDetail(data, targetData, banner, activeSteps = liveSteps(data), r
     () => Boolean(drawer?.comment.input?.value));
   const cardOptions = drawerDisclosure(drawer?.folds, 'card-options', 'Card options', renderRename(task, drawer?.rename),
     () => Boolean(drawer?.rename.input));
-  const decisionFold = drawerDisclosure(drawer?.folds, 'decision-fold', 'Decision', decision, hasDecisionDraft);
+  const decisionFold = task.closure ? null
+    : drawerDisclosure(drawer?.folds, 'decision-fold', 'Decision', decision, hasDecisionDraft);
   const restoreFocus = panel.contains(active);
   panel.replaceChildren(...[review, nextReview, next, banner ? h('p', { className: 'alert', role: 'alert', text: banner }) : null,
-    attention, stepSection, decisionFold, artifactSection, comment, cardOptions, history].filter(Boolean));
+    closure, attention, stepSection, decisionFold, artifactSection, comment, cardOptions, history].filter(Boolean));
   const decisionJump = $('decision-jump');
-  decisionJump.hidden = false;
+  decisionJump.hidden = Boolean(task.closure);
   const moveAction = drawer?.moveAction;
-  if (drawer) mountCardMove(data, { nextActionInfo, progress, chooseStep, cardOptions }, drawer);
+  if (drawer && !task.closure) mountCardMove(data, { nextActionInfo, progress, chooseStep, cardOptions }, drawer);
   if (!moveAction && (restoreFocus || (active === document.body && $('detail').open))) {
     const replacement = active.id && $(active.id);
     if (replacement && !replacement.disabled && !replacement.hidden) replacement.focus({ preventScroll: true });
     else if (active.id?.startsWith('move-card')) $('card-options-summary').focus({ preventScroll: true });
     else if (nextReview) nextReview.focus();
+    else if (task.closure) $('card-options-summary').focus({ preventScroll: true });
     else decisionJump.focus({ preventScroll: true });
   }
 }
@@ -1096,7 +1101,7 @@ function renderStep(step, chooseStep, sendLabel, results = [], openSteps = null,
     if (latest.session) children.push(renderSession(latest));
     if (latest.worktree) children.push(renderWorktree(latest));
   }
-  const resendButton = latest?.can_resend
+  const resendButton = latest?.can_resend && !cardData?.task?.closure
     ? h('button', { type: 'button', text: 'Send again', onclick: () => resend(step.intent.intent_key, false, resendButton) })
     : null;
   const accept = latest?.can_accept_result ? acceptResultControls(latest.attempt_id, step.step_id) : null;

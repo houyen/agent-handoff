@@ -378,8 +378,13 @@ class WorktreeManager:
             return True
         if row["state"] in ("kept", "needs_attention") or _has_left_out_note(row):
             return False
-        row = self.capture(attempt_id)
-        return row["state"] == "captured" and not _has_left_out_note(row)
+        if row["state"] == "created":
+            row = self.capture(attempt_id)
+        try:
+            return (row["state"] == "captured" and not _has_left_out_note(row)
+                    and snapshot_tree(row["path"]) == row["tree_sha"])
+        except GitError:
+            return False
 
     def _attention(self, attempt_id: str, note: str) -> dict:
         with self._board.store.transaction() as txn:
@@ -482,14 +487,18 @@ class WorktreeManager:
     # ---- the periodic pass --------------------------------------------------------------------
 
     def sweep(self, ready: Callable[[dict], bool] | None = None, *,
-              stopping: Callable[[], bool] = lambda: False) -> list[dict]:
+              stopping: Callable[[], bool] = lambda: False, attempt_id: str | None = None) -> list[dict]:
         """Save changes of finished attempts and remove worktrees that are safe to remove. Returns what it removed.
 
         `ready(attempt_view)` lets the caller hold removal back (changes are still saved); it is how the dispatcher
         waits for the host to show the worker quiet before its terminal is closed."""
         conn = self._board.store.conn
         removed: list[dict] = []
-        for row in store.list_by_state(conn, ("created", "captured")):
+        states = ("created", "captured")
+        rows = store.list_by_state(conn, states) if attempt_id is None else [store.get(conn, attempt_id)]
+        for row in rows:
+            if row is None or row["state"] not in states:
+                continue
             if stopping():
                 break
             attempt_id = row["attempt_id"]
@@ -521,9 +530,9 @@ class WorktreeManager:
         if row["state"] != "captured" or _has_left_out_note(row) or self._board.keep_open_requested(view["attempt_id"]):
             return False
         conn = self._board.store.conn
-        card_done = views.derive_status(conn, view["task_id"], self._board)["status"] == "done"
         if view["result_accepted"]:
             return True
+        card_done = views.derive_status(conn, view["task_id"], self._board)["status"] == "done"
         if view["state"] != "succeeded" and row["diff_artifact_id"] is None:
             return card_done or untouched
         return card_done or views.step_is_done(conn, view["task_id"], view["step_id"], self._board)

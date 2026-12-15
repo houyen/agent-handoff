@@ -142,6 +142,7 @@ def create_intent(
     step = conn.execute("SELECT task_id FROM steps WHERE step_id = ?", (step_id,)).fetchone()
     if step is None or step["task_id"] != task_id:
         raise NotFound(f"step {step_id} does not belong to task {task_id}")
+    require_open_task(conn, task_id)
     if decision_revision is not None:
         known = conn.execute(
             "SELECT 1 FROM decisions WHERE task_id = ? AND revision = ?", (task_id, decision_revision)
@@ -205,6 +206,16 @@ def latest_step_attempt(conn: sqlite3.Connection, step_id: str) -> sqlite3.Row |
     ).fetchone()
 
 
+def task_closure(conn: sqlite3.Connection, task_id: str) -> dict | None:
+    saved = _setting(conn, f"task_closed:{task_id}")
+    return json.loads(saved) if saved else None
+
+
+def require_open_task(conn: sqlite3.Connection, task_id: str) -> None:
+    if task_closure(conn, task_id):
+        raise InvalidInput(f"card {task_id} is closed: reopen it first")
+
+
 def result_acceptance(conn: sqlite3.Connection, attempt_id: str) -> dict | None:
     saved = _setting(conn, f"result_accepted:{attempt_id}")
     return json.loads(saved) if saved else None
@@ -213,7 +224,7 @@ def result_acceptance(conn: sqlite3.Connection, attempt_id: str) -> dict | None:
 def try_release(conn: sqlite3.Connection, intent_key: str) -> bool:
     """Release a waiting intent when its inputs exist and its producer has a usable result. Enqueues one attempt."""
     intent = conn.execute("SELECT * FROM dispatch_intents WHERE intent_key = ?", (intent_key,)).fetchone()
-    if intent is None or intent["status"] != "waiting":
+    if intent is None or intent["status"] != "waiting" or task_closure(conn, intent["task_id"]):
         return False
     bundle = json.loads(intent["input_json"])
 
@@ -411,6 +422,23 @@ def _accepted_profile_pause(conn: sqlite3.Connection, profile: AgentProfile) -> 
             and ack is not None and result_acceptance(conn, ack) is not None)
 
 
+def lift_accepted_failure_block(conn: sqlite3.Connection, registry: AgentRegistry, attempt: dict) -> str | None:
+    target = attempt["target"]
+    if target["adapter"] != "orca-orchestration":
+        return None
+    name = target["session_ref"].partition("@")[0]
+    if _setting(conn, f"hold_ack:{name}") != attempt["attempt_id"]:
+        return None
+    try:
+        profile = registry.get(name)
+        if profile.blocks.get("*", {}).get("cause") == "failed":
+            registry.clear_blocked(name, model="*", cause="failed")
+            return name
+    except NotFound:
+        pass  # The profile may have been removed.
+    return None
+
+
 def quota_read_needed(conn: sqlite3.Connection, registry: AgentRegistry, now: datetime) -> bool:
     profiles = {profile.name: profile for profile in registry.list() if profile.hold_for_quota}
     seen = set()
@@ -512,6 +540,7 @@ def resend(conn: sqlite3.Connection, intent_key: str, created_by: str, confirm_u
     intent = conn.execute("SELECT * FROM dispatch_intents WHERE intent_key = ?", (intent_key,)).fetchone()
     if intent is None:
         raise NotFound(f"intent {intent_key} not found")
+    require_open_task(conn, intent["task_id"])
     if intent["status"] in ("stale", "cancelled", "waiting"):
         raise IntentNotResendable(f"intent is {intent['status']}; create a new intent from the current inputs")
     latest = latest_intent_attempt(conn, intent_key)
@@ -710,10 +739,14 @@ def inbox_info(conn: sqlite3.Connection, attempt_id: str, attempt_state: str) ->
     """Pending agent questions and escalations for this attempt. Empty once the attempt finishes."""
     if attempt_state not in ACTIVE_STATES:
         return []
-    row = conn.execute("SELECT value FROM settings WHERE key = ?", (f"inbox:{attempt_id}",)).fetchone()
-    if row is None:
+    return pending_inbox(conn, attempt_id)
+
+
+def pending_inbox(conn: sqlite3.Connection, attempt_id: str) -> list[dict]:
+    saved = _setting(conn, f"inbox:{attempt_id}")
+    if not saved:
         return []
-    state = json.loads(row["value"])
+    state = json.loads(saved)
     replied = set(state.get("replied_ids") or [])
     return [
         msg for msg in (state.get("messages") or [])

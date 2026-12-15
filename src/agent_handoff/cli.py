@@ -285,6 +285,13 @@ def _add_board_parser(groups: argparse._SubParsersAction) -> None:
     card_show = card.add_parser("show", help="show a card detail view")
     card_show.add_argument("--task", required=True)
     _add_board_common_args(card_show)
+    card_close = card.add_parser("close", help="close a card with a reason")
+    card_close.add_argument("--task", required=True)
+    card_close.add_argument("--note", required=True)
+    _add_board_common_args(card_close, write=True)
+    card_reopen = card.add_parser("reopen", help="undo an explicit card closure")
+    card_reopen.add_argument("--task", required=True)
+    _add_board_common_args(card_reopen, write=True)
 
     step = board_groups.add_parser("step").add_subparsers(dest="action", required=True)
     step_add = step.add_parser(
@@ -411,6 +418,7 @@ def _add_board_parser(groups: argparse._SubParsersAction) -> None:
     accept_result = board_groups.add_parser("accept", help="accept the result of a failed attempt")
     accept_result.add_argument("--attempt", required=True)
     accept_result.add_argument("--note", default="")
+    accept_result.add_argument("--keep-worktree", action="store_true", help="keep the attempt's working copy open")
     _add_board_common_args(accept_result, write=True)
 
     check = board_groups.add_parser("check").add_subparsers(dest="action", required=True)
@@ -460,6 +468,10 @@ def _run_board(args: argparse.Namespace) -> dict | bytes:
                                             open_workspace=not args.no_workspace)
         if args.action == "rename":
             return board_client.rename_card(args.url, args.home, args.task, args.title, event_id=args.event_id)
+        if args.action in ("close", "reopen"):
+            return board_client.set_card_closure(
+                args.url, args.home, args.task, args.action, note=getattr(args, "note", None), event_id=args.event_id,
+            )
         return board_client.show_card(args.url, args.home, args.task)
     if args.board_group == "step":
         if args.action == "add":
@@ -517,7 +529,9 @@ def _run_board(args: argparse.Namespace) -> dict | bytes:
             args.url, args.home, args.artifact, args.version, note=args.note, event_id=args.event_id
         )
     if args.board_group == "accept":
-        return board_client.accept_result(args.url, args.home, args.attempt, note=args.note, event_id=args.event_id)
+        return board_client.accept_result(
+            args.url, args.home, args.attempt, note=args.note, keep_worktree=args.keep_worktree, event_id=args.event_id,
+        )
     if args.board_group == "check":
         return board_client.update_check(
             args.url, args.home, args.attempt, args.index, args.action,

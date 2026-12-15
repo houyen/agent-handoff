@@ -362,6 +362,8 @@ class AgentHandoffService:
             ("POST", r"^/api/tasks/([^/]+)/steps/([^/]+)/remove$", self._post_step_remove),
             ("POST", r"^/api/tasks/([^/]+)/steps/([^/]+)/move$", self._post_step_move),
             ("POST", r"^/api/tasks/([^/]+)/rename$", self._post_task_rename),
+            ("POST", r"^/api/tasks/([^/]+)/close$", self._post_task_close),
+            ("POST", r"^/api/tasks/([^/]+)/reopen$", self._post_task_reopen),
             ("GET", r"^/api/artifacts/([^/]+)/versions/(\d+)/preview$", self._get_preview),
             ("GET", r"^/api/artifacts/([^/]+)/versions/(\d+|latest)/content$", self._get_content),
             ("POST", r"^/api/artifacts/([^/]+)/versions/(\d+)/apply$", self._post_artifact_apply),
@@ -680,6 +682,19 @@ class AgentHandoffService:
             self.board.rename_task(task_id, title, event_id=event_id)
             return {"task_id": task_id, "title": title, "task_revision": self.board.get_task(task_id)["revision"]}
 
+    def _post_task_close(self, who, _query, body, task_id):
+        who.require_user()
+        with self.lock:
+            return self.board.close_task(task_id, body.get("note"), event_id=body.get("event_id"))
+
+    def _post_task_reopen(self, who, _query, body, task_id):
+        who.require_user()
+        with self.lock:
+            result = self.board.reopen_task(task_id, event_id=body.get("event_id"))
+        if self.auto_dispatch:
+            self._dispatch_after_response()
+        return result
+
     def _post_step_done(self, who, _query, body, task_id, step_id):
         who.require_user()
         event_id = _require_event_id(body)
@@ -922,8 +937,14 @@ class AgentHandoffService:
     def _post_accept_result(self, who, _query, body, attempt_id):
         who.require_user()
         event_id = _require_event_id(body)
-        with self.lock:
-            result = self.board.accept_result(attempt_id, note=body.get("note", ""), event_id=event_id)
+        with self._host_action_board() as board:
+            result = board.accept_result(
+                attempt_id, note=body.get("note", ""), event_id=event_id,
+                keep_worktree=body.get("keep_worktree", False),
+            )
+            if self._dispatcher_factory is not None:
+                dispatcher = self._new_dispatcher(board)
+                result["worktree"] = dispatcher.settle_accepted_result(result["attempt_id"])
         if self.auto_dispatch:
             self._dispatch_after_response()
         return result

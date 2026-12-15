@@ -263,13 +263,17 @@ def derive_status(conn: sqlite3.Connection, task_id: str, board: Board | None = 
         if latest["intent_status"] in ("stale", "blocked") and state not in ACTIVE and state != "succeeded":
             reasons.append(f"step {position}: input is {latest['intent_status']}")
 
+    closure = intents.task_closure(conn, task_id)
     verdict_reviews = {}
-    if board is not None:
+    if board is not None and closure is None:
         reasons += _unhealthy_artifacts(board, conn, task_id)
         verdict_reviews = _verdict_reasons(board, conn, task_id)
         reasons += [reason for reason, _ in verdict_reviews.values()]
 
-    if reasons:
+    if closure is not None:
+        status = "done"
+        reasons = []
+    elif reasons:
         status = "needs_user"
     elif active_label is not None:
         status = "in_progress"
@@ -279,6 +283,7 @@ def derive_status(conn: sqlite3.Connection, task_id: str, board: Board | None = 
         status = "ready"
     return {
         "status": status,
+        "closure": closure,
         "reasons": reasons,
         "verdict_reviews": verdict_reviews,
         "steps_total": len(steps),
@@ -335,6 +340,7 @@ def board_overview(
                 "repo_id": task["repo_id"],
                 "repo_name": names.get(task["repo_id"], ""),
                 "status": derived["status"],
+                "closure": derived["closure"],
                 "reasons": derived["reasons"],
                 "revision": task["revision"],
                 "updated_at": task["updated_at"],
@@ -464,6 +470,7 @@ def card_detail(board: Board, task_id: str) -> dict:
             "repo_id": task["repo_id"],
             "repo_name": repo["display_name"] if repo else "",
             "status": derived["status"],
+            "closure": derived["closure"],
             "reasons": derived["reasons"],
             "revision": task["revision"],
         },

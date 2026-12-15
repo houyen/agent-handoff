@@ -389,3 +389,21 @@ class QuotaHoldTest(ServiceCase):
         self.assertEqual(self.held(third)["reason"], "previous_failed")
         self.result("POST", f"/api/attempts/{first}/accept-result", {"event_id": "accept-first"})
         self.assertEqual(self.run_dispatch(), [third])
+
+    def test_accept_clears_only_the_failure_that_owns_the_current_block(self):
+        self.profile(max_active=2)
+        first, second = self.queue("codex-main", "codex-main")
+        self.assertEqual(self.run_dispatch(), [first, second])
+        self.seed.complete_attempt(first, "failed", {})
+        self.assertEqual(self.run_dispatch(), [])
+        self.seed.complete_attempt(second, "failed", {})
+        self.assertEqual(self.run_dispatch(), [])
+        self.registry.block("codex-main", "quota", model="other-model")
+
+        older = self.result("POST", f"/api/attempts/{first}/accept-result", {"event_id": "accept-first"})
+        self.assertIsNone(older["profile_unblocked"])
+        self.assertEqual(self.registry.get("codex-main").blocks["*"]["cause"], "failed")
+
+        newer = self.result("POST", f"/api/attempts/{second}/accept-result", {"event_id": "accept-second"})
+        self.assertEqual(newer["profile_unblocked"], "codex-main")
+        self.assertEqual(set(self.registry.get("codex-main").blocks), {"other-model"})

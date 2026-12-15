@@ -6,7 +6,7 @@ from pathlib import Path
 from . import attempt_worktrees, views
 from .attempts import TERMINAL_STATES
 from .errors import TransportError
-from .intents import latest_host_ref
+from .intents import latest_host_ref, pending_inbox
 from .worktree_git import GitError, has_uncommitted_changes, snapshot_tree
 from .worktree_manager import _has_left_out_note
 
@@ -34,7 +34,7 @@ class SessionCleanup:
             if self.stopping():
                 break
             view = self.board.get_attempt(row["attempt_id"])
-            sessions.append(self._inspect(view, row["mark"], apply, automatic))
+            sessions.append(self.reconcile(view, row["mark"], apply, automatic))
         next_after = rows[len(sessions) - 1]["seq"] if sessions and len(rows) > len(sessions) else None
         return {"sessions": sessions, "next_after": next_after}
 
@@ -42,10 +42,7 @@ class SessionCleanup:
         attempt = view["attempt_id"]
         if self.board.keep_open_requested(attempt):
             return "user keep-open"
-        inbox = self.board.inbox_state(attempt) or {}
-        replied = set(inbox.get("replied_ids", ()))
-        if any(m.get("type") == "question" and m.get("message_id") not in replied
-               for m in inbox.get("messages", ())):
+        if any(m.get("type") == "question" for m in pending_inbox(self.board.store.conn, attempt)):
             return "open question"
         if view["state"] not in TERMINAL_STATES:
             return "unfinished attempt"
@@ -83,7 +80,7 @@ class SessionCleanup:
             "release_tried": release_tried or retry.get("release_tried", False),
         })
 
-    def _inspect(self, view, mark, apply, automatic):
+    def reconcile(self, view, mark, apply, automatic):
         attempt = view["attempt_id"]
         row = {"task_id": view["task_id"], "attempt_id": attempt, "mark": mark, "host": "unchecked",
                "presence": "unconfirmed", "action": "leave", "reason": ""}
