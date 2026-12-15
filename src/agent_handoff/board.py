@@ -790,7 +790,7 @@ class Board:
             self._check_view(task_id, expected_revision, viewed_artifacts)
             if step_id is not None:
                 self._require_user_step(task_id, step_id)
-            result = intents.record_decision(self.store.conn, task_id, text, created_by)
+            result = intents.record_decision(self.store.conn, task_id, text, created_by, step_id=step_id)
             if step_id is not None:
                 now = utc_now()
                 record = {
@@ -872,7 +872,7 @@ class Board:
             self._require_task(task_id)
             self._check_view(task_id, expected_revision, viewed_artifacts)
             conn = self.store.conn
-            decision = intents.record_decision(conn, task_id, decision_text, created_by)
+            decision = intents.record_decision(conn, task_id, decision_text, created_by, step_id=step_id)
             self._touch_task(task_id)
             created = intents.create_intent(
                 conn,
@@ -1034,11 +1034,12 @@ class Board:
     def check_attempt_inputs(self, attempt_id: str) -> dict:
         """Verify, right before sending, that the inputs are still the ones the user decided on."""
         view = intents.attempt_view(self.store.conn, attempt_id)
-        if view["decision_revision"] is not None:
-            latest = intents.latest_decision_revision(self.store.conn, view["task_id"])
-            if latest != view["decision_revision"]:
+        revision = view["decision_revision"]
+        if revision is not None:
+            latest = intents.superseding_decision_revision(self.store.conn, view["task_id"], view["step_id"], revision)
+            if latest is not None:
                 return {"ok": False, "kind": "stale", "code": "stale_input",
-                        "reason": f"decision {view['decision_revision']} was superseded by {latest}"}
+                        "reason": f"decision {revision} was superseded by {latest}"}
         for ref in view["resolved_inputs"]:
             row = self.store.conn.execute(
                 "SELECT sha256 FROM artifact_versions WHERE artifact_id = ? AND version = ?",

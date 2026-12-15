@@ -173,6 +173,104 @@ class TriggerTest(DispatchBase):
 
 
 class StaleAndBlockedInputTest(DispatchBase):
+    def test_sending_another_step_keeps_the_queued_attempt_current(self):
+        second = self.board.add_step(self.task, "review", "implementer")["step_id"]
+        first = self.board.decide_and_dispatch(self.task, self.step, "keep empty", TARGET, event_id="click-1")
+        attempt_id = first["attempt_ids"][0]
+        self.assertEqual(self.board.get_attempt(attempt_id)["state"], "queued")
+
+        other = self.board.decide_and_dispatch(self.task, second, "review cells", TARGET, event_id="click-2")
+
+        self.assertEqual(self.dispatcher.run_once()["state"], "running")
+        self.assertEqual(self.board.get_attempt(attempt_id)["state"], "running")
+        self.assertEqual(self.dispatcher.run_once()["attempt_id"], other["attempt_ids"][0])
+        self.assertEqual(self.fake.delivery_count("claude-1"), 2)
+
+    def test_sending_another_step_keeps_the_claimed_attempt_current(self):
+        second = self.board.add_step(self.task, "review", "implementer")["step_id"]
+        first = self.board.decide_and_dispatch(self.task, self.step, "keep empty", TARGET, event_id="click-1")
+        attempt_id = first["attempt_ids"][0]
+
+        def build_prompt(attempt):
+            self.assertEqual(attempt["attempt_id"], attempt_id)
+            self.assertEqual(self.board.get_attempt(attempt_id)["state"], "claimed")
+            self.board.decide_and_dispatch(self.task, second, "review cells", TARGET, event_id="click-2")
+            return "First step"
+
+        self.dispatcher.prompt_builder = build_prompt
+        ended = self.dispatcher.run_once()
+
+        self.assertEqual(ended["state"], "running")
+        self.assertEqual(self.fake.delivered["claude-1"], ["First step"])
+
+    def test_recording_a_user_step_decision_keeps_another_step_current(self):
+        review = self.board.add_step(self.task, "approve", "user")["step_id"]
+        self.board.decide_and_dispatch(self.task, self.step, "keep empty", TARGET, event_id="click-1")
+        self.board.record_decision(self.task, "approve one cell", step_id=review)
+        self.board.record_decision(self.task, "approve both cells", step_id=review)
+
+        self.assertEqual(self.dispatcher.run_once()["state"], "running")
+
+    def test_a_new_send_for_the_same_step_still_supersedes_its_old_decision(self):
+        other = self.board.add_step(self.task, "review", "implementer")["step_id"]
+        old = self.board.decide_and_dispatch(self.task, self.step, "keep empty", TARGET, event_id="click-1")
+        new = self.board.decide_and_dispatch(self.task, self.step, "fill with zero", TARGET, event_id="click-2")
+        self.board.decide_and_dispatch(self.task, other, "review cells", TARGET, event_id="click-3")
+
+        ended = self.dispatcher.run_once()
+        self.assertEqual(ended["attempt_id"], old["attempt_ids"][0])
+        self.assertEqual(ended["state"], "cancelled")
+        evidence = ended["events"][-1]["evidence"]
+        self.assertEqual(evidence["code"], "stale_input")
+        self.assertEqual(evidence["reason"], "decision 1 was superseded by 2")
+        sent = self.dispatcher.run_once()
+        self.assertEqual(sent["attempt_id"], new["attempt_ids"][0])
+        self.assertEqual(sent["state"], "running")
+
+    def test_existing_dispatch_and_user_step_records_recover_legacy_decision_scope(self):
+        second = self.board.add_step(self.task, "review", "implementer")["step_id"]
+        review = self.board.add_step(self.task, "approve", "user")["step_id"]
+        self.board.decide_and_dispatch(self.task, self.step, "keep empty", TARGET, event_id="click-1")
+        self.board.decide_and_dispatch(self.task, second, "review cells", TARGET, event_id="click-2")
+        self.board.record_decision(self.task, "approve both cells", step_id=review)
+        with self.board.store.transaction() as conn:
+            conn.execute("DELETE FROM settings WHERE key LIKE 'decision_step:%'")
+
+        self.assertEqual(self.dispatcher.run_once()["state"], "running")
+        self.assertEqual(self.dispatcher.run_once()["state"], "running")
+
+    def test_a_legacy_shared_decision_supersedes_another_step_even_if_used_by_an_intent(self):
+        second = self.board.add_step(self.task, "review", "implementer")["step_id"]
+        self.board.decide_and_dispatch(self.task, self.step, "keep empty", TARGET, event_id="click-1")
+        shared = self.board.record_decision(self.task, "fill with zero")
+        self.submit(step_id=second, decision_revision=shared["revision"])
+        with self.board.store.transaction() as conn:
+            conn.execute("DELETE FROM settings WHERE key LIKE 'decision_step:%'")
+
+        ended = self.dispatcher.run_once()
+        self.assertEqual(ended["state"], "cancelled")
+        self.assertEqual(ended["events"][-1]["evidence"]["code"], "stale_input")
+        self.assertEqual(self.dispatcher.run_once()["state"], "running")
+
+    def test_a_failed_attempt_can_be_resent_after_sending_another_step(self):
+        second = self.board.add_step(self.task, "review", "implementer")["step_id"]
+        failing_target = {"adapter": "fake", "session_ref": "claude-1"}
+        first = self.board.decide_and_dispatch(self.task, self.step, "keep empty", failing_target, event_id="click-1")
+        self.fake.add_target("claude-1", TargetKind.CLAUDE_AGENT, live=False)
+        failed = self.dispatcher.run_once()
+        self.assertEqual(failed["attempt_id"], first["attempt_ids"][0])
+        self.assertEqual(failed["state"], "failed")
+        self.board.decide_and_dispatch(
+            self.task, second, "review cells", {"adapter": "fake", "session_ref": "codex-1"}, event_id="click-2",
+        )
+
+        self.fake.add_target("claude-1", TargetKind.CLAUDE_AGENT)
+        self.board.resend_attempt(failed["attempt_id"])
+        self.dispatcher.run_until_idle()
+
+        self.assertEqual([a["state"] for a in self.attempts(first["intent_key"])], ["failed", "running"])
+        self.assertEqual(self.fake.delivery_count("claude-1"), 1)
+
     def test_a_superseded_decision_sends_nothing_and_marks_the_intent_stale(self):
         decided = self.board.decide_and_dispatch(self.task, self.step, "keep empty", TARGET, event_id="click-1")
         self.board.record_decision(self.task, "fill with zero")  # the user changed their mind before dispatch

@@ -55,13 +55,51 @@ def latest_decision_revision(conn: sqlite3.Connection, task_id: str) -> int | No
     return row["r"]
 
 
-def record_decision(conn: sqlite3.Connection, task_id: str, text: str, created_by: str) -> dict:
+def superseding_decision_revision(
+    conn: sqlite3.Connection, task_id: str, step_id: str, revision: int,
+) -> int | None:
+    # Old cards lack scope markers. A dispatch event identifies the original
+    # owning step even when other intents explicitly reference the same revision.
+    # The saved decision on a legacy user step can also identify its scope.
+    row = conn.execute(
+        """
+        SELECT d.revision FROM decisions d
+        LEFT JOIN settings scope ON scope.key = 'decision_step:' || d.task_id || ':' || d.revision
+        WHERE d.task_id = ? AND d.revision > ?
+          AND COALESCE(
+              scope.value,
+              (SELECT i.step_id FROM events e
+               JOIN dispatch_intents i ON i.intent_key = json_extract(e.result_json, '$.intent_key')
+               WHERE e.kind = 'decision.dispatch'
+                 AND i.task_id = d.task_id AND i.decision_revision = d.revision),
+              (SELECT s.step_id FROM steps s
+               JOIN settings done ON done.key = 'step_done:' || s.step_id
+               WHERE s.task_id = d.task_id
+                 AND json_extract(done.value, '$.decision_revision') = d.revision),
+              ''
+          ) IN ('', ?)
+        ORDER BY d.revision DESC LIMIT 1
+        """,
+        (task_id, revision, step_id),
+    ).fetchone()
+    return row["revision"] if row else None
+
+
+def record_decision(
+    conn: sqlite3.Connection, task_id: str, text: str, created_by: str, *, step_id: str | None = None,
+) -> dict:
     if not text.strip():
         raise InvalidInput("decision text must not be empty")
     revision = (latest_decision_revision(conn, task_id) or 0) + 1
+    now = utc_now()
     conn.execute(
         "INSERT INTO decisions (task_id, revision, text, created_by, created_at) VALUES (?, ?, ?, ?, ?)",
-        (task_id, revision, text.strip(), created_by, utc_now()),
+        (task_id, revision, text.strip(), created_by, now),
+    )
+    # An empty value marks a card-wide decision. A missing key denotes legacy data.
+    conn.execute(
+        "INSERT INTO settings (key, value, updated_at) VALUES (?, ?, ?)",
+        (f"decision_step:{task_id}:{revision}", step_id or "", now),
     )
     return {"task_id": task_id, "revision": revision}
 
