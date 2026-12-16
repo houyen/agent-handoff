@@ -1514,6 +1514,7 @@ class Board:
             )
             if mark == "released":
                 conn.execute("DELETE FROM settings WHERE key = ?", (f"session_retry:{attempt_id}",))
+                conn.execute("DELETE FROM settings WHERE key = ?", (f"session_hold:{attempt_id}",))
 
     def session_retry(self, attempt_id: str) -> dict:
         row = self.store.conn.execute(
@@ -1525,6 +1526,19 @@ class Board:
         self.store.execute_write(
             "INSERT OR REPLACE INTO settings (key, value, updated_at) VALUES (?, ?, ?)",
             (f"session_retry:{attempt_id}", json.dumps(retry), utc_now()),
+        )
+
+    def session_hold(self, attempt_id: str) -> str | None:
+        """Last automatic session-cleanup hold reason logged for this attempt, if any."""
+        row = self.store.conn.execute(
+            "SELECT value FROM settings WHERE key = ?", (f"session_hold:{attempt_id}",)
+        ).fetchone()
+        return row["value"] if row else None
+
+    def set_session_hold(self, attempt_id: str, reason: str) -> None:
+        self.store.execute_write(
+            "INSERT OR REPLACE INTO settings (key, value, updated_at) VALUES (?, ?, ?)",
+            (f"session_hold:{attempt_id}", reason, utc_now()),
         )
 
     def check_mark(self, attempt_id: str, index: int) -> dict | None:

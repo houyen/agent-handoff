@@ -595,9 +595,10 @@ class OrcaWorkerTransport:
             return {"idle": False, "state": None, "stage": None}
         status = self._orchestration.worker_status(dispatch_id)
         gone = status.liveness == "exited" or (status.liveness == "unverifiable" and status.activity != "working")
-        idle = status.state != "running" and (status.activity == "idle" or gone)
+        idle = status.state != "running" and (status.activity in ("idle", "done") or gone)
         return {"idle": idle, "state": status.state, "stage": status.stage,
-                "liveness": status.liveness, "terminal_state": status.terminal_state}
+                "liveness": status.liveness, "terminal_state": status.terminal_state,
+                "activity": status.activity, "gone": gone}
 
     def cleanup_observation(self, request_id: str, ref: dict) -> dict | None:
         """Inspect the worker owned by this board using read-only host commands."""

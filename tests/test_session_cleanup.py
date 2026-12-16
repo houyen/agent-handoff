@@ -2,6 +2,7 @@ import json
 import subprocess
 import sys
 from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from threading import Event
 from unittest.mock import patch
@@ -340,3 +341,100 @@ class SessionCleanupTest(ServiceCase):
         for word in (task, attempt, "kept_open", "retained", "release"):
             self.assertIn(word, line)
         self.assertEqual(self.orca.releases, [])
+
+    def _shared_worktree_attempt(self, *, done=True, activity="done"):
+        task, attempt, dispatch = self.marked(done=done)
+        self.share(attempt)
+        self.orca.dispatches[dispatch]["ownership"] = "external"
+        self.orca.set_activity(dispatch, activity, liveness="live")
+        self.orca.workspaces = self.tmp / "workspaces"
+        self.orca.workspaces.mkdir(exist_ok=True)
+        manager = WorktreeManager(self.seed, OrcaCli(binary="/fake/orca", runner=self.orca), "ab10")
+        copy = Path(manager.prepare(attempt, str(self.repo_a))["path"])
+        (copy / "result.txt").write_text("Saved work.\n", encoding="utf-8")
+        manager.capture(attempt)
+        return task, attempt, dispatch, manager, copy
+
+    def test_done_card_with_live_shared_terminal_removes_worktree_without_closing_terminal(self):
+        _, attempt, dispatch, manager, copy = self._shared_worktree_attempt(done=True, activity="done")
+        dispatcher = Dispatcher(self.seed, {"orca-orchestration": self.worker}, worktrees=manager, log=lambda _line: None)
+        dispatcher.manage_sessions()
+        removed = dispatcher.manage_worktrees()
+        self.assertEqual([r["attempt_id"] for r in removed], [attempt])
+        self.assertEqual(self.seed.get_attempt(attempt)["worktree"]["state"], "removed")
+        self.assertFalse(copy.exists())
+        self.assertEqual(self.orca.worktrees, [])
+        self.assertEqual(self.orca.releases, [])
+        self.assertEqual(self.orca.stops, [])
+        self.assertEqual(self.orca.closed, [])
+        self.assertEqual(self.seed.session_mark(attempt), "kept_open")
+
+        # settle_accepted_result also removes a shared-terminal worktree once the card is done.
+        task2, attempt2, dispatch2 = self.marked(done=True, finished=False, mark="kept_open")
+        self.share(attempt2)
+        self.orca.dispatches[dispatch2]["ownership"] = "external"
+        self.orca.set_state(dispatch2, "failed")
+        self.orca.set_activity(dispatch2, "done", liveness="live")
+        self.seed.complete_attempt(attempt2, "failed", {})
+        copy2 = Path(manager.prepare(attempt2, str(self.repo_a))["path"])
+        (copy2 / "partial.txt").write_text("Partial work.\n", encoding="utf-8")
+        manager.capture(attempt2)
+        self.result("POST", f"/api/attempts/{attempt2}/accept-result", {"event_id": "accept-shared"})
+        self.assertEqual(dispatcher.settle_accepted_result(attempt2), "removed")
+        self.assertEqual(self.seed.get_attempt(attempt2)["worktree"]["state"], "removed")
+        self.assertFalse(copy2.exists())
+        self.assertEqual(self.orca.releases, [])
+        self.assertEqual(self.orca.stops, [])
+
+    def test_shared_terminal_worktree_is_kept_while_host_worker_is_working(self):
+        _, attempt, dispatch, manager, copy = self._shared_worktree_attempt(done=True, activity="working")
+        dispatcher = Dispatcher(self.seed, {"orca-orchestration": self.worker}, worktrees=manager, log=lambda _line: None)
+        dispatcher.manage_sessions()
+        self.assertEqual(dispatcher.manage_worktrees(), [])
+        self.assertEqual(self.seed.get_attempt(attempt)["worktree"]["state"], "captured")
+        self.assertTrue(copy.is_dir())
+        self.assertEqual(len(self.orca.worktrees), 1)
+
+        self.orca.set_activity(dispatch, "done", liveness="live")
+        removed = dispatcher.manage_worktrees()
+        self.assertEqual([r["attempt_id"] for r in removed], [attempt])
+        self.assertEqual(self.seed.get_attempt(attempt)["worktree"]["state"], "removed")
+        self.assertEqual(self.orca.releases, [])
+        self.assertEqual(self.orca.stops, [])
+
+    def test_shared_terminal_worktree_is_kept_while_card_is_not_done(self):
+        _, attempt, _, manager, copy = self._shared_worktree_attempt(done=False, activity="done")
+        dispatcher = Dispatcher(self.seed, {"orca-orchestration": self.worker}, worktrees=manager, log=lambda _line: None)
+        dispatcher.manage_sessions()
+        self.assertEqual(dispatcher.manage_worktrees(), [])
+        self.assertEqual(self.seed.get_attempt(attempt)["worktree"]["state"], "captured")
+        self.assertTrue(copy.is_dir())
+        self.assertEqual(len(self.orca.worktrees), 1)
+
+    def test_automatic_hold_reason_is_logged_once_until_it_changes(self):
+        task, attempt, _ = self.marked(done=False)
+        self.share(attempt)
+        self.service.collect_now()
+        hold_logs = [line for line in self.logs if attempt in line]
+        self.assertEqual(len(hold_logs), 1)
+        self.assertIn("unfinished card", hold_logs[0])
+
+        # Repeating with the same hold reason produces no duplicate log line.
+        self.service.collect_now()
+        self.assertEqual([line for line in self.logs if attempt in line], hold_logs)
+
+        # Completing the remaining user step changes the hold reason to shared agent terminal.
+        extra_step = self.seed.get_task(task)["steps"][-1]["step_id"]
+        self.seed.remove_step(task, extra_step)
+        self.service.collect_now()
+        hold_logs = [line for line in self.logs if attempt in line]
+        self.assertEqual(len(hold_logs), 2)
+        self.assertIn("shared agent terminal", hold_logs[1])
+
+        # Backoff ("waiting for host retry") and subsequent identical host checks do not spam logs.
+        self.service.collect_now()
+        self.assertEqual([line for line in self.logs if attempt in line], hold_logs)
+        now = datetime.now(timezone.utc) + timedelta(hours=1)
+        dispatcher = Dispatcher(self.seed, {"orca-orchestration": self.worker}, clock=lambda: now, log=self.logs.append)
+        dispatcher.manage_sessions()
+        self.assertEqual([line for line in self.logs if attempt in line], hold_logs)

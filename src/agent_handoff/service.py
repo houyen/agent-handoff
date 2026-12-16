@@ -264,6 +264,7 @@ class AgentHandoffService:
         dispatcher.stall_pause_guard = self._stall_pause_guard
         dispatcher.delivery_changed = self._notify_delivery_progress
         dispatcher.stopping = self._stopping.is_set
+        dispatcher.log = self._log
         return dispatcher
 
     def _notify_delivery_progress(self):

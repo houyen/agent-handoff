@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import json
 import os
+import sys
 import time
 import uuid
 from datetime import datetime, timedelta, timezone
@@ -94,6 +95,7 @@ class Dispatcher:
         idle_grace_seconds: float = 20.0,
         stall_after_seconds: float = 300.0,
         clock: Callable[[], datetime] | None = None,
+        log: Callable[[str], None] | None = None,
     ):
         self.board = board
         self.transports = transports
@@ -106,6 +108,7 @@ class Dispatcher:
         self.delivery_changed = lambda: None
         self.stopping = lambda: False
         self._clock = clock or (lambda: datetime.now(timezone.utc))
+        self.log = log or (lambda line: print(line, file=sys.stderr, flush=True))
         self.session_cleanup_after = 0
 
     # ---- normal path ---------------------------------------------------------------------
@@ -638,7 +641,7 @@ class Dispatcher:
             transport = self.transports.get(view["target"]["adapter"])
             if self._uses_done_card_cleanup(view, mark):
                 if self.worktrees is None or self.worktrees.save_for_session_release(attempt_id):
-                    cleanup = SessionCleanup(self.board, self.transports, self._clock, self.stopping)
+                    cleanup = SessionCleanup(self.board, self.transports, self._clock, self.stopping, log=self.log)
                     cleanup.reconcile(view, mark, apply=True, automatic=True)
             elif hasattr(transport, "release"):
                 self._release_automatically(view, transport, _latest_ref(view))
@@ -657,11 +660,38 @@ class Dispatcher:
     def _worktree_ready(self, view: dict) -> bool:
         session = view["session"]
         transport = self.transports.get(view["target"]["adapter"])
-        if self._uses_done_card_cleanup(view, self.board.session_mark(view["attempt_id"])):
+        mark = self.board.session_mark(view["attempt_id"])
+        if session and session["reusable"]:
+            return self._shared_worktree_ready(view, transport)
+        if self._uses_done_card_cleanup(view, mark):
             return False
-        if view["result_accepted"] and session and hasattr(transport, "release") and not session["reusable"]:
-            return self.board.session_mark(view["attempt_id"]) == "released"
+        if view["result_accepted"] and session and hasattr(transport, "release"):
+            return mark == "released"
         return self._host_quiet(view) and not self.checks_pending(view)
+
+    def _shared_worktree_ready(self, view: dict, transport) -> bool:
+        """A shared-terminal attempt never closes its terminal, so its worktree leaves once the card is done and the host worker is settled and not busy."""
+        from . import views
+
+        if views.derive_status(self.board.store.conn, view["task_id"], self.board)["status"] != "done":
+            return False
+        if self.checks_pending(view):
+            return False
+        ref = _latest_ref(view)
+        if not ref:
+            return True
+        observe_cleanup = getattr(transport, "cleanup_observation", None)
+        if observe_cleanup is not None:
+            try:
+                host = observe_cleanup(view["request_id"], ref)
+            except TransportError:
+                return False
+            if host is None or host["keep_open"] or host["open_question"]:
+                return False
+            if host["state"] not in ("succeeded", "failed"):
+                return False
+            return bool(host["gone"] or host["activity"] in ("idle", "done"))
+        return self._host_quiet(view)
 
     def _host_quiet(self, view: dict) -> bool:
         """True when closing the attempt's terminal cannot cut a worker off: the host shows it settled or idle, or
@@ -678,7 +708,7 @@ class Dispatcher:
         return info["state"] in ("succeeded", "failed") or info["idle"]
 
     def cleanup_sessions(self, **options) -> dict:
-        return SessionCleanup(self.board, self.transports, self._clock, self.stopping).batch(**options)
+        return SessionCleanup(self.board, self.transports, self._clock, self.stopping, log=self.log).batch(**options)
 
     def _uses_done_card_cleanup(self, view, mark):
         if mark not in OPEN_MARKS:

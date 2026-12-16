@@ -16,11 +16,12 @@ HELD_RECHECK_SECONDS = 600  # a session the host still holds is not asked about 
 
 
 class SessionCleanup:
-    def __init__(self, board, transports, clock, stopping):
+    def __init__(self, board, transports, clock, stopping, log=None):
         self.board = board
         self.transports = transports
         self.clock = clock
         self.stopping = stopping
+        self.log = log
 
     def batch(self, *, after=0, apply=False, automatic=False):
         rows = self.board.store.conn.execute(
@@ -80,18 +81,31 @@ class SessionCleanup:
             "release_tried": release_tried or retry.get("release_tried", False),
         })
 
+    def _record_hold(self, attempt: str, reason: str, automatic: bool) -> None:
+        if not automatic or not reason:
+            return
+        if self.board.session_hold(attempt) == reason:
+            return
+        self.board.set_session_hold(attempt, reason)
+        if self.log is not None:
+            self.log(f"session cleanup held {attempt}: {reason}")
+
+    def _hold(self, row: dict, attempt: str, reason: str, automatic: bool, **extra) -> dict:
+        self._record_hold(attempt, reason, automatic)
+        return dict(row, reason=reason, **extra)
+
     def reconcile(self, view, mark, apply, automatic):
         attempt = view["attempt_id"]
         row = {"task_id": view["task_id"], "attempt_id": attempt, "mark": mark, "host": "unchecked",
                "presence": "unconfirmed", "action": "leave", "reason": ""}
         reason = self._local_hold(view)
         if reason:
-            return dict(row, reason=reason)
+            return self._hold(row, attempt, reason, automatic)
         ref = latest_host_ref(view["events"])
         transport = self.transports.get(view["target"]["adapter"])
         observe = getattr(transport, "cleanup_observation", None)
         if not ref or observe is None:
-            return dict(row, reason="unknown session ownership")
+            return self._hold(row, attempt, "unknown session ownership", automatic)
         retry = self.board.session_retry(attempt)
         if automatic and retry and self.clock() < datetime.fromisoformat(retry["at"]):
             return dict(row, reason="waiting for host retry")
@@ -99,7 +113,7 @@ class SessionCleanup:
         try:
             host = observe(view["request_id"], ref)
             if host is None:
-                return dict(row, reason="another home or namespace")
+                return self._hold(row, attempt, "another home or namespace", automatic)
             handle = host["handle"]
             terminal_state = host.get("terminal_state")
             row["host"] = f"{host['state'] or 'unknown'}/{terminal_state or 'unknown'}/{host.get('liveness') or 'unknown'}"
@@ -131,7 +145,7 @@ class SessionCleanup:
             if reason:
                 if automatic:
                     self._back_off(attempt, retry, HELD_RECHECK_SECONDS)
-                return dict(row, reason=reason)
+                return self._hold(row, attempt, reason, automatic)
             action = "clear mark" if gone else "release"
             if not apply:
                 return dict(row, action=action)
@@ -143,9 +157,9 @@ class SessionCleanup:
 
             with self.board.store.host_action("session", attempt, eligible) as started:
                 if not started:
-                    return dict(row, reason="session eligibility changed")
+                    return self._hold(row, attempt, "session eligibility changed", automatic)
                 if self._working_copy_hold(view):
-                    return dict(row, reason="working copy changed")
+                    return self._hold(row, attempt, "working copy changed", automatic)
                 if not gone:
                     release_tried = True
                     receipt = transport.release(ref)
@@ -157,5 +171,5 @@ class SessionCleanup:
         except TransportError:
             if automatic:
                 self._back_off(attempt, retry, 3600, release_tried)
-            return dict(row, host="failed", presence="unconfirmed",
-                        reason="host release failed" if release_tried else "host check failed")
+            return self._hold(row, attempt, "host release failed" if release_tried else "host check failed",
+                              automatic, host="failed", presence="unconfirmed")
