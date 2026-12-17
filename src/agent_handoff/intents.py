@@ -12,6 +12,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from . import attempt_worktrees
+from .adapters import adapters_with_capability, has_capability
 from .agents import AgentProfile, AgentRegistry
 from .attempts import ACTIVE_STATES, DISPLAY, InvalidTransition, check_transition
 from .lifecycle import READ_ONLY_ROLES
@@ -391,12 +392,18 @@ def _delete_setting(conn: sqlite3.Connection, key: str) -> None:
 
 
 # The part after @ selects a worktree. All worktrees for one profile share its queue.
-_PROFILE_ATTEMPTS = (
-    " FROM attempts a JOIN dispatch_intents i ON i.intent_key = a.intent_key"
-    " WHERE json_extract(i.input_json, '$.target.adapter') = 'orca-orchestration'"
-    " AND (json_extract(i.input_json, '$.target.session_ref') = ?"
-    " OR instr(json_extract(i.input_json, '$.target.session_ref'), ?) = 1)"
-)
+def _profile_attempts_sql(name: str) -> tuple[str, tuple[str, ...]]:
+    adapters = adapters_with_capability("profiles")
+    if not adapters:
+        return " FROM attempts a JOIN dispatch_intents i ON i.intent_key = a.intent_key WHERE 0", ()
+    placeholders = ", ".join("?" for _ in adapters)
+    sql = (
+        " FROM attempts a JOIN dispatch_intents i ON i.intent_key = a.intent_key"
+        f" WHERE json_extract(i.input_json, '$.target.adapter') IN ({placeholders})"
+        " AND (json_extract(i.input_json, '$.target.session_ref') = ?"
+        " OR instr(json_extract(i.input_json, '$.target.session_ref'), ?) = 1)"
+    )
+    return sql, (*adapters, name, f"{name}@")
 
 
 def _profile_pause(
@@ -414,14 +421,15 @@ def _profile_pause(
         auto_paused = ack and profile.blocks.get("*", {}).get("cause") == "failed"
         pause = Hold("previous_failed" if auto_paused else "paused")
 
+    clause, params = _profile_attempts_sql(name)
     ended = conn.execute(
-        "SELECT a.attempt_id, a.state" + _PROFILE_ATTEMPTS
+        "SELECT a.attempt_id, a.state" + clause
         + " AND a.state IN ('succeeded', 'failed', 'cancelled')"
         " AND NOT EXISTS (SELECT 1 FROM settings WHERE key = 'result_accepted:' || a.attempt_id)"
         " ORDER BY a.updated_at DESC,"
         " (SELECT MAX(e.rowid) FROM attempt_events e WHERE e.attempt_id = a.attempt_id AND e.to_state = a.state)"
         " DESC LIMIT 1",
-        (name, f"{name}@"),
+        params,
     ).fetchone()
     failure = ended["attempt_id"] if ended and ended["state"] == "failed" and ended["attempt_id"] != ack else None
     return profile, pause or (Hold("previous_failed") if failure is not None else None), failure
@@ -429,9 +437,10 @@ def _profile_pause(
 
 def _queue_hold(conn: sqlite3.Connection, profile: AgentProfile, now: datetime) -> Hold | None:
     name = profile.name
+    clause, params = _profile_attempts_sql(name)
     active = conn.execute(
-        "SELECT COUNT(*)" + _PROFILE_ATTEMPTS + " AND a.state IN ('claimed', 'accepted', 'running', 'unknown_sent')",
-        (name, f"{name}@"),
+        "SELECT COUNT(*)" + clause + " AND a.state IN ('claimed', 'accepted', 'running', 'unknown_sent')",
+        params,
     ).fetchone()[0]
     if active >= profile.max_active:
         return Hold("busy")
@@ -462,7 +471,7 @@ def _accepted_profile_pause(conn: sqlite3.Connection, profile: AgentProfile) -> 
 
 def lift_accepted_failure_block(conn: sqlite3.Connection, registry: AgentRegistry, attempt: dict) -> str | None:
     target = attempt["target"]
-    if target["adapter"] != "orca-orchestration":
+    if not has_capability(target["adapter"], "profiles"):
         return None
     name = target["session_ref"].partition("@")[0]
     if _setting(conn, f"hold_ack:{name}") != attempt["attempt_id"]:
@@ -481,7 +490,7 @@ def quota_read_needed(conn: sqlite3.Connection, registry: AgentRegistry, now: da
     profiles = {profile.name: profile for profile in registry.list() if profile.hold_for_quota}
     seen = set()
     for row in _queued_attempts(conn):
-        if row["adapter"] != "orca-orchestration":
+        if not has_capability(row["adapter"], "profiles"):
             return False
         name = row["session_ref"].partition("@")[0]
         if name in seen:
@@ -530,7 +539,7 @@ def claim_next(
     for row in _queued_attempts(conn):
         attempt_id = row["attempt_id"]
         held = None
-        if row["adapter"] == "orca-orchestration":
+        if has_capability(row["adapter"], "profiles"):
             name = row["session_ref"].partition("@")[0]
             if name not in decisions:
                 profile, held = pauses.get(name, (None, None))

@@ -9,17 +9,29 @@ from __future__ import annotations
 
 from pathlib import Path
 
+from .adapters import adapters_with_capability, has_capability
 from .board import Board
-from .errors import NotFound
+from .errors import InvalidInput, NotFound
 
 AGENT_IDENTITIES = ("claude", "codex", "antigravity")
-ADAPTER = "orca-terminal"
+
+
+def _default_live_adapter() -> str:
+    adapters = adapters_with_capability("live_sessions")
+    if not adapters:
+        raise NotFound("no live-session adapter is configured")
+    return adapters[0]
 
 
 def _bound_task(board: Board, handle: str) -> str | None:
+    adapters = adapters_with_capability("live_sessions")
+    if not adapters:
+        return None
+    placeholders = ", ".join("?" for _ in adapters)
     row = board.store.conn.execute(
-        "SELECT task_id FROM session_bindings WHERE adapter = ? AND session_ref = ? ORDER BY binding_id LIMIT 1",
-        (ADAPTER, handle),
+        f"SELECT task_id FROM session_bindings WHERE adapter IN ({placeholders}) AND session_ref = ?"
+        " ORDER BY binding_id LIMIT 1",
+        (*adapters, handle),
     ).fetchone()
     return row["task_id"] if row else None
 
@@ -43,7 +55,9 @@ def list_sessions(board: Board, rows: list[dict], hide: set | frozenset = frozen
     return sessions
 
 
-def create_card_from_session(board: Board, row: dict, title: str | None, event_id: str | None = None) -> dict:
+def create_card_from_session(
+    board: Board, row: dict, title: str | None, event_id: str | None = None, *, adapter: str | None = None,
+) -> dict:
     """A card for this session in its repository, bound to it. A session that already has a card keeps that one."""
     handle = str(row["handle"])
     existing = _bound_task(board, handle)
@@ -53,6 +67,9 @@ def create_card_from_session(board: Board, row: dict, title: str | None, event_i
     path = str(row.get("worktreePath") or "")
     if not path:
         raise NotFound("the session has no working folder, so its repository is unknown")
+    chosen_adapter = adapter or str(row.get("adapter") or "") or _default_live_adapter()
+    if not has_capability(chosen_adapter, "live_sessions"):
+        raise InvalidInput(f"adapter {chosen_adapter!r} does not drive live sessions")
     task = board.create_task(path, name, event_id=event_id)
-    board.bind_session(task["task_id"], ADAPTER, handle)
+    board.bind_session(task["task_id"], chosen_adapter, handle)
     return {"task_id": task["task_id"], "created": True, "title": task["title"]}

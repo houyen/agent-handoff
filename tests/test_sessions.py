@@ -5,6 +5,7 @@ from test_board_actions import ServiceCase
 
 from agent_handoff.board import Board
 from agent_handoff.service import AgentHandoffService
+from agent_handoff.errors import InvalidInput
 from agent_handoff.sessions import create_card_from_session, list_sessions
 
 
@@ -55,6 +56,14 @@ class CardFromSessionTest(TempDirTestCase):
         self.assertEqual(task["title"], "Fix the export")
         self.assertEqual(task["sessions"], [{"adapter": "orca-terminal", "session_ref": "a"}])
         self.assertTrue(made["created"])
+
+    def test_a_session_is_only_bound_through_an_adapter_with_live_sessions(self):
+        for adapter in ("orca-orchestration", "made-up"):
+            with self.subTest(adapter=adapter):
+                with self.assertRaises(InvalidInput):
+                    create_card_from_session(self.board, row("a", path=str(self.repo)), title=None, adapter=adapter)
+                with self.assertRaises(InvalidInput):
+                    create_card_from_session(self.board, dict(row("b", path=str(self.repo)), adapter=adapter), title=None)
 
     def test_a_session_that_already_has_a_card_is_not_given_a_second_one(self):
         first = create_card_from_session(self.board, row("a", path=str(self.repo)), title=None)

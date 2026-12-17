@@ -30,6 +30,7 @@ from typing import Callable
 from urllib.parse import parse_qs, urlparse
 
 from . import views
+from .adapters import has_capability
 from .apply_diff import CheckoutNotClean, DiffDoesNotApply
 from .intents import AlreadyReplied, NotStalled, latest_intent_attempt, worktree_info
 from .blobs import verify_blob
@@ -764,11 +765,11 @@ class AgentHandoffService:
             step_role = self.board.step_role(task_id, step_id)
             if step_role == "user":
                 raise InvalidInput("a user step cannot be dispatched to an agent")
-            if target.get("adapter") == "orca-orchestration":
+            if has_capability(target.get("adapter"), "profiles"):
                 target = self._profile_target(task_id, target)
             else:
                 target.pop("exclude", None)
-            isolation = parse_isolated(target["session_ref"]) if target.get("adapter") == "orca-orchestration" else None
+            isolation = parse_isolated(target["session_ref"]) if has_capability(target.get("adapter"), "profiles") else None
             working_tree = isolation is not None and isolation.base == "working_tree"
             if exclusions:
                 if not working_tree:
@@ -833,7 +834,7 @@ class AgentHandoffService:
         if checkout is None:
             raise InvalidInput("no checkout of this repository exists on this machine")
         chosen = {
-            "adapter": "orca-orchestration",
+            "adapter": target["adapter"],
             "session_ref": f"{profile}@{ISOLATION_SELECTORS[mode]}{checkout}",
             "expect": {"agent": profile},
         }

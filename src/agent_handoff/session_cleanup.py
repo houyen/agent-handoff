@@ -4,6 +4,7 @@ from datetime import datetime, timedelta
 from pathlib import Path
 
 from . import attempt_worktrees, views
+from .adapters import adapters_with_capability
 from .attempts import TERMINAL_STATES
 from .errors import TransportError
 from .intents import latest_host_ref, pending_inbox
@@ -50,10 +51,14 @@ class SessionCleanup:
         conn = self.board.store.conn
         if views.derive_status(conn, view["task_id"], self.board)["status"] != "done":
             return "unfinished card"
-        if handle and conn.execute(
-            "SELECT 1 FROM session_bindings WHERE adapter = 'orca-terminal' AND session_ref = ?", (handle,)
-        ).fetchone():
-            return "terminal handed to the user"
+        live_adapters = adapters_with_capability("live_sessions")
+        if handle and live_adapters:
+            placeholders = ", ".join("?" for _ in live_adapters)
+            if conn.execute(
+                f"SELECT 1 FROM session_bindings WHERE adapter IN ({placeholders}) AND session_ref = ?",
+                (*live_adapters, handle),
+            ).fetchone():
+                return "terminal handed to the user"
         return None
 
     def _working_copy_hold(self, view):
