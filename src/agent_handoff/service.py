@@ -1421,7 +1421,7 @@ ISOLATION_SELECTORS = {
 }
 
 
-def profile_targets(registry, quota=None) -> list[dict]:
+def profile_targets(registry, quota=None, *, orca_available: bool = True) -> list[dict]:
     """Every agent profile as a send target. Profiles that cannot be used right now stay in the list with the
     reason, so the user sees why an agent is missing instead of wondering."""
     from .errors import TransportError
@@ -1448,6 +1448,11 @@ def profile_targets(registry, quota=None) -> list[dict]:
         })
     for pool in sorted({p.pool for p in registry.list() if p.pool}):
         targets.append(_pool_target(registry, pool, quota))
+    for target in targets:
+        if target["adapter"] == "subprocess":
+            target["label"] += " · headless"
+        elif not orca_available and has_capability(target["adapter"], "workspace"):
+            target.update(usable=False, note="Orca is not running")
     return targets
 
 
@@ -1681,10 +1686,12 @@ def orca_targets_provider(
     resolver = repo_for_path or ((lambda p: _repo_id_for_path(board, p)) if board is not None else None)
 
     def provide() -> dict:
+        orca_available = True
         try:
             rows = (cli or OrcaCli()).call("terminal", "list").get("terminals") or []
-        except TransportError as error:
-            return {"available": False, "note": f"Orca is not reachable ({error.code})", "targets": []}
+        except TransportError:
+            orca_available = False
+            rows = []
         targets = []
         for row in rows:
             identity = row.get("agentIdentity")
@@ -1710,7 +1717,7 @@ def orca_targets_provider(
                 item["repo_id"] = repo_id
             targets.append(item)
         if registry is not None:
-            targets += profile_targets(registry, quota=quota)
-        return {"available": True, "note": "", "targets": targets}
+            targets += profile_targets(registry, quota=quota, orca_available=orca_available)
+        return {"available": orca_available or bool(targets), "note": "", "targets": targets}
 
     return provide

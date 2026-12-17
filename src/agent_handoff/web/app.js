@@ -2040,7 +2040,7 @@ function renderDecision(data, targetData, registerStepSelection = () => {}, step
       h('div', { className: 'decision-fields' },
         h('div', { className: 'field' }, h('label', { htmlFor: 'decision-step', text: 'Step' }), step),
         h('div', { className: 'field' }, h('label', { htmlFor: 'decision-target', text: 'Target' }), target)),
-      options, diffNote, userStepNote, !targetData.available ? h('p', { className: 'note', text: targetData.note }) : null,
+      options, diffNote, userStepNote, !targetData.available && targetData.note ? h('p', { className: 'note', text: targetData.note }) : null,
       h('div', { className: 'composer-footer' }, h('p', { className: 'note', text: 'Only Save and send starts an agent.' }),
         h('div', { className: 'actions' }, save, send))));
 }
@@ -2113,7 +2113,8 @@ async function openSessions() {
 function closeSessions() {
   ++sessionsSequence;
   $('sessions').close();
-  $('sessions-open').focus({ preventScroll: true });
+  const trigger = $('sessions-open');
+  (trigger.hidden ? $('new-card-open') : trigger).focus({ preventScroll: true });
 }
 async function loadSessions(focusHandle) {
   const sequence = ++sessionsSequence;
@@ -2121,6 +2122,8 @@ async function loadSessions(focusHandle) {
   try {
     const data = await api('/api/sessions');
     if (sequence !== sessionsSequence || !$('sessions').open) return;
+    updateSessionsAvailability(data.available);
+    if (!data.available) return;
     const restoreFocus = focusHandle && (document.activeElement === document.body || panel.contains(document.activeElement));
     panel.replaceChildren(...renderSessions(data));
     if (restoreFocus) {
@@ -2147,6 +2150,28 @@ function renderSessions({ available, note, sessions }) {
   return groups.filter(([, rows]) => rows.length).map(([heading, rows]) => h('section', {},
     h('h3', { className: 'sessions-group-title', text: heading }),
     h('ul', { className: 'sessions-list', role: 'list' }, rows.map(renderSessionRow))));
+}
+function updateSessionsAvailability(available) {
+  $('sessions-open').hidden = !available;
+  if (!available && $('sessions').open) {
+    closeSessions();
+    $('sessions-content').replaceChildren();
+    $('sessions-live').textContent = '';
+  }
+}
+let sessionsPollPending = false;
+async function refreshSessionsAvailability() {
+  if (sessionsPollPending) return;
+  sessionsPollPending = true;
+  const sequence = sessionsSequence;
+  try {
+    const data = await api('/api/sessions', { quiet: true });
+    if (sequence === sessionsSequence) updateSessionsAvailability(data.available);
+  } catch {
+    // The next board poll retries.
+  } finally {
+    sessionsPollPending = false;
+  }
 }
 function renderSessionRow(session) {
   const title = session.title || 'Untitled session';
@@ -2735,14 +2760,19 @@ async function submitQuickSend(event) {
 $('quick-send').addEventListener('submit', submitQuickSend);
 // End Quick send from the board toolbar
 
+function pollBoard() {
+  if (signedOut || document.visibilityState !== 'visible') return;
+  refreshBoard();
+  refreshSessionsAvailability();
+}
 document.addEventListener('visibilitychange', () => {
   if (document.visibilityState !== 'visible') return;
   if (standaloneQuota) loadStandaloneQuota();
-  else refreshBoard();
+  else pollBoard();
 });
 if (standaloneQuota) {
   initStandaloneQuota();
 } else {
-  refreshBoard();
-  setInterval(() => { if (!signedOut && document.visibilityState === 'visible') refreshBoard(); }, 5000);
+  pollBoard();
+  setInterval(pollBoard, 5000);
 }

@@ -767,17 +767,26 @@ def _run_serve(args: argparse.Namespace) -> dict:
     from .orca_cli import OrcaCli
     from .sender_terminal import SenderTerminal
 
-    # One board terminal for the whole service: orchestration commands name it as `--from`, so they never depend on
-    # which terminal (if any) started the service.
-    sender = SenderTerminal(OrcaCli(require_sender=False), Path(args.home).expanduser() / "sender-terminal.json",
-                            default_worktree=lambda: _known_checkout(service.board.store.db_path))
+    sender = None
+    sender_lock = threading.Lock()
+
+    def sender_handle() -> str | None:
+        # Only Orca commands that need `--from` resolve the board's sender.
+        nonlocal sender
+        with sender_lock:
+            if sender is None:
+                sender = SenderTerminal(
+                    OrcaCli(require_sender=False), Path(args.home).expanduser() / "sender-terminal.json",
+                    default_worktree=lambda: _known_checkout(service.board.store.db_path),
+                )
+        return sender.handle()
 
     quota = QuotaReader()
 
     def make_dispatcher(board: Board):
         # the service itself holds the lock, and agents it dispatches report back to it over HTTP
         return _make_dispatcher(
-            board, args.home, lock=False, remote_url=service.origin, sender=sender.handle, quota=quota
+            board, args.home, lock=False, remote_url=service.origin, sender=sender_handle, quota=quota
         )
 
     def open_workspace(repo_id: str) -> dict:
