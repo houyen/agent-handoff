@@ -87,6 +87,7 @@ def build_parser() -> argparse.ArgumentParser:
     add.add_argument("--file", required=True)
     add.add_argument("--kind", required=True, choices=ARTIFACT_KINDS)
     add.add_argument("--name")
+    add.add_argument("--attempt")
     add.add_argument("--by", default="unknown")
     add.add_argument("--event-id")
     export = artifact.add_parser("export")
@@ -96,6 +97,7 @@ def build_parser() -> argparse.ArgumentParser:
     open_cmd = artifact.add_parser("open")
     open_cmd.add_argument("--artifact", required=True)
     open_cmd.add_argument("--version", type=int)
+    open_cmd.add_argument("--attempt")
     decision = groups.add_parser("decision").add_subparsers(dest="action", required=True)
     add_decision = decision.add_parser("add")
     add_decision.add_argument("--task", required=True)
@@ -412,6 +414,7 @@ def _add_board_parser(groups: argparse._SubParsersAction) -> None:
     art_get = art.add_parser("get", help="download an artifact from the service")
     art_get.add_argument("--artifact", required=True)
     art_get.add_argument("--version", type=int, help="artifact version (default: latest)")
+    art_get.add_argument("--attempt", help="latest version submitted by this attempt")
     art_get.add_argument("--output", help="write to a new file (default: raw content on stdout)")
     _add_board_common_args(art_get)
 
@@ -519,7 +522,9 @@ def _run_board(args: argparse.Namespace) -> dict | bytes:
     if args.board_group == "worktree" and args.action == "remove":
         return board_client.remove_worktree(args.url, args.home, args.attempt, event_id=args.event_id)
     if args.board_group == "artifact" and args.action == "get":
-        return board_client.get_artifact(args.url, args.home, args.artifact, args.version, args.output)
+        return board_client.get_artifact(
+            args.url, args.home, args.artifact, args.version, args.output, attempt=args.attempt,
+        )
     if args.board_group == "artifact" and args.action == "apply":
         return board_client.apply_artifact(
             args.url, args.home, args.artifact, args.version, event_id=args.event_id, check=args.check,
@@ -883,12 +888,13 @@ def _run_args(args: argparse.Namespace) -> dict | bytes:
             )
         if (args.group, args.action) == ("artifact", "add"):
             return board.add_artifact(
-                args.task, args.file, args.kind, name=args.name, created_by=args.by, event_id=args.event_id
+                args.task, args.file, args.kind, name=args.name, created_by=args.by,
+                event_id=args.event_id, attempt_id=args.attempt,
             )
         if (args.group, args.action) == ("artifact", "export"):
             return board.export_artifact(args.artifact, args.version, args.to)
         if (args.group, args.action) == ("artifact", "open"):
-            return board.open_artifact(args.artifact, version=args.version)
+            return board.open_artifact(args.artifact, version=args.version, attempt_id=args.attempt)
         if (args.group, args.action) == ("decision", "add"):
             return board.record_decision(
                 args.task, args.text, created_by=args.by, event_id=args.event_id, step_id=args.step

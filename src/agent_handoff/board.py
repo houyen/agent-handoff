@@ -6,6 +6,7 @@ import base64
 import hashlib
 import hmac
 import json
+import logging
 import secrets
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -36,6 +37,7 @@ ACCEPTANCE_CHECKS = ("machine", "human")
 CHECK_NOTE_PREFIX = "check:"
 CHECK_DEFAULT_SECONDS = 300
 CHECK_MAX_SECONDS = 1800
+_log = logging.getLogger("agent_handoff.board")
 
 
 class UnknownCheck(BoardError):
@@ -464,6 +466,12 @@ class Board:
 
     # ---- artifacts ------------------------------------------------------------------------
 
+    def _artifact_versions_has_attempt_id(self, conn) -> bool:
+        return any(
+            row["name"] == "attempt_id"
+            for row in conn.execute("PRAGMA table_info(artifact_versions)")
+        )
+
     def add_artifact(
         self,
         task_id: str,
@@ -475,6 +483,7 @@ class Board:
         anchors: list[dict] | None = None,
         *,
         captured_base: str | None = None,
+        attempt_id: str | None = None,
     ) -> dict:
         """Store a file as an immutable artifact version.
 
@@ -484,6 +493,16 @@ class Board:
         if kind not in ARTIFACT_KINDS:
             raise InvalidInput(f"kind must be one of {ARTIFACT_KINDS}")
         self._require_task(task_id)
+        if attempt_id is not None:
+            attempt_row = self.store.conn.execute(
+                "SELECT i.task_id FROM attempts a JOIN dispatch_intents i ON i.intent_key = a.intent_key"
+                " WHERE a.attempt_id = ?",
+                (attempt_id,),
+            ).fetchone()
+            if attempt_row is None:
+                raise NotFound(f"attempt {attempt_id} not found")
+            if attempt_row["task_id"] != task_id:
+                raise InvalidInput(f"attempt {attempt_id} does not belong to task {task_id}")
         source = Path(source_path).expanduser().resolve()
         artifact_name = (name or source.name).strip()
         if not artifact_name:
@@ -508,30 +527,56 @@ class Board:
             else:
                 artifact_id = row["artifact_id"]
 
-            latest = conn.execute(
-                "SELECT version, sha256 FROM artifact_versions WHERE artifact_id = ? ORDER BY version DESC LIMIT 1",
-                (artifact_id,),
-            ).fetchone()
-            if latest is not None and latest["sha256"] == blob.sha256:
-                version = latest["version"]  # same content again: no new version
+            has_attempt_col = self._artifact_versions_has_attempt_id(conn)
+            if has_attempt_col:
+                latest = conn.execute(
+                    "SELECT version, sha256, attempt_id FROM artifact_versions WHERE artifact_id = ?"
+                    " ORDER BY version DESC LIMIT 1",
+                    (artifact_id,),
+                ).fetchone()
+                latest_attempt_id = latest["attempt_id"] if latest is not None else None
+            else:
+                latest = conn.execute(
+                    "SELECT version, sha256 FROM artifact_versions WHERE artifact_id = ?"
+                    " ORDER BY version DESC LIMIT 1",
+                    (artifact_id,),
+                ).fetchone()
+                latest_attempt_id = None
+            if latest is not None and latest["sha256"] == blob.sha256 and latest_attempt_id == attempt_id:
+                version = latest["version"]  # same content from the same attempt again: no new version
             else:
                 version = (latest["version"] + 1) if latest is not None else 1
-                conn.execute(
-                    "INSERT INTO artifact_versions (artifact_id, version, sha256, size_bytes, source_repo_id,"
-                    " source_relpath, created_by, created_at, anchors_json) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                    (
-                        artifact_id,
-                        version,
-                        blob.sha256,
-                        blob.size_bytes,
-                        origin[0] if origin else None,
-                        origin[1] if origin else None,
-                        created_by,
-                        now,
-                        anchors_json,
-                    ),
+                columns = (
+                    "artifact_id, version, sha256, size_bytes, source_repo_id,"
+                    " source_relpath, created_by, created_at, anchors_json"
                 )
+                values: tuple = (
+                    artifact_id,
+                    version,
+                    blob.sha256,
+                    blob.size_bytes,
+                    origin[0] if origin else None,
+                    origin[1] if origin else None,
+                    created_by,
+                    now,
+                    anchors_json,
+                )
+                if has_attempt_col:
+                    columns += ", attempt_id"
+                    values += (attempt_id,)
+                placeholders = ", ".join("?" for _ in values)
+                conn.execute(f"INSERT INTO artifact_versions ({columns}) VALUES ({placeholders})", values)
                 self._touch_task(task_id)
+                self._maybe_warn_artifact_collision(
+                    conn,
+                    task_id=task_id,
+                    artifact_id=artifact_id,
+                    artifact_name=artifact_name,
+                    version=version,
+                    attempt_id=attempt_id,
+                    previous_attempt_id=latest_attempt_id,
+                    now=now,
+                )
             if captured_base is not None:
                 conn.execute(
                     "INSERT INTO settings (key, value, updated_at) VALUES (?, ?, ?) ON CONFLICT (key) DO NOTHING",
@@ -543,14 +588,95 @@ class Board:
                 "version": version,
                 "sha256": blob.sha256,
                 "size_bytes": blob.size_bytes,
+                "attempt_id": attempt_id,
             }
 
         return self.store.run_idempotent(event_id, "artifact.add", operation)
 
-    def open_artifact(self, artifact_id: str, version: int | None = None) -> dict:
+    def _maybe_warn_artifact_collision(
+        self,
+        conn,
+        *,
+        task_id: str,
+        artifact_id: str,
+        artifact_name: str,
+        version: int,
+        attempt_id: str | None,
+        previous_attempt_id: str | None,
+        now: str,
+    ) -> None:
+        if attempt_id is None or previous_attempt_id is None or previous_attempt_id == attempt_id:
+            return
+        other = conn.execute(
+            "SELECT a.state, i.task_id FROM attempts a JOIN dispatch_intents i ON i.intent_key = a.intent_key"
+            " WHERE a.attempt_id = ?",
+            (previous_attempt_id,),
+        ).fetchone()
+        if other is None or other["task_id"] != task_id or other["state"] == "cancelled":
+            return
+        pair = sorted((previous_attempt_id, attempt_id))
+        collision_key = f"artifact_collision:{artifact_id}:{pair[0]}:{pair[1]}"
+        inserted = conn.execute(
+            "INSERT INTO settings (key, value, updated_at) VALUES (?, ?, ?) ON CONFLICT (key) DO NOTHING",
+            (
+                collision_key,
+                json.dumps(
+                    {
+                        "artifact_id": artifact_id,
+                        "name": artifact_name,
+                        "attempts": pair,
+                        "version": version,
+                    },
+                    sort_keys=True,
+                ),
+                now,
+            ),
+        ).rowcount
+        if inserted != 1:
+            return
+        warning_body = (
+            f"Warning: {attempt_id} uploaded {artifact_name} ({artifact_id} v{version}),"
+            f" overwriting the latest version from {previous_attempt_id}."
+        )
+        conn.execute(
+            "INSERT INTO comments (task_id, author, author_kind, body, created_at) VALUES (?, ?, ?, ?, ?)",
+            (task_id, "system", "system", warning_body, now),
+        )
+        _log.warning(
+            "artifact collision in %s on %s (%s v%s): %s overwrote %s",
+            task_id,
+            artifact_name,
+            artifact_id,
+            version,
+            attempt_id,
+            previous_attempt_id,
+        )
+        self._usage(
+            "artifact_collision",
+            task_id,
+            attempt_id=attempt_id,
+            outcome="collision",
+            detail={"version": version},
+        )
+
+    def open_artifact(self, artifact_id: str, version: int | None = None, *, attempt_id: str | None = None) -> dict:
         """Return the verified blob path. Raises ArtifactMissing or ChecksumMismatch instead of guessing."""
+        if version is not None and attempt_id is not None:
+            raise InvalidInput("give either version or attempt_id, not both")
         conn = self.store.conn
-        if version is None:
+        if attempt_id is not None:
+            if conn.execute("SELECT 1 FROM artifacts WHERE artifact_id = ?", (artifact_id,)).fetchone() is None:
+                raise NotFound(f"artifact {artifact_id} not found")
+            row = conn.execute(
+                "SELECT * FROM artifact_versions WHERE artifact_id = ? AND attempt_id = ?"
+                " ORDER BY version DESC LIMIT 1",
+                (artifact_id, attempt_id),
+            ).fetchone()
+            if row is None:
+                if conn.execute("SELECT 1 FROM attempts WHERE attempt_id = ?", (attempt_id,)).fetchone() is None:
+                    raise NotFound(f"attempt {attempt_id} not found")
+                raise NotFound(f"attempt {attempt_id} did not submit a version of artifact {artifact_id}")
+        elif version is None:
             row = conn.execute(
                 "SELECT * FROM artifact_versions WHERE artifact_id = ? ORDER BY version DESC LIMIT 1",
                 (artifact_id,),
@@ -565,6 +691,7 @@ class Board:
         return {
             "artifact_id": artifact_id,
             "version": row["version"],
+            "attempt_id": row["attempt_id"] if "attempt_id" in row.keys() else None,
             "path": str(path),
             "sha256": row["sha256"],
             "size_bytes": row["size_bytes"],
@@ -1376,18 +1503,15 @@ class Board:
             return value
 
     def attempt_artifact_stored(self, attempt_id: str) -> bool:
-        """Whether any artifact version was stored on the attempt's task since the attempt was claimed.
-
-        Artifacts belong to the task, not to a step, so this is the closest honest answer: two attempts running
-        on one task at the same time cannot be told apart.
-        """
+        """Whether any artifact version was stored for this attempt (or on its task since claimed when unattributed)."""
         view = intents.attempt_view(self.store.conn, attempt_id)
         if not view["claimed_at"]:
             return False
         row = self.store.conn.execute(
             "SELECT 1 FROM artifact_versions v JOIN artifacts a ON a.artifact_id = v.artifact_id"
-            " WHERE a.task_id = ? AND v.created_at >= ? LIMIT 1",
-            (view["task_id"], view["claimed_at"]),
+            " WHERE (v.attempt_id = ? OR (v.attempt_id IS NULL AND a.task_id = ? AND v.created_at >= ?))"
+            " LIMIT 1",
+            (attempt_id, view["task_id"], view["claimed_at"]),
         ).fetchone()
         return row is not None
 

@@ -415,6 +415,7 @@ def card_detail(board: Board, task_id: str) -> dict:
                 "version": v["version"],
                 "sha256": v["sha256"],
                 "size_bytes": v["size_bytes"],
+                "attempt_id": v["attempt_id"],
                 "created_by": v["created_by"],
                 "created_at": v["created_at"],
                 "anchors": json.loads(v["anchors_json"]) if v["anchors_json"] else [],
@@ -439,6 +440,7 @@ def card_detail(board: Board, task_id: str) -> dict:
                 "name": artifact["name"],
                 "kind": artifact["kind"],
                 "latest_version": artifact["latest_version"],
+                "attempt_id": versions[-1]["attempt_id"] if versions else None,
                 "created_by": versions[-1]["created_by"] if versions else None,
                 "health": health,
                 "versions": versions,
@@ -496,6 +498,7 @@ def attempt_detail(board: Board, attempt_id: str) -> dict:
         "number": view["number"],
         "last_event": None if last is None else {"to": last["to"], "evidence": last["evidence"], "at": last["at"]},
         "messages": view["messages"],
+        "artifacts": view["artifacts"],
         "worktree": (
             None
             if worktree is None

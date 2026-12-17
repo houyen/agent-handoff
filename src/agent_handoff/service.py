@@ -470,13 +470,13 @@ class AgentHandoffService:
         with self.lock:
             return views.attempt_detail(self.board, attempt_id)
 
-    def _artifact_blob(self, who, artifact_id: str, version: int | None) -> tuple[dict, Path]:
+    def _artifact_blob(self, who, artifact_id: str, version: int | None, *, attempt_id: str | None = None) -> tuple[dict, Path]:
         with self.lock:
             task_id = self.board.artifact_task(artifact_id)
             if task_id is None:
                 raise NotFound(f"artifact {artifact_id} not found")
             who.require_task(task_id)  # checked before any bytes are read
-            opened = self.board.open_artifact(artifact_id, version=version)
+            opened = self.board.open_artifact(artifact_id, version=version, attempt_id=attempt_id)
             return opened, Path(opened["path"])
 
     def _get_preview(self, who, query, _body, artifact_id, version):
@@ -514,8 +514,17 @@ class AgentHandoffService:
             "shown_bytes": shown_bytes,
         }
 
-    def _get_content(self, who, _query, _body, artifact_id, version):
-        opened, path = self._artifact_blob(who, artifact_id, None if version == "latest" else int(version))
+    def _get_content(self, who, query, _body, artifact_id, version):
+        attempt_id = _first(query, "attempt")
+        if attempt_id is not None:
+            attempt_id = attempt_id.strip()
+            if not attempt_id:
+                raise InvalidInput("attempt must not be empty")
+            if version != "latest":
+                raise InvalidInput("give either version or attempt, not both")
+        opened, path = self._artifact_blob(
+            who, artifact_id, None if version == "latest" else int(version), attempt_id=attempt_id
+        )
         filename = f'attachment; filename="{artifact_id}-v{opened["version"]}.bin"'
         return _Raw(path.read_bytes(), "application/octet-stream", filename)
 
@@ -875,7 +884,8 @@ class AgentHandoffService:
             scratch.write_bytes(content)
             try:
                 return self.board.add_artifact(task_id, scratch, str(body.get("kind") or ""), name=name,
-                                               created_by=who.label or "user", event_id=body.get("event_id"))
+                                               created_by=who.label or "user", event_id=body.get("event_id"),
+                                               attempt_id=attempt_id)
             finally:
                 scratch.unlink(missing_ok=True)
 

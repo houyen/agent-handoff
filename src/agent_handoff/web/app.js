@@ -1587,7 +1587,8 @@ async function resend(intent, confirmUnknown, button) {
 function renderArtifact(artifact, cardData) {
   const artifactId = encodeURIComponent(artifact.artifact_id);
   const base = `/api/artifacts/${artifactId}/versions/${encodeURIComponent(artifact.latest_version)}`;
-  const result = h('div', { id: `artifact-${artifact.artifact_id}`, className: 'artifact' }, h('h4', { text: artifact.name }), h('p', { className: 'meta', text: `${artifact.kind} · v${artifact.latest_version}` }));
+  const meta = `${artifact.kind} · v${artifact.latest_version}${artifact.attempt_id ? ` · ${artifact.attempt_id}` : ''}`;
+  const result = h('div', { id: `artifact-${artifact.artifact_id}`, className: 'artifact' }, h('h4', { text: artifact.name }), h('p', { className: 'meta', text: meta }));
   const actions = h('div', { className: 'actions' });
   const preview = h('div');
   if (artifact.actions.includes('open_csv')) actions.append(h('button', { type: 'button', text: 'Open CSV', onclick: async () => {

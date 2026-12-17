@@ -364,7 +364,7 @@ class WorktreeManager:
             try:
                 artifact_id = self._board.add_artifact(
                     task_id, scratch, "diff", name=f"{attempt_id}.diff", created_by="board",
-                    captured_base=row["base_commit"],
+                    captured_base=row["base_commit"], attempt_id=attempt_id,
                 )["artifact_id"]
             finally:
                 scratch.unlink(missing_ok=True)

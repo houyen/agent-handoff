@@ -603,6 +603,29 @@ def resend(conn: sqlite3.Connection, intent_key: str, created_by: str, confirm_u
     return {"attempt_id": attempt_id, "intent_key": intent_key}
 
 
+def attempt_artifacts(conn: sqlite3.Connection, attempt_id: str) -> list[dict]:
+    """Artifacts submitted by `attempt_id`, returning each artifact's latest version from that attempt."""
+    rows = conn.execute(
+        "SELECT a.artifact_id, a.name, a.kind, v.version, v.created_at"
+        " FROM artifact_versions v JOIN artifacts a ON a.artifact_id = v.artifact_id"
+        " WHERE v.attempt_id = ?"
+        "   AND v.version = (SELECT MAX(v2.version) FROM artifact_versions v2"
+        "                    WHERE v2.artifact_id = v.artifact_id AND v2.attempt_id = ?)"
+        " ORDER BY a.seq",
+        (attempt_id, attempt_id),
+    ).fetchall()
+    return [
+        {
+            "artifact_id": r["artifact_id"],
+            "name": r["name"],
+            "kind": r["kind"],
+            "version": r["version"],
+            "created_at": r["created_at"],
+        }
+        for r in rows
+    ]
+
+
 def attempt_view(conn: sqlite3.Connection, attempt_id: str) -> dict:
     row = conn.execute(
         "SELECT a.*, i.task_id, i.step_id, i.decision_revision, i.status AS intent_status, i.input_json,"
@@ -659,6 +682,7 @@ def attempt_view(conn: sqlite3.Connection, attempt_id: str) -> dict:
         "stalled": stalled,
         "held": json.loads(held) if held else None,
         "messages": messages,
+        "artifacts": attempt_artifacts(conn, attempt_id),
         "model_choice": _model_choice(events),
         "checks": checks,
     }

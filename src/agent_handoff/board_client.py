@@ -378,12 +378,21 @@ def remove_worktree(
 
 def get_artifact(
     url: str | None, home: Path | str, artifact_id: str, version: int | None = None, output: str | None = None,
+    *, attempt: str | None = None,
 ) -> dict | bytes:
     if version is not None and (type(version) is not int or version < 1):
         raise InvalidInput("--version must be a positive integer")
+    if attempt is not None:
+        if not isinstance(attempt, str) or not attempt.strip():
+            raise InvalidInput("--attempt must not be empty")
+        attempt = attempt.strip()
+    if version is not None and attempt is not None:
+        raise InvalidInput("give either --version or --attempt, not both")
     base, token = _settings(url, home)
     selector = version if version is not None else "latest"
     path = f"/api/artifacts/{quote(artifact_id, safe='')}/versions/{selector}/content"
+    if attempt is not None:
+        path += f"?attempt={quote(attempt, safe='')}"
     raw, _ = _call("GET", base, token, path, client="cli")
     if output is None:
         return raw
@@ -395,7 +404,10 @@ def get_artifact(
         raise InvalidInput(f"output file already exists: {target}") from None
     except OSError as error:
         raise InvalidInput(f"cannot write output file {target}: {error.strerror or error}") from None
-    return {"artifact_id": artifact_id, "version": selector, "path": str(target), "size_bytes": len(raw)}
+    result = {"artifact_id": artifact_id, "version": selector, "path": str(target), "size_bytes": len(raw)}
+    if attempt is not None:
+        result["attempt_id"] = attempt
+    return result
 
 
 def apply_artifact(
