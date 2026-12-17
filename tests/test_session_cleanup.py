@@ -402,6 +402,37 @@ class SessionCleanupTest(ServiceCase):
         self.assertEqual(self.orca.releases, [])
         self.assertEqual(self.orca.stops, [])
 
+    def _real_shared_lane_record(self, dispatch):
+        """What a live host reports for a reused lane terminal after the attempt reported done over HTTP."""
+        record = self.orca.dispatches[dispatch]
+        record.update(state="ready", activity="unknown", liveness="unverifiable",
+                      ownership="external", retained_reason="user_requested")
+        self.orca.add_terminal(record["assignee_handle"], "lane-2", "agy")
+
+    def test_shared_terminal_worktree_leaves_on_board_state_when_host_worker_never_settles(self):
+        _, attempt, dispatch, manager, copy = self._shared_worktree_attempt(done=True)
+        self._real_shared_lane_record(dispatch)
+        dispatcher = Dispatcher(self.seed, {"orca-orchestration": self.worker}, worktrees=manager, log=lambda _line: None)
+        dispatcher.manage_sessions()
+        removed = dispatcher.manage_worktrees()
+        self.assertEqual([r["attempt_id"] for r in removed], [attempt])
+        self.assertFalse(copy.exists())
+        self.assertEqual((self.orca.releases, self.orca.stops, self.orca.closed), ([], [], []))
+
+    def test_shared_terminal_worktree_is_kept_for_working_question_or_user_kept(self):
+        for change in ({"activity": "working"}, {"agent_wait": {"reason": "question"}},
+                       {"retained_reason": "user_kept"}):
+            with self.subTest(change=change):
+                _, attempt, dispatch, manager, copy = self._shared_worktree_attempt(done=True)
+                self._real_shared_lane_record(dispatch)
+                self.orca.dispatches[dispatch].update(change)
+                dispatcher = Dispatcher(self.seed, {"orca-orchestration": self.worker}, worktrees=manager,
+                                        log=lambda _line: None)
+                dispatcher.manage_sessions()
+                self.assertEqual(dispatcher.manage_worktrees(), [])
+                self.assertEqual(self.seed.get_attempt(attempt)["worktree"]["state"], "captured")
+                self.assertTrue(copy.is_dir())
+
     def test_shared_terminal_worktree_is_kept_while_card_is_not_done(self):
         _, attempt, _, manager, copy = self._shared_worktree_attempt(done=False, activity="done")
         dispatcher = Dispatcher(self.seed, {"orca-orchestration": self.worker}, worktrees=manager, log=lambda _line: None)

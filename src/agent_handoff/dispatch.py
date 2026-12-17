@@ -670,12 +670,15 @@ class Dispatcher:
         return self._host_quiet(view) and not self.checks_pending(view)
 
     def _shared_worktree_ready(self, view: dict, transport) -> bool:
-        """A shared-terminal attempt never closes its terminal, so its worktree leaves once the card is done and the host worker is settled and not busy."""
+        """A shared-terminal attempt never closes its terminal, so its worktree leaves once the card is done and
+        the board holds the attempt's result. The attempt reports over HTTP, so the host worker of a reused lane
+        terminal never settles (state stays "ready", activity "unknown"); only an explicit busy, waiting or
+        user-kept signal from the host holds the worktree back."""
         from . import views
 
         if views.derive_status(self.board.store.conn, view["task_id"], self.board)["status"] != "done":
             return False
-        if self.checks_pending(view):
+        if view["state"] not in TERMINAL_STATES or self.checks_pending(view):
             return False
         ref = _latest_ref(view)
         if not ref:
@@ -688,9 +691,8 @@ class Dispatcher:
                 return False
             if host is None or host["keep_open"] or host["open_question"]:
                 return False
-            if host["state"] not in ("succeeded", "failed"):
-                return False
-            return bool(host["gone"] or host["activity"] in ("idle", "done"))
+            # "retained / user_requested" marks a lane terminal, not a user's keep: only "user_kept" (keep_open) holds.
+            return bool(host["gone"] or host["activity"] != "working")
         return self._host_quiet(view)
 
     def _host_quiet(self, view: dict) -> bool:
