@@ -85,7 +85,218 @@ def split_ref(session_ref: str) -> tuple[str, str]:
     return name, worktree or "current"
 
 
-class OrcaWorkerTransport:
+class ProfileRoutingMixin:
+    """Shared profile/pool model routing, quota reading, preview, and stop-cause blocking for profile transports."""
+
+    _registry: AgentRegistry
+    _quota: QuotaReader
+    _clock: Callable[[], datetime]
+
+    def _route_for_send(
+        self,
+        name: str,
+        pooled: bool,
+        profile: AgentProfile | None,
+        active: dict | None,
+        hints: dict | None,
+        *,
+        eligible: Callable[[AgentProfile], bool] | None = None,
+    ) -> tuple[AgentProfile, str | None]:
+        """Choose the profile (for pools) and model, recording routing events and timings in `hints`."""
+        routing_events = hints.get("routing_events") if hints is not None else None
+        timings = hints.get("timings_ms") if hints is not None else None
+        routing_started = time.monotonic()
+        outcome = "routing_error"
+        model: str | None = None
+        try:
+            if pooled:
+                profile, choice = self._resolve_pool(name, hints, fresh=True, eligible=eligible)
+                model = choice.model
+                if hints is not None:
+                    hints["choice"] = self._choice_record(profile, choice, pooled=True)
+            else:
+                assert profile is not None and active is not None
+                model = self._choose_model(profile, active, hints, fresh=True)
+            outcome = "selected" if profile.model_tiers else "fixed_profile"
+            return profile, model
+        except TransportError as error:
+            outcome = error.code
+            raise
+        finally:
+            if routing_events is not None:
+                requested_tier = hints.get("tier") or "auto"
+                detail = {"pooled": pooled,
+                          "requested_tier": requested_tier if requested_tier in ("auto", "strong", "balanced", "fast")
+                          else "invalid"}
+                choice_info = hints.get("choice")
+                if outcome == "selected" and choice_info and profile is not None:
+                    detail.update(model=choice_info["model"], tier=choice_info["tier"],
+                                  provider=profile.agent_cli, downgraded=choice_info["downgraded"])
+                    detail.update({f"{key}_pct": round(value * 100, 2)
+                                   for key, value in choice_info.get("quota_before", {}).items()})
+                elif outcome == "fixed_profile" and profile is not None:
+                    detail.update(provider=profile.agent_cli)
+                    if model is not None:
+                        detail["model"] = model
+                routing_events.append(("model_route", outcome, detail, int((time.monotonic() - routing_started) * 1000)))
+            if timings is not None:
+                timings["model_routing"] = int((time.monotonic() - routing_started) * 1000)
+
+    def _route(self, profile: AgentProfile, active: dict, role: str | None, tier: str, *, fresh: bool = False, routing_events=None):
+        """Choose from the account's quota groups and skip groups paused by the runtime."""
+        command = quota_command_of(profile)
+        snapshot = self._quota.read(command, fresh=fresh) if command else None
+        catalog = self._quota.catalog(command) if command else ModelCatalog({})
+        if command and snapshot is None:
+            if routing_events is not None:
+                routing_events.append(("model_route_account", "quota_unreadable", {"provider": profile.agent_cli}, None))
+            raise TransportError("the account's quota could not be read", code="quota_unreadable")
+        config = RouterConfig(profile.model_tiers, profile.role_tiers, profile.reserve_weekly, profile.reserve_five_hour)
+        blocked = {key for key in active if key != "*"}
+        paused_groups = set()
+        if snapshot is not None:
+            paused_groups = {
+                group.name for model in blocked if active[model].get("cause") == "quota"
+                if (group := snapshot.group_of(catalog, model)) is not None
+            }
+            for ranks in config.tiers.values():
+                for rank in ranks:
+                    for model in rank:
+                        group = snapshot.group_of(catalog, model)
+                        if group is not None and group.name in paused_groups:
+                            blocked.add(model)
+        rejected = {} if routing_events is not None else None
+        outcome = "routing_error"
+        try:
+            choice = choose_model(config, role=role, tier=None if tier == "auto" else tier, snapshot=snapshot,
+                                  catalog=catalog, blocked=blocked, now=self._clock(), allow_unknown=command is None,
+                                  rejected=rejected)
+            outcome = "eligible"
+            return choice
+        except NoModelAvailable as error:
+            outcome = error.code
+            raise TransportError(str(error), code="no_model_available") from error
+        finally:
+            if routing_events is not None:
+                detail = {"provider": profile.agent_cli, "quota_read": snapshot is not None,
+                          "paused_quota_groups": len(paused_groups)}
+                detail.update({reason: len(models) for reason, models in rejected.items()})
+                routing_events.append(("model_route_account", outcome, detail, None))
+
+    @staticmethod
+    def _choice_record(profile: AgentProfile, choice, pooled: bool = False) -> dict:
+        reason = f"account {profile.name}, {choice.reason}" if pooled else choice.reason
+        record = {"profile": profile.name, "model": choice.model, "tier": choice.tier, "group": choice.group,
+                  "reason": reason, "downgraded": choice.downgraded}
+        if choice.weekly is not None:
+            record["quota_before"] = {"weekly": choice.weekly, "five_hour": choice.five_hour}
+        return record
+
+    def quota_reading(self, choice: dict) -> dict | None:
+        """What the account has left in the chosen model's group now, asked of the account itself (not memory).
+
+        Read once after an attempt ends, so the report can show what the work cost. Raises TransportError when the
+        account cannot be read."""
+        try:
+            profile = self._registry.get(str(choice.get("profile") or ""))
+        except BoardError:
+            return None
+        command = quota_command_of(profile)
+        if not command:
+            return None
+        snapshot = self._quota.read(command, fresh=True)
+        group = snapshot.group_of(self._quota.catalog(command), str(choice.get("model") or "")) if snapshot else None
+        if group is None:
+            raise TransportError("the account's quota could not be read", code="quota_unreadable")
+        now = self._clock()
+        return {"group": group.name, "weekly": window_left(group.weekly, now), "five_hour": window_left(group.five_hour, now)}
+
+    def _choose_model(self, profile: AgentProfile, active: dict, hints: dict | None, *, fresh: bool = False) -> str | None:
+        """Route tiered profiles by quota, using Auto when the caller did not choose a tier."""
+        if not profile.model_tiers:
+            return pick_listed_model(profile, active)
+        options = hints or {}
+        choice = self._route(profile, active, options.get("role"), options.get("tier") or "auto", fresh=fresh,
+                             routing_events=options.get("routing_events"))
+        if hints is not None:
+            hints["choice"] = self._choice_record(profile, choice)
+        return choice.model
+
+    def _resolve_pool(
+        self,
+        pool_ref: str,
+        hints: dict | None,
+        *,
+        fresh: bool = False,
+        eligible: Callable[[AgentProfile], bool] | None = None,
+    ):
+        """The account of a pool that suits the task best, with the model chosen on it.
+
+        Prefer a verified reading, then an account that can serve the wanted tier, then the group with more room.
+        Ties go to the first account by name."""
+        pool = pool_ref[len("pool:"):]
+        role, tier = (hints or {}).get("role"), (hints or {}).get("tier") or "auto"
+        routing_events = (hints or {}).get("routing_events")
+        ranked = []
+        for index, member in enumerate(self._registry.pool_members(pool)):
+            try:
+                profile, active = self._registry.gate(member.name)
+                if not profile.model_tiers or (eligible is not None and not eligible(profile)):
+                    continue
+            except TransportError as error:
+                if routing_events is not None:
+                    routing_events.append(("model_route_account", error.code, {"provider": member.agent_cli}, None))
+                continue
+            try:
+                choice = self._route(profile, active, role, tier, fresh=fresh, routing_events=routing_events)
+            except TransportError:
+                continue
+            room = choice.headroom if choice.headroom is not None else -1.0
+            ranked.append((choice.headroom is not None, not choice.downgraded, room, -index, profile, choice))
+        if not ranked:
+            raise TransportError(f"no account in pool {pool!r} has a model available for this task",
+                                 code="no_model_available")
+        best = max(ranked, key=lambda r: r[:4])
+        return best[4], best[5]
+
+    def preview(self, name: str, role: str | None, tier: str | None) -> dict:
+        """What a send to `name` (a profile or a pool) would run on right now, and the quota it saw. Reads quota;
+        starts nothing."""
+        hints = {"role": role, "tier": tier or "auto"}
+        if is_pool_ref(name):
+            profile, choice = self._resolve_pool(name, hints)
+            hints["choice"] = self._choice_record(profile, choice, pooled=True)
+            members = [m for m in self._registry.pool_members(name[len("pool:"):]) if m.model_tiers]
+        else:
+            profile, active = self._registry.gate(name)
+            if not profile.model_tiers:
+                raise TransportError(f"agent {name!r} lists no models by tier", code="invalid_request")
+            self._choose_model(profile, active, hints)
+            members = [profile]
+        now = self._clock()
+        groups = []
+        for member in members:
+            command = quota_command_of(member)
+            snapshot = self._quota.read(command) if command else None
+            for g in [] if snapshot is None else snapshot.groups:
+                groups.append({"account": member.name, "name": g.name,
+                               "weekly": round(window_left(g.weekly, now) * 100),
+                               "five_hour": round(window_left(g.five_hour, now) * 100)})
+        return {"choice": hints["choice"], "quota": groups}
+
+    def _apply_stop_cause(self, session_ref: str, ref: dict, found: dict) -> None:
+        name = ref.get("profile") or split_ref(session_ref)[0]  # a pool send ran on one account of the pool
+        try:
+            if found["cause"] == "quota":
+                model = ref.get("model") or self._registry.get(name).model
+                self._registry.block(name, "quota", model=model, until=reset_time(found.get("reset_seconds")))
+            else:
+                self._registry.block(name, found["cause"])
+        except BoardError:
+            pass  # the profile was removed meanwhile: the stall still carries its cause
+
+
+class OrcaWorkerTransport(ProfileRoutingMixin):
     def __init__(
         self,
         cli: OrcaCli,
@@ -258,39 +469,7 @@ class OrcaWorkerTransport:
                                  reused_terminal=ran is not None and ran.launch == "terminal")
 
         timings = hints.get("timings_ms") if hints is not None else None
-        routing_started = time.monotonic()
-        outcome = "routing_error"
-        try:
-            if pooled:
-                profile, choice = self._resolve_pool(name, hints, fresh=True)
-                model = choice.model
-                if hints is not None:
-                    hints["choice"] = self._choice_record(profile, choice, pooled=True)
-            else:
-                model = self._choose_model(profile, active, hints, fresh=True)
-            outcome = "selected" if profile.model_tiers else "fixed_profile"
-        except TransportError as error:
-            outcome = error.code
-            raise
-        finally:
-            if routing_events is not None:
-                requested_tier = hints.get("tier") or "auto"
-                detail = {"pooled": pooled,
-                          "requested_tier": requested_tier if requested_tier in ("auto", "strong", "balanced", "fast")
-                          else "invalid"}
-                choice_info = hints.get("choice")
-                if outcome == "selected" and choice_info:
-                    detail.update(model=choice_info["model"], tier=choice_info["tier"],
-                                  provider=profile.agent_cli, downgraded=choice_info["downgraded"])
-                    detail.update({f"{key}_pct": round(value * 100, 2)
-                                   for key, value in choice_info.get("quota_before", {}).items()})
-                elif outcome == "fixed_profile":
-                    detail.update(provider=profile.agent_cli)
-                    if model is not None:
-                        detail["model"] = model
-                routing_events.append(("model_route", outcome, detail, int((time.monotonic() - routing_started) * 1000)))
-            if timings is not None:
-                timings["model_routing"] = int((time.monotonic() - routing_started) * 1000)
+        profile, model = self._route_for_send(name, pooled, None if pooled else profile, None if pooled else active, hints)
         terminal = None
         if profile.launch == "terminal":
             lane, lane_key = self._lane(profile, model, worktree)
@@ -334,116 +513,6 @@ class OrcaWorkerTransport:
                             profile=profile.name)
         return self._receipt(request_id, found, state=started.state, reused_terminal=profile.launch == "terminal")
 
-    def _route(self, profile: AgentProfile, active: dict, role: str | None, tier: str, *, fresh: bool = False, routing_events=None):
-        """Choose from the account's quota groups and skip groups paused by the runtime."""
-        command = quota_command_of(profile)
-        snapshot = self._quota.read(command, fresh=fresh) if command else None
-        catalog = self._quota.catalog(command) if command else ModelCatalog({})
-        if command and snapshot is None:
-            if routing_events is not None:
-                routing_events.append(("model_route_account", "quota_unreadable", {"provider": profile.agent_cli}, None))
-            raise TransportError("the account's quota could not be read", code="quota_unreadable")
-        config = RouterConfig(profile.model_tiers, profile.role_tiers, profile.reserve_weekly, profile.reserve_five_hour)
-        blocked = {key for key in active if key != "*"}
-        paused_groups = set()
-        if snapshot is not None:
-            paused_groups = {
-                group.name for model in blocked if active[model].get("cause") == "quota"
-                if (group := snapshot.group_of(catalog, model)) is not None
-            }
-            for ranks in config.tiers.values():
-                for rank in ranks:
-                    for model in rank:
-                        group = snapshot.group_of(catalog, model)
-                        if group is not None and group.name in paused_groups:
-                            blocked.add(model)
-        rejected = {} if routing_events is not None else None
-        outcome = "routing_error"
-        try:
-            choice = choose_model(config, role=role, tier=None if tier == "auto" else tier, snapshot=snapshot,
-                                  catalog=catalog, blocked=blocked, now=self._clock(), allow_unknown=command is None,
-                                  rejected=rejected)
-            outcome = "eligible"
-            return choice
-        except NoModelAvailable as error:
-            outcome = error.code
-            raise TransportError(str(error), code="no_model_available") from error
-        finally:
-            if routing_events is not None:
-                detail = {"provider": profile.agent_cli, "quota_read": snapshot is not None,
-                          "paused_quota_groups": len(paused_groups)}
-                detail.update({reason: len(models) for reason, models in rejected.items()})
-                routing_events.append(("model_route_account", outcome, detail, None))
-
-    @staticmethod
-    def _choice_record(profile: AgentProfile, choice, pooled: bool = False) -> dict:
-        reason = f"account {profile.name}, {choice.reason}" if pooled else choice.reason
-        record = {"profile": profile.name, "model": choice.model, "tier": choice.tier, "group": choice.group,
-                  "reason": reason, "downgraded": choice.downgraded}
-        if choice.weekly is not None:
-            record["quota_before"] = {"weekly": choice.weekly, "five_hour": choice.five_hour}
-        return record
-
-    def quota_reading(self, choice: dict) -> dict | None:
-        """What the account has left in the chosen model's group now, asked of the account itself (not memory).
-
-        Read once after an attempt ends, so the report can show what the work cost. Raises TransportError when the
-        account cannot be read."""
-        try:
-            profile = self._registry.get(str(choice.get("profile") or ""))
-        except BoardError:
-            return None
-        command = quota_command_of(profile)
-        if not command:
-            return None
-        snapshot = self._quota.read(command, fresh=True)
-        group = snapshot.group_of(self._quota.catalog(command), str(choice.get("model") or "")) if snapshot else None
-        if group is None:
-            raise TransportError("the account's quota could not be read", code="quota_unreadable")
-        now = self._clock()
-        return {"group": group.name, "weekly": window_left(group.weekly, now), "five_hour": window_left(group.five_hour, now)}
-
-    def _choose_model(self, profile: AgentProfile, active: dict, hints: dict | None, *, fresh: bool = False) -> str | None:
-        """Route tiered profiles by quota, using Auto when the caller did not choose a tier."""
-        if not profile.model_tiers:
-            return pick_listed_model(profile, active)
-        options = hints or {}
-        choice = self._route(profile, active, options.get("role"), options.get("tier") or "auto", fresh=fresh,
-                             routing_events=options.get("routing_events"))
-        if hints is not None:
-            hints["choice"] = self._choice_record(profile, choice)
-        return choice.model
-
-    def _resolve_pool(self, pool_ref: str, hints: dict | None, *, fresh: bool = False):
-        """The account of a pool that suits the task best, with the model chosen on it.
-
-        Prefer a verified reading, then an account that can serve the wanted tier, then the group with more room.
-        Ties go to the first account by name."""
-        pool = pool_ref[len("pool:"):]
-        role, tier = (hints or {}).get("role"), (hints or {}).get("tier") or "auto"
-        routing_events = (hints or {}).get("routing_events")
-        ranked = []
-        for index, member in enumerate(self._registry.pool_members(pool)):
-            try:
-                profile, active = self._registry.gate(member.name)
-                if not profile.model_tiers:
-                    continue
-            except TransportError as error:
-                if routing_events is not None:
-                    routing_events.append(("model_route_account", error.code, {"provider": member.agent_cli}, None))
-                continue
-            try:
-                choice = self._route(profile, active, role, tier, fresh=fresh, routing_events=routing_events)
-            except TransportError:
-                continue
-            room = choice.headroom if choice.headroom is not None else -1.0
-            ranked.append((choice.headroom is not None, not choice.downgraded, room, -index, profile, choice))
-        if not ranked:
-            raise TransportError(f"no account in pool {pool!r} has a model available for this task",
-                                 code="no_model_available")
-        best = max(ranked, key=lambda r: r[:4])
-        return best[4], best[5]
-
     def _profile_of(self, found: FoundWorker, given: AgentProfile | None) -> AgentProfile | None:
         """The profile that ran a worker: the one the send named, else the one the host record names."""
         if given is not None:
@@ -452,31 +521,6 @@ class OrcaWorkerTransport:
             return self._registry.get(found.profile) if found.profile else None
         except BoardError:
             return None
-
-    def preview(self, name: str, role: str | None, tier: str | None) -> dict:
-        """What a send to `name` (a profile or a pool) would run on right now, and the quota it saw. Reads quota;
-        starts nothing."""
-        hints = {"role": role, "tier": tier or "auto"}
-        if is_pool_ref(name):
-            profile, choice = self._resolve_pool(name, hints)
-            hints["choice"] = self._choice_record(profile, choice, pooled=True)
-            members = [m for m in self._registry.pool_members(name[len("pool:"):]) if m.model_tiers]
-        else:
-            profile, active = self._registry.gate(name)
-            if not profile.model_tiers:
-                raise TransportError(f"agent {name!r} lists no models by tier", code="invalid_request")
-            self._choose_model(profile, active, hints)
-            members = [profile]
-        now = self._clock()
-        groups = []
-        for member in members:
-            command = quota_command_of(member)
-            snapshot = self._quota.read(command) if command else None
-            for g in [] if snapshot is None else snapshot.groups:
-                groups.append({"account": member.name, "name": g.name,
-                               "weekly": round(window_left(g.weekly, now) * 100),
-                               "five_hour": round(window_left(g.five_hour, now) * 100)})
-        return {"choice": hints["choice"], "quota": groups}
 
     def close_idle_lanes(self, max_idle_seconds: float = 7200.0, now_ms: float | None = None) -> list[str]:
         """Close the lane terminals (one per model of a terminal profile) that have printed nothing for a long time.
@@ -661,17 +705,6 @@ class OrcaWorkerTransport:
             return self._orchestration.worker_tail(dispatch_id, limit=limit)
         except TransportError:
             return []
-
-    def _apply_stop_cause(self, session_ref: str, ref: dict, found: dict) -> None:
-        name = ref.get("profile") or split_ref(session_ref)[0]  # a pool send ran on one account of the pool
-        try:
-            if found["cause"] == "quota":
-                model = ref.get("model") or self._registry.get(name).model
-                self._registry.block(name, "quota", model=model, until=reset_time(found.get("reset_seconds")))
-            else:
-                self._registry.block(name, found["cause"])
-        except BoardError:
-            pass  # the profile was removed meanwhile: the stall still carries its cause
 
     def diagnose_stop(self, session_ref: str, ref: dict) -> dict | None:
         """Read the end of a stopped worker's terminal and say why it stopped, or None when nothing is recognised.

@@ -185,7 +185,7 @@ def build_parser() -> argparse.ArgumentParser:
         dispatch.add_parser(name)
     for name in ("run", "recover", "observe", "collect"):
         command = dispatch.add_parser(name)
-        command.add_argument("--adapter", default="orca-terminal", choices=("orca-terminal", "orca-orchestration"))
+        command.add_argument("--adapter", default="orca-terminal", choices=("orca-terminal", "orca-orchestration", "subprocess"))
         if name == "recover":
             command.add_argument("--lease-seconds", type=float, default=60.0)
     remote = groups.add_parser("remote", help="report back to a running board service over HTTP (what dispatched agents use)")
@@ -686,6 +686,7 @@ def _make_dispatcher(board: Board, home: str, lock: bool = True, remote_url: str
     from .orca_terminal import OrcaTerminalTransport
     from .orca_worker_transport import OrcaWorkerTransport
     from .prompts import ContextPrompt
+    from .subprocess_transport import SubprocessTransport
 
     if lock:
         # A command that runs dispatch passes is the only process doing so; a dispatching service holds this too.
@@ -694,11 +695,16 @@ def _make_dispatcher(board: Board, home: str, lock: bool = True, remote_url: str
         held = DispatcherLock(home)
         held.acquire()
         _HELD_LOCKS.append(held)
+    home_path = Path(home).expanduser()
+    registry = AgentRegistry(home_path / "agents.json")
     cli = OrcaCli(sender=sender)
     transports = {
         "orca-terminal": OrcaTerminalTransport(cli),
         "orca-orchestration": OrcaWorkerTransport(
-            cli, AgentRegistry(Path(home).expanduser() / "agents.json"), namespace=board.instance_id(), quota=quota
+            cli, registry, namespace=board.instance_id(), quota=quota
+        ),
+        "subprocess": SubprocessTransport(
+            registry, namespace=board.instance_id(), quota=quota
         ),
     }
     from .worktree_manager import GitWorktreeHost, OrcaWorktreeHost, WorktreeManager
