@@ -22,7 +22,7 @@ class KeepOpenTest(ServiceCase):
     def setUp(self):
         TempDirTestCase.setUp(self)
         registry = AgentRegistry(self.tmp / "agents.json")
-        registry.add(AgentProfile(name="codex-main", orca_agent="codex", model="gpt-6-luna"))
+        registry.add(AgentProfile(name="codex-main", agent_cli="codex", model="gpt-6-luna"))
         self.orca = FakeOrchestration()
         self.worker = OrcaWorkerTransport(OrcaCli(binary="/fake/orca", runner=self.orca), registry, namespace="t")
         self.fake = FakeTransport()
@@ -110,7 +110,7 @@ class KeepOpenTest(ServiceCase):
 
     def test_a_shared_terminal_has_no_keep_open_button_because_it_is_never_closed(self):
         registry = AgentRegistry(self.tmp / "agents.json")
-        registry.add(AgentProfile(name="agy2", orca_agent="antigravity", launch="terminal",
+        registry.add(AgentProfile(name="agy2", agent_cli="antigravity", launch="terminal",
                                   terminal_title="agy2", launch_command="agy2"))
         task, attempt = self.delegated_attempt(target={"adapter": "orca-orchestration", "session_ref": "agy2"})
         self.assertEqual(self.session(task),

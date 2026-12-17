@@ -23,6 +23,9 @@ from .errors import InvalidInput, NotFound, TransportError
 from .file_lock import file_lock
 
 LAUNCH_MODES = ("new", "terminal")
+HOSTS = ("orca", "subprocess")
+SUBPROCESS_CLIS = ("claude", "codex")
+MAX_LAUNCH_ARGS = 12
 _NAME = re.compile(r"^[a-z0-9][a-z0-9_-]{0,39}$")
 # Typed into a shell, so only plain words, paths, flags and key=value are allowed: no quoting, no operators.
 ROLES = ("planner", "researcher", "implementer", "verifier", "recorder")
@@ -34,14 +37,17 @@ _COMMAND = re.compile(r"^[A-Za-z0-9_./=:@,+-]+( [A-Za-z0-9_./=:@,+-]+){0,7}$")
 @dataclass(frozen=True)
 class AgentProfile:
     name: str
-    orca_agent: str  # Orca agent id, for example codex, claude, antigravity
-    launch: str = "new"  # new: Orca opens a fresh agent; terminal: reuse a terminal the user prepared
+    agent_cli: str  # agent CLI id, for example codex, claude, antigravity
+    host: str = "orca"  # where the agent runs: orca or subprocess
+    launch: str = "new"  # new: open a fresh agent; terminal: reuse a terminal the user prepared
     model: str | None = None
     effort: str | None = None
     terminal_title: str | None = None  # launch=terminal: title of the prepared terminal to reuse
     # launch=terminal: command that starts the agent in a new terminal when none exists yet. Optional: without
     # it the board only reuses a terminal that is already there.
     launch_command: str | None = None
+    # host=subprocess: extra CLI words; each must match _WORD, at most 12. The board never adds permission flags itself.
+    launch_args: list[str] = field(default_factory=list)
     account: str | None = None  # free-text label of the login behind this profile (never a secret)
     enabled: bool = True
     expires_on: date | None = None
@@ -71,11 +77,22 @@ class AgentProfile:
     def validate(self) -> None:
         if not _NAME.match(self.name or ""):
             raise InvalidInput("agent name must be 1-40 chars of a-z, 0-9, '_' or '-'")
-        if not (self.orca_agent or "").strip():
-            raise InvalidInput("orca_agent must not be blank")
+        if not isinstance(self.agent_cli, str) or not self.agent_cli.strip():
+            raise InvalidInput("agent_cli must not be blank")
+        if self.host not in HOSTS:
+            raise InvalidInput(f"host must be one of {HOSTS}")
+        if not isinstance(self.launch_args, list):
+            raise InvalidInput("launch_args must be a list of plain words")
+        if self.launch_args:
+            if self.host != "subprocess":
+                raise InvalidInput("launch_args only applies to a subprocess-host profile")
+            if len(self.launch_args) > MAX_LAUNCH_ARGS:
+                raise InvalidInput(f"launch_args may contain at most {MAX_LAUNCH_ARGS} words")
+            if any(not isinstance(arg, str) or not _WORD.match(arg) for arg in self.launch_args):
+                raise InvalidInput("launch_args entries must be plain words, paths, flags or KEY=VALUE")
         if not isinstance(self.hold_for_quota, bool):
             raise InvalidInput("hold_for_quota must be a boolean")
-        if self.hold_for_quota and self.orca_agent != "codex":
+        if self.hold_for_quota and self.agent_cli != "codex":
             raise InvalidInput("hold_for_quota is only available for Codex profiles")
         if self.hold_for_quota and self.pool is not None:
             raise InvalidInput("hold_for_quota cannot be combined with pool membership")
@@ -83,6 +100,11 @@ class AgentProfile:
             raise InvalidInput("max_active must be an integer from 1 to 10")
         if self.launch not in LAUNCH_MODES:
             raise InvalidInput(f"launch must be one of {LAUNCH_MODES}")
+        if self.host == "subprocess":
+            if self.agent_cli not in SUBPROCESS_CLIS:
+                raise InvalidInput(f"subprocess host requires agent_cli to be one of {SUBPROCESS_CLIS}")
+            if self.launch != "new":
+                raise InvalidInput("subprocess host requires launch='new'")
         if self.launch == "new" and not self.model:
             raise InvalidInput("a profile that opens a new session needs a model: the host refuses to start one without")
         models = [self.model, *self.fallback_models]
@@ -146,10 +168,17 @@ class AgentProfile:
     @classmethod
     def from_json(cls, data: dict) -> "AgentProfile":
         known = {f.name for f in fields(cls)}
-        extra = set(data) - known
+        values = dict(data)
+        if "orca_agent" in values:
+            legacy = values.pop("orca_agent")
+            if "agent_cli" in values:
+                if values["agent_cli"] != legacy:
+                    raise InvalidInput("agent entry has conflicting agent_cli and orca_agent values")
+            else:
+                values["agent_cli"] = legacy
+        extra = set(values) - known
         if extra:
             raise InvalidInput(f"unknown agent fields: {sorted(extra)}")
-        values = dict(data)
         raw = values.get("expires_on")
         if raw:
             try:
@@ -197,6 +226,7 @@ class AgentRegistry:
             profile = AgentProfile.from_json(entry)
             profile.validate()
             profiles[profile.name] = profile
+        _validate_pool_hosts(profiles)
         return profiles
 
     def _save(self, profiles: dict[str, AgentProfile]) -> None:
@@ -235,6 +265,7 @@ class AgentRegistry:
                 profile = replace_fields(profile, **{field: getattr(previous, field) for field in preserve_reserves})
         profile.validate()
         profiles[profile.name] = profile
+        _validate_pool_hosts(profiles)
         self._save(profiles)
         return profile
 
@@ -357,11 +388,23 @@ def pick_listed_model(profile: AgentProfile, active: dict) -> str | None:
     return free[0]
 
 
+def _validate_pool_hosts(profiles: dict[str, AgentProfile]) -> None:
+    """Refuse pools whose members run on different hosts."""
+    hosts_by_pool: dict[str, str] = {}
+    for profile in profiles.values():
+        if profile.pool is None:
+            continue
+        existing = hosts_by_pool.get(profile.pool)
+        if existing is not None and existing != profile.host:
+            raise InvalidInput(f"pool {profile.pool!r} cannot mix hosts ({existing!r} and {profile.host!r})")
+        hosts_by_pool[profile.pool] = profile.host
+
+
 def quota_command_of(profile: AgentProfile) -> str | None:
     """The command that reads this profile's account quota, or None for agents that have no such reading."""
     if profile.quota_command:
         return profile.quota_command
-    if profile.orca_agent != "antigravity":
+    if profile.agent_cli != "antigravity":
         return None
     if profile.launch == "terminal" and profile.launch_command:
         return profile.launch_command.split()[0]

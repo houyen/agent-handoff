@@ -11,7 +11,7 @@ from agent_handoff.errors import InvalidInput, NotFound, TransportError
 
 
 def codex(**overrides) -> AgentProfile:
-    fields = dict(name="codex-main", orca_agent="codex", model="gpt-6-luna", effort="low")
+    fields = dict(name="codex-main", agent_cli="codex", model="gpt-6-luna", effort="low")
     fields.update(overrides)
     return AgentProfile(**fields)
 
@@ -28,7 +28,7 @@ class AgentRegistryTest(TempDirTestCase):
     def test_add_persists_and_reloads(self):
         self.registry.add(codex(expires_on=date(2026, 12, 25)))
         again = AgentRegistry(self.path).get("codex-main")
-        self.assertEqual(again.orca_agent, "codex")
+        self.assertEqual(again.agent_cli, "codex")
         self.assertEqual(again.expires_on, date(2026, 12, 25))
 
     def test_add_twice_is_rejected_and_replace_is_explicit(self):
@@ -72,7 +72,7 @@ class AgentRegistryTest(TempDirTestCase):
         bad = [
             codex(name="Bad Name"),
             codex(name=""),
-            codex(orca_agent=" "),
+            codex(agent_cli=" "),
             codex(launch="sideways"),
             codex(model=None, effort="low"),  # effort needs a model
             codex(launch="terminal", model="m", effort=None),  # model/effort cannot go with --terminal
@@ -84,9 +84,9 @@ class AgentRegistryTest(TempDirTestCase):
                     self.registry.add(profile)
 
     def test_terminal_launch_profile_is_valid_and_effort_is_optional_for_new_launches(self):
-        self.registry.add(AgentProfile(name="agy2", orca_agent="antigravity", launch="terminal",
+        self.registry.add(AgentProfile(name="agy2", agent_cli="antigravity", launch="terminal",
                                        terminal_title="agy2", account="second"))
-        self.registry.add(AgentProfile(name="agy", orca_agent="antigravity", model="gemini-3.8-flash-medium"))
+        self.registry.add(AgentProfile(name="agy", agent_cli="antigravity", model="gemini-3.8-flash-medium"))
         self.assertEqual([p.name for p in self.registry.list()], ["agy", "agy2"])
 
     def test_corrupt_file_is_an_error_not_an_empty_registry(self):
@@ -99,6 +99,93 @@ class AgentRegistryTest(TempDirTestCase):
                              encoding="utf-8")
         with self.assertRaises(InvalidInput):
             AgentRegistry(self.path).list()
+
+    def test_old_orca_agent_key_loads_as_agent_cli_and_saving_writes_only_new_keys(self):
+        self.path.write_text(
+            json.dumps({"agents": [{"name": "codex-old", "orca_agent": "codex", "model": "gpt-6-luna"}]}),
+            encoding="utf-8",
+        )
+        loaded = AgentRegistry(self.path).get("codex-old")
+        self.assertEqual(loaded.agent_cli, "codex")
+        self.assertEqual(loaded.host, "orca")
+        self.assertEqual(loaded.launch_args, [])
+        self.registry.set_enabled("codex-old", False)
+        saved = json.loads(self.path.read_text(encoding="utf-8"))["agents"][0]
+        self.assertEqual(saved["agent_cli"], "codex")
+        self.assertEqual(saved["host"], "orca")
+        self.assertEqual(saved["launch_args"], [])
+        self.assertNotIn("orca_agent", saved)
+
+    def test_both_agent_cli_and_orca_agent_matching_is_accepted_and_conflicting_is_rejected(self):
+        same = AgentProfile.from_json({
+            "name": "same", "agent_cli": "codex", "orca_agent": "codex", "model": "gpt-6-luna",
+        })
+        self.assertEqual(same.agent_cli, "codex")
+        with self.assertRaises(InvalidInput):
+            AgentProfile.from_json({
+                "name": "conflict", "agent_cli": "claude", "orca_agent": "codex", "model": "m1",
+            })
+        self.path.write_text(
+            json.dumps({"agents": [{"name": "conflict", "agent_cli": "claude", "orca_agent": "codex", "model": "m1"}]}),
+            encoding="utf-8",
+        )
+        with self.assertRaises(InvalidInput):
+            AgentRegistry(self.path).list()
+
+    def test_subprocess_host_validation_and_launch_args(self):
+        twelve = [f"--arg-{i}" for i in range(12)]
+        for cli_name in ("claude", "codex"):
+            profile = AgentProfile(
+                name=f"{cli_name}-sub", agent_cli=cli_name, host="subprocess", model="m1",
+                launch_args=twelve, hold_for_quota=(cli_name == "codex"),
+            )
+            self.registry.add(profile)
+            reloaded = AgentRegistry(self.path).get(profile.name)
+            self.assertEqual(reloaded.host, "subprocess")
+            self.assertEqual(reloaded.launch_args, twelve)
+
+        bad = [
+            AgentProfile(name="bad-host", agent_cli="codex", host="docker", model="m1"),
+            AgentProfile(name="bad-cli", agent_cli="antigravity", host="subprocess", model="m1"),
+            AgentProfile(name="bad-launch", agent_cli="claude", host="subprocess", launch="terminal", terminal_title="t"),
+            AgentProfile(name="bad-hold", agent_cli="claude", host="subprocess", model="m1", hold_for_quota=True),
+            AgentProfile(name="orca-args", agent_cli="codex", host="orca", model="m1", launch_args=["--foo"]),
+            AgentProfile(name="too-many", agent_cli="codex", host="subprocess", model="m1", launch_args=[*twelve, "--extra"]),
+            AgentProfile(name="bad-word-space", agent_cli="codex", host="subprocess", model="m1", launch_args=["--a b"]),
+            AgentProfile(name="bad-word-semi", agent_cli="codex", host="subprocess", model="m1", launch_args=["foo;rm"]),
+            AgentProfile(name="bad-word-empty", agent_cli="codex", host="subprocess", model="m1", launch_args=[""]),
+            AgentProfile(name="bad-type", agent_cli="codex", host="subprocess", model="m1", launch_args="--foo"),  # type: ignore[arg-type]
+        ]
+        for profile in bad:
+            with self.subTest(name=profile.name):
+                with self.assertRaises(InvalidInput):
+                    self.registry.add(profile)
+
+    def test_pool_cannot_mix_hosts_on_add_or_load(self):
+        self.registry.add(AgentProfile(name="orca-a", agent_cli="codex", host="orca", model="m1", pool="shared"))
+        with self.assertRaises(InvalidInput):
+            self.registry.add(AgentProfile(name="sub-a", agent_cli="codex", host="subprocess", model="m1", pool="shared"))
+        # A pool with homogeneous subprocess members is allowed.
+        self.registry.add(AgentProfile(name="sub-1", agent_cli="codex", host="subprocess", model="m1", pool="subpool"))
+        self.registry.add(AgentProfile(name="sub-2", agent_cli="codex", host="subprocess", model="m1", pool="subpool"))
+        with self.assertRaises(InvalidInput):
+            self.registry.add(AgentProfile(name="orca-b", agent_cli="codex", host="orca", model="m1", pool="subpool"))
+        # Replacing one of two members with a different host is refused; replacing a sole member succeeds.
+        with self.assertRaises(InvalidInput):
+            self.registry.add(
+                AgentProfile(name="sub-2", agent_cli="codex", host="orca", model="m1", pool="subpool"), replace=True
+            )
+        self.registry.add(
+            AgentProfile(name="orca-a", agent_cli="codex", host="subprocess", model="m1", pool="shared"), replace=True
+        )
+        # Hand-edited agents.json with mixed hosts in one pool is rejected on load.
+        bad_path = self.tmp / "mixed.json"
+        bad_path.write_text(json.dumps({"agents": [
+            {"name": "p1", "agent_cli": "codex", "host": "orca", "model": "m1", "pool": "mix"},
+            {"name": "p2", "agent_cli": "codex", "host": "subprocess", "model": "m1", "pool": "mix"},
+        ]}), encoding="utf-8")
+        with self.assertRaises(InvalidInput):
+            AgentRegistry(bad_path).list()
 
 
 class AgentCliTest(TempDirTestCase):
@@ -154,3 +241,35 @@ class AgentCliTest(TempDirTestCase):
         self.ok("agent", "add", "--name", "plain", "--orca-agent", "codex", "--model", "gpt-6-luna")
         refused = self.run_cli("agent", "route", "--name", "plain")
         self.assertNotEqual(refused.returncode, 0)
+
+    def test_agent_add_supports_agent_cli_host_launch_arg_and_hidden_orca_agent_alias(self):
+        added = self.ok(
+            "agent", "add", "--name", "claude-sub", "--agent-cli", "claude", "--host", "subprocess",
+            "--model", "claude-sonnet-4-6", "--launch-arg=--verbose", "--launch-arg", "mode=fast",
+        )
+        self.assertEqual(added["agent_cli"], "claude")
+        self.assertEqual(added["host"], "subprocess")
+        self.assertEqual(added["launch_args"], ["--verbose", "mode=fast"])
+        self.assertNotIn("orca_agent", added)
+
+        # Hidden alias --orca-agent still works and writes agent_cli.
+        legacy = self.ok("agent", "add", "--name", "legacy-codex", "--orca-agent", "codex", "--model", "gpt-6-luna")
+        self.assertEqual(legacy["agent_cli"], "codex")
+        self.assertEqual(legacy["host"], "orca")
+        self.assertNotIn("orca_agent", legacy)
+
+        # Conflicting --agent-cli and --orca-agent or missing both fail cleanly.
+        conflict = self.run_cli("agent", "add", "--name", "bad", "--agent-cli", "claude", "--orca-agent", "codex", "--model", "m1")
+        self.assertEqual(conflict.returncode, 2)
+        self.assertEqual(json.loads(conflict.stderr)["error"]["code"], "invalid_input")
+        missing = self.run_cli("agent", "add", "--name", "bad2", "--model", "m1")
+        self.assertEqual(missing.returncode, 2)
+        self.assertEqual(json.loads(missing.stderr)["error"]["code"], "invalid_input")
+
+        # --orca-agent is hidden from --help while --agent-cli, --host, --launch-arg are shown.
+        help_out = self.run_cli("agent", "add", "--help")
+        self.assertEqual(help_out.returncode, 0)
+        self.assertIn("--agent-cli", help_out.stdout)
+        self.assertIn("--host", help_out.stdout)
+        self.assertIn("--launch-arg", help_out.stdout)
+        self.assertNotIn("--orca-agent", help_out.stdout)

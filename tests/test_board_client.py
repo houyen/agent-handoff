@@ -126,7 +126,7 @@ class BoardClientCliTest(TempDirTestCase):
         self.registry.add(
             AgentProfile(
                 name="agy",
-                orca_agent="antigravity",
+                agent_cli="antigravity",
                 model="gemini-3.8-flash-high",
                 pool="antigravity",
                 model_tiers=TIERS,
@@ -136,7 +136,7 @@ class BoardClientCliTest(TempDirTestCase):
         self.registry.add(
             AgentProfile(
                 name="agy2",
-                orca_agent="antigravity",
+                agent_cli="antigravity",
                 launch="terminal",
                 terminal_title="agy2",
                 launch_command="agy2",
@@ -830,6 +830,31 @@ class BoardWaitClockTest(TempDirTestCase):
             board_client._read_user_token(bad_home)
         self.assertEqual(raised.exception.code, "missing_token")
         self.assertNotIn(sentinel, raised.exception.message)
+
+    def test_send_step_uses_adapter_for_profile_and_pool_host(self):
+        from agent_handoff import board_client
+
+        registry = AgentRegistry(self.home / "agents.json")
+        registry.add(AgentProfile(name="orca-one", agent_cli="codex", host="orca", model="gpt-6-luna", pool="orcapool"))
+        registry.add(AgentProfile(name="claude-sub", agent_cli="claude", host="subprocess", model="claude-sonnet-4-6", pool="subpool"))
+
+        sent_bodies: list[dict] = []
+
+        def fake_call(method, url, token, path, body=None, client=None):
+            sent_bodies.append(body)
+            return json.dumps({"ok": True, "result": {"attempt_ids": ["AT-1"]}}).encode("utf-8"), "application/json"
+
+        with mock.patch.object(board_client, "_call", side_effect=fake_call):
+            board_client.send_step("http://127.0.0.1:8765", self.home, "T-1", "T-1-S1", "orca-one", "none", "go")
+            board_client.send_step("http://127.0.0.1:8765", self.home, "T-1", "T-1-S1", "pool:orcapool", "none", "go")
+            board_client.send_step("http://127.0.0.1:8765", self.home, "T-1", "T-1-S1", "claude-sub", "none", "go")
+            board_client.send_step("http://127.0.0.1:8765", self.home, "T-1", "T-1-S1", "pool:subpool", "none", "go")
+            board_client.send_step("http://127.0.0.1:8765", self.home, "T-1", "T-1-S1", "unknown-agent", "none", "go")
+
+        self.assertEqual(
+            [b["target"]["adapter"] for b in sent_bodies],
+            ["orca-orchestration", "orca-orchestration", "subprocess", "subprocess", "orca-orchestration"],
+        )
 
 
 if __name__ == "__main__":

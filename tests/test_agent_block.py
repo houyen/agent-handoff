@@ -14,9 +14,9 @@ class AgentBlockTest(TempDirTestCase):
     def setUp(self):
         super().setUp()
         self.registry = AgentRegistry(self.tmp / "agents.json")
-        self.registry.add(AgentProfile(name="agy", orca_agent="antigravity", model="gemini-3.8-flash-high",
+        self.registry.add(AgentProfile(name="agy", agent_cli="antigravity", model="gemini-3.8-flash-high",
                                        fallback_models=["gemini-4-neon-low"]))
-        self.registry.add(AgentProfile(name="solo", orca_agent="codex", model="gpt-6-luna"))
+        self.registry.add(AgentProfile(name="solo", agent_cli="codex", model="gpt-6-luna"))
 
     def model(self, name="agy", now=NOW):
         return self.registry.usable_model(name, now=now)[1]
@@ -53,7 +53,7 @@ class AgentBlockTest(TempDirTestCase):
         self.assertEqual(raised.exception.code, "agent_auth_blocked")
 
     def test_a_profile_without_a_model_is_blocked_as_a_whole(self):
-        self.registry.add(AgentProfile(name="agy2", orca_agent="antigravity", launch="terminal", terminal_title="agy2"))
+        self.registry.add(AgentProfile(name="agy2", agent_cli="antigravity", launch="terminal", terminal_title="agy2"))
         self.registry.block("agy2", "quota", when=NOW)
         with self.assertRaises(TransportError):
             self.registry.usable_model("agy2", now=NOW)
@@ -75,7 +75,7 @@ class AgentBlockTest(TempDirTestCase):
     def test_replacing_a_profile_clears_its_blocks(self):
         # The usual fix for a spent quota is a different model: re-adding the profile is that decision.
         self.registry.block("solo", "quota", model="gpt-6-luna", when=NOW)
-        self.registry.add(AgentProfile(name="solo", orca_agent="codex", model="gpt-6.2-sol"), replace=True)
+        self.registry.add(AgentProfile(name="solo", agent_cli="codex", model="gpt-6.2-sol"), replace=True)
         self.assertEqual(self.model("solo"), "gpt-6.2-sol")
 
     def test_old_files_without_the_new_fields_still_load(self):
@@ -99,15 +99,15 @@ class ProfileValidationTest(TempDirTestCase):
 
     def test_a_new_session_profile_must_name_a_model_because_the_host_requires_one(self):
         with self.assertRaises(InvalidInput) as raised:
-            self.registry.add(AgentProfile(name="codex", orca_agent="codex"))
+            self.registry.add(AgentProfile(name="codex", agent_cli="codex"))
         self.assertIn("model", str(raised.exception))
 
     def test_fallback_models_need_a_model_and_a_new_session_and_no_repeats(self):
         for bad in (
-            AgentProfile(name="a", orca_agent="codex", model="m", fallback_models=["m"]),
-            AgentProfile(name="a", orca_agent="codex", model="m", fallback_models=["x", "x"]),
-            AgentProfile(name="a", orca_agent="antigravity", launch="terminal", terminal_title="t", fallback_models=["x"]),
-            AgentProfile(name="a", orca_agent="codex", model="m", fallback_models=[""]),
+            AgentProfile(name="a", agent_cli="codex", model="m", fallback_models=["m"]),
+            AgentProfile(name="a", agent_cli="codex", model="m", fallback_models=["x", "x"]),
+            AgentProfile(name="a", agent_cli="antigravity", launch="terminal", terminal_title="t", fallback_models=["x"]),
+            AgentProfile(name="a", agent_cli="codex", model="m", fallback_models=[""]),
         ):
             with self.assertRaises(InvalidInput):
                 self.registry.add(bad)

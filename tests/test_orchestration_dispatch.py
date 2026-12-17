@@ -15,7 +15,7 @@ class OrchestrationBase(base.DispatchBase):
     def setUp(self):
         super().setUp()
         self.registry = AgentRegistry(self.tmp / "agents.json")
-        self.registry.add(AgentProfile(name="codex-main", orca_agent="codex", model="gpt-6-luna", effort="low"))
+        self.registry.add(AgentProfile(name="codex-main", agent_cli="codex", model="gpt-6-luna", effort="low"))
         self.orca = FakeOrchestration()
         transport = OrcaWorkerTransport(OrcaCli(binary="/fake/orca", runner=self.orca), self.registry)
         self.dispatcher = Dispatcher(self.board, {"orca-orchestration": transport}, worker_id="w1")
@@ -77,7 +77,7 @@ class OrchestrationDispatchTest(OrchestrationBase):
         self.assertEqual(self.attempt(attempt["attempt_id"])["state"], "failed")
 
     def test_an_expired_agent_fails_the_attempt_with_its_own_code_and_starts_nothing(self):
-        self.registry.add(AgentProfile(name="codex-main", orca_agent="codex", model="m",
+        self.registry.add(AgentProfile(name="codex-main", agent_cli="codex", model="m",
                                        expires_on=date(2020, 1, 1)), replace=True)
         attempt = self.submit_and_send()
         self.assertEqual(attempt["state"], "failed")
@@ -226,7 +226,7 @@ class SessionLifecycleTest(OrchestrationBase):
         self.assertEqual(self.release_calls(), [])
 
     def test_a_shared_terminal_is_never_released_even_for_a_read_only_role(self):
-        self.registry.add(AgentProfile(name="agy2", orca_agent="antigravity", launch="terminal",
+        self.registry.add(AgentProfile(name="agy2", agent_cli="antigravity", launch="terminal",
                                        terminal_title="agy2", launch_command="agy2"))
         step = self.board.add_step(self.task, "look it up", "researcher")["step_id"]
         self.board.submit_intent(task_id=self.task, step_id=step,
@@ -540,7 +540,7 @@ class ServiceCollectTest(base.DispatchBase):
         from agent_handoff.service import AgentHandoffService
 
         registry = AgentRegistry(self.tmp / "agents.json")
-        registry.add(AgentProfile(name="codex-main", orca_agent="codex", model="gpt-6-luna"))
+        registry.add(AgentProfile(name="codex-main", agent_cli="codex", model="gpt-6-luna"))
         orca = FakeOrchestration()
         transport = OrcaWorkerTransport(OrcaCli(binary="/fake/orca", runner=orca), registry)
         self.board.close()
@@ -561,7 +561,7 @@ class ServiceCollectTest(base.DispatchBase):
         from agent_handoff.service import AgentHandoffService
 
         registry = AgentRegistry(self.tmp / "agents.json")
-        registry.add(AgentProfile(name="codex-main", orca_agent="codex", model="gpt-6-luna"))
+        registry.add(AgentProfile(name="codex-main", agent_cli="codex", model="gpt-6-luna"))
         orca = FakeOrchestration()
         transport = OrcaWorkerTransport(OrcaCli(binary="/fake/orca", runner=orca, sender=lambda: "term_board"), registry)
         self.board.close()

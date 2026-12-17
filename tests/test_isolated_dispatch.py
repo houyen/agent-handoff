@@ -19,7 +19,7 @@ class IsolatedBase(base.DispatchBase):
     def setUp(self):
         super().setUp()
         registry = AgentRegistry(self.tmp / "agents.json")
-        registry.add(AgentProfile(name="codex-main", orca_agent="codex", model="gpt-6-luna"))
+        registry.add(AgentProfile(name="codex-main", agent_cli="codex", model="gpt-6-luna"))
         self.orca = FakeOrchestration()
         self.orca.workspaces = self.tmp / "workspaces"
         self.orca.workspaces.mkdir()
@@ -142,7 +142,7 @@ class WorktreeApiTest(ServiceCase):
     def setUp(self):
         TempDirTestCase.setUp(self)
         registry = AgentRegistry(self.tmp / "agents.json")
-        registry.add(AgentProfile(name="codex-main", orca_agent="codex", model="gpt-6-luna"))
+        registry.add(AgentProfile(name="codex-main", agent_cli="codex", model="gpt-6-luna"))
         self.orca = FakeOrchestration()
         self.orca.workspaces = self.tmp / "workspaces"
         self.orca.workspaces.mkdir()

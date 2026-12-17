@@ -29,10 +29,10 @@ class FakeClock:
 def build(tmp, profiles=None, fake=None, namespace="", clock=None):
     registry = AgentRegistry(tmp / "agents.json")
     for profile in profiles or [
-        AgentProfile(name="codex-main", orca_agent="codex", model="gpt-6-luna", effort="low"),
-        AgentProfile(name="claude-main", orca_agent="claude", model="m1"),
-        AgentProfile(name="zsh-main", orca_agent="zsh", model="m1"),
-        AgentProfile(name="agy2", orca_agent="antigravity", launch="terminal", terminal_title="agy2"),
+        AgentProfile(name="codex-main", agent_cli="codex", model="gpt-6-luna", effort="low"),
+        AgentProfile(name="claude-main", agent_cli="claude", model="m1"),
+        AgentProfile(name="zsh-main", agent_cli="zsh", model="m1"),
+        AgentProfile(name="agy2", agent_cli="antigravity", launch="terminal", terminal_title="agy2"),
     ]:
         registry.add(profile)
     fake = fake or FakeOrchestration()
@@ -98,8 +98,8 @@ class WorkerTransportTest(TempDirTestCase):
         self.assertEqual(receipt.ref["model"], "gpt-6-luna")  # the model that ran, read back from the host record
 
     def test_expired_disabled_and_unknown_agents_get_their_own_error_and_receive_nothing(self):
-        self.registry.add(AgentProfile(name="old", orca_agent="codex", model="m", expires_on=date(2020, 1, 1)))
-        self.registry.add(AgentProfile(name="off", orca_agent="codex", model="m", enabled=False))
+        self.registry.add(AgentProfile(name="old", agent_cli="codex", model="m", expires_on=date(2020, 1, 1)))
+        self.registry.add(AgentProfile(name="off", agent_cli="codex", model="m", enabled=False))
         for name, code in (("old", "agent_expired"), ("off", "agent_disabled"), ("ghost", "unknown_agent")):
             with self.subTest(name=name):
                 self.assertEqual(self.transport.describe(name).attributes["unavailable_code"], code)
@@ -300,7 +300,7 @@ class AutoTerminalTest(TempDirTestCase):
     def setUp(self) -> None:
         super().setUp()
         self.clock = FakeClock()
-        self.profile = AgentProfile(name="agy2", orca_agent="antigravity", launch="terminal",
+        self.profile = AgentProfile(name="agy2", agent_cli="antigravity", launch="terminal",
                                     terminal_title="agy2", launch_command="agy2")
         self.transport, self.fake, self.registry = build(self.tmp, [self.profile], clock=self.clock)
 
@@ -352,7 +352,7 @@ class AutoTerminalTest(TempDirTestCase):
         self.assertEqual(len(self.fake.created_terminals()), 1)  # /work/a still finds t1
 
     def test_without_a_launch_command_a_missing_terminal_is_not_created(self):
-        self.registry.add(AgentProfile(name="agy3", orca_agent="antigravity", launch="terminal",
+        self.registry.add(AgentProfile(name="agy3", agent_cli="antigravity", launch="terminal",
                                        terminal_title="agy3"))
         self.assertFalse(self.transport.describe("agy3").live)
         with self.assertRaises(TransportError) as raised:
@@ -364,10 +364,10 @@ class AutoTerminalTest(TempDirTestCase):
         for bad in ("agy2; rm -rf /", "agy2 && x", "$(x)", "agy2 | tee", "`x`", "a\nb", ""):
             with self.subTest(bad=bad):
                 with self.assertRaises(InvalidInput):
-                    self.registry.add(AgentProfile(name="x", orca_agent="antigravity", launch="terminal",
+                    self.registry.add(AgentProfile(name="x", agent_cli="antigravity", launch="terminal",
                                                    terminal_title="x", launch_command=bad), replace=True)
         with self.assertRaises(InvalidInput):  # only meaningful for a reused terminal
-            self.registry.add(AgentProfile(name="y", orca_agent="codex", model="m", launch_command="codex"))
+            self.registry.add(AgentProfile(name="y", agent_cli="codex", model="m", launch_command="codex"))
 
     def test_new_terminal_waits_for_agent_identity_before_settling(self):
         self.fake.created_terminal_identity_delay = 3

@@ -235,7 +235,7 @@ class ArtifactAttemptCliAndServiceTest(TempDirTestCase):
         self.registry.add(
             AgentProfile(
                 name="agy",
-                orca_agent="antigravity",
+                agent_cli="antigravity",
                 model="gemini-3.8-flash-high",
                 pool="antigravity",
                 model_tiers=TIERS,
@@ -245,7 +245,7 @@ class ArtifactAttemptCliAndServiceTest(TempDirTestCase):
         self.registry.add(
             AgentProfile(
                 name="agy2",
-                orca_agent="antigravity",
+                agent_cli="antigravity",
                 launch="terminal",
                 terminal_title="agy2",
                 launch_command="agy2",

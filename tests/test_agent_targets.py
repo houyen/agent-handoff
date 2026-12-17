@@ -16,8 +16,8 @@ class ProfileTargetsTest(TempDirTestCase):
     def setUp(self):
         super().setUp()
         self.registry = AgentRegistry(self.tmp / "agents.json")
-        self.registry.add(AgentProfile(name="codex-main", orca_agent="codex", model="gpt-6-luna"))
-        self.registry.add(AgentProfile(name="agy", orca_agent="antigravity", model="gemini-3.8-flash-high"))
+        self.registry.add(AgentProfile(name="codex-main", agent_cli="codex", model="gpt-6-luna"))
+        self.registry.add(AgentProfile(name="agy", agent_cli="antigravity", model="gemini-3.8-flash-high"))
 
     def by_name(self):
         return {t["session_ref"]: t for t in profile_targets(self.registry)}
@@ -38,7 +38,7 @@ class ProfileTargetsTest(TempDirTestCase):
         self.assertIn("agent unblock", got["note"])
 
     def test_a_paused_model_with_a_fallback_leaves_the_profile_usable_and_says_which_model_will_run(self):
-        self.registry.add(AgentProfile(name="fb", orca_agent="antigravity", model="m1", fallback_models=["m2"]))
+        self.registry.add(AgentProfile(name="fb", agent_cli="antigravity", model="m1", fallback_models=["m2"]))
         self.registry.block("fb", "quota", model="m1")
         got = self.by_name()["fb"]
         self.assertTrue(got["usable"])
@@ -48,7 +48,7 @@ class ProfileTargetsTest(TempDirTestCase):
 
     def test_disabled_and_expired_profiles_are_listed_with_their_reason(self):
         self.registry.set_enabled("agy", False)
-        self.registry.add(AgentProfile(name="old", orca_agent="codex", model="gpt-6-luna", expires_on=datetime(2020, 1, 1).date()))
+        self.registry.add(AgentProfile(name="old", agent_cli="codex", model="gpt-6-luna", expires_on=datetime(2020, 1, 1).date()))
         got = self.by_name()
         self.assertEqual((got["agy"]["usable"], got["old"]["usable"]), (False, False))
         self.assertIn("disabled", got["agy"]["note"])
@@ -57,6 +57,32 @@ class ProfileTargetsTest(TempDirTestCase):
     def test_no_registry_file_means_no_profile_targets(self):
         self.assertEqual(profile_targets(AgentRegistry(self.tmp / "none.json")), [])
 
+    def test_subprocess_profile_and_pool_targets_carry_subprocess_adapter(self):
+        from agent_handoff.service import orca_targets_provider
+
+        self.registry.add(AgentProfile(
+            name="claude-sub", agent_cli="claude", host="subprocess", model="claude-sonnet-4-6",
+            pool="subpool", model_tiers={"strong": [["claude-opus-4-6"]]},
+        ))
+        self.registry.add(AgentProfile(
+            name="codex-sub", agent_cli="codex", host="subprocess", model="gpt-6-luna",
+            pool="subpool", model_tiers={"strong": [["gpt-6-luna"]]},
+        ))
+        by_ref = self.by_name()
+        self.assertEqual(by_ref["codex-main"]["adapter"], "orca-orchestration")
+        self.assertEqual(by_ref["claude-sub"]["adapter"], "subprocess")
+        self.assertEqual(by_ref["codex-sub"]["adapter"], "subprocess")
+        self.assertEqual(by_ref["pool:subpool"]["adapter"], "subprocess")
+
+        orca = FakeOrchestration()
+        orca.add_terminal("term_1", "live-claude", "claude")
+        provider = orca_targets_provider(self.registry, cli=OrcaCli(binary="/fake/orca", runner=orca))
+        provided = {t["session_ref"]: t for t in provider()["targets"]}
+        self.assertEqual(provided["term_1"]["adapter"], "orca-terminal")
+        self.assertEqual(provided["codex-main"]["adapter"], "orca-orchestration")
+        self.assertEqual(provided["claude-sub"]["adapter"], "subprocess")
+        self.assertEqual(provided["pool:subpool"]["adapter"], "subprocess")
+
 
 class ProfileDispatchTest(ServiceCase):
     """Choosing a profile and a worktree mode in the card becomes the target string the transport understands."""
@@ -64,7 +90,7 @@ class ProfileDispatchTest(ServiceCase):
     def setUp(self):
         TempDirTestCase.setUp(self)
         registry = AgentRegistry(self.tmp / "agents.json")
-        registry.add(AgentProfile(name="codex-main", orca_agent="codex", model="gpt-6-luna"))
+        registry.add(AgentProfile(name="codex-main", agent_cli="codex", model="gpt-6-luna"))
         self.orca = FakeOrchestration()
         transport = OrcaWorkerTransport(OrcaCli(binary="/fake/orca", runner=self.orca), registry, namespace="ns")
         self.registry = registry

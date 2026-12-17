@@ -43,9 +43,9 @@ class PoolBase(TempDirTestCase):
     def setUp(self):
         super().setUp()
         self.registry = AgentRegistry(self.tmp / "agents.json")
-        self.registry.add(AgentProfile(name="agy", orca_agent="antigravity", model="gemini-3.8-flash-high", pool="antigravity",
+        self.registry.add(AgentProfile(name="agy", agent_cli="antigravity", model="gemini-3.8-flash-high", pool="antigravity",
                                        model_tiers=TIERS, role_tiers=ROLE_TIERS))
-        self.registry.add(AgentProfile(name="agy2", orca_agent="antigravity", launch="terminal", terminal_title="agy2",
+        self.registry.add(AgentProfile(name="agy2", agent_cli="antigravity", launch="terminal", terminal_title="agy2",
                                        launch_command="agy2", pool="antigravity", model_tiers=TIERS, role_tiers=ROLE_TIERS))
         self.orca = FakeOrchestration()
         self.orca.rewrite_titles_to = "agy2"
@@ -158,12 +158,12 @@ class PoolRegistryTest(TempDirTestCase):
     def test_pool_names_are_plain_words_and_members_are_listed_in_order(self):
         registry = AgentRegistry(self.tmp / "agents.json")
         for name in ("b", "a"):
-            registry.add(AgentProfile(name=name, orca_agent="codex", model="m", pool="p"))
-        registry.add(AgentProfile(name="c", orca_agent="codex", model="m"))
+            registry.add(AgentProfile(name=name, agent_cli="codex", model="m", pool="p"))
+        registry.add(AgentProfile(name="c", agent_cli="codex", model="m"))
         self.assertEqual([p.name for p in registry.pool_members("p")], ["a", "b"])
         for bad in ("pool:x", "A B", ""):
             with self.assertRaises(InvalidInput):
-                registry.add(AgentProfile(name="d", orca_agent="codex", model="m", pool=bad), replace=True)
+                registry.add(AgentProfile(name="d", agent_cli="codex", model="m", pool=bad), replace=True)
 
 
 class PoolOnTheCardTest(ServiceCase):
@@ -172,7 +172,7 @@ class PoolOnTheCardTest(ServiceCase):
         self.registry = AgentRegistry(self.tmp / "agents.json")
         for name, kw in (("agy", {}), ("agy2", {"launch": "terminal", "terminal_title": "agy2", "launch_command": "agy2"})):
             self.registry.add(AgentProfile(
-                name=name, orca_agent="antigravity", pool="antigravity", model_tiers=TIERS, role_tiers=ROLE_TIERS,
+                name=name, agent_cli="antigravity", pool="antigravity", model_tiers=TIERS, role_tiers=ROLE_TIERS,
                 **({"model": "gemini-3.8-flash-high"} if not kw else kw)))
         self.orca = FakeOrchestration()
         self.orca.rewrite_titles_to = "agy2"
@@ -233,9 +233,9 @@ class SharedQuotaReaderTest(TempDirTestCase):
         from agent_handoff import cli as handoff_cli
 
         registry = AgentRegistry(self.home / "agents.json")
-        registry.add(AgentProfile(name="agy", orca_agent="antigravity", model="gemini-3.8-flash-high",
+        registry.add(AgentProfile(name="agy", agent_cli="antigravity", model="gemini-3.8-flash-high",
                                   pool="antigravity", model_tiers=TIERS, role_tiers=ROLE_TIERS))
-        registry.add(AgentProfile(name="agy2", orca_agent="antigravity", launch="terminal", terminal_title="agy2",
+        registry.add(AgentProfile(name="agy2", agent_cli="antigravity", launch="terminal", terminal_title="agy2",
                                   launch_command="agy2", pool="antigravity", model_tiers=TIERS, role_tiers=ROLE_TIERS))
         agy = ByCommand({"agy": USAGE_AGY, "agy2": USAGE_AGY2})
         shared = QuotaReader(agy, clock=lambda: datetime(2026, 11, 30, 9, 0, tzinfo=timezone.utc))

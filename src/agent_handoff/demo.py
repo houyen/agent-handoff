@@ -194,7 +194,7 @@ def _seed_demo_quota(home_path: Path):
     registry = AgentRegistry(home_path / "agents.json")
     registry.add(AgentProfile.from_json({
         "name": "agy",
-        "orca_agent": "antigravity",
+        "agent_cli": "antigravity",
         "launch": "terminal",
         "terminal_title": "agy",
         "launch_command": "agy",
@@ -204,7 +204,7 @@ def _seed_demo_quota(home_path: Path):
     }))
     registry.add(AgentProfile.from_json({
         "name": "agy2",
-        "orca_agent": "antigravity",
+        "agent_cli": "antigravity",
         "launch": "terminal",
         "terminal_title": "agy2",
         "launch_command": "agy2",

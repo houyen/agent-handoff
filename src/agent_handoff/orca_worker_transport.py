@@ -50,11 +50,21 @@ from .transport import (
     Tri,
 )
 
-KIND_BY_ORCA_AGENT = {
+KIND_BY_AGENT_CLI = {
     "claude": TargetKind.CLAUDE_AGENT,
     "codex": TargetKind.CODEX_AGENT,
     "antigravity": TargetKind.ANTIGRAVITY_AGENT,
 }
+ORCA_ID_BY_CLI = {
+    "claude": "claude",
+    "codex": "codex",
+    "antigravity": "antigravity",
+}
+
+
+def _orca_id(agent_cli: str) -> str:
+    """Map a profile's agent_cli to the Orca agent id (identity today)."""
+    return ORCA_ID_BY_CLI.get(agent_cli, agent_cli)
 # Host dispatch states in which the prompt is known to have reached a started worker.
 STARTED_STATES = frozenset({"ready", "running", "succeeded"})
 # Host dispatch states in which the worker finished without succeeding.
@@ -113,8 +123,8 @@ class OrcaWorkerTransport:
             profile = self._registry.require_usable(name)
         except TransportError as error:
             return TargetInfo(session_ref, TargetKind.UNKNOWN, live=False, attributes={"unavailable_code": error.code})
-        kind = KIND_BY_ORCA_AGENT.get(profile.orca_agent, TargetKind.UNKNOWN)
-        attributes = {"agent": profile.name, "orca_agent": profile.orca_agent, "worktree": worktree,
+        kind = KIND_BY_AGENT_CLI.get(profile.agent_cli, TargetKind.UNKNOWN)
+        attributes = {"agent": profile.name, "agent_cli": profile.agent_cli, "worktree": worktree,
                       "launch": profile.launch}
         if profile.launch == "terminal":
             handle = self._find_terminal(profile, worktree)
@@ -138,9 +148,9 @@ class OrcaWorkerTransport:
         if not usable:
             code = "agent_unavailable" if self._registry.pool_members(pool_ref[len("pool:"):]) else "unknown_agent"
             return TargetInfo(session_ref, TargetKind.UNKNOWN, live=False, attributes={"unavailable_code": code})
-        kind = KIND_BY_ORCA_AGENT.get(usable[0].orca_agent, TargetKind.UNKNOWN)
+        kind = KIND_BY_AGENT_CLI.get(usable[0].agent_cli, TargetKind.UNKNOWN)
         return TargetInfo(session_ref, kind, live=True, attributes={
-            "agent": pool_ref, "orca_agent": usable[0].orca_agent, "worktree": worktree, "launch": "pool"})
+            "agent": pool_ref, "agent_cli": usable[0].agent_cli, "worktree": worktree, "launch": "pool"})
 
     def _find_terminal(self, profile: AgentProfile, worktree: str, lane_key: str | None = None) -> str | None:
         """The one live terminal with the profile's title, running its agent, in the wanted worktree, else None.
@@ -151,7 +161,7 @@ class OrcaWorkerTransport:
         if lane_key is not None:
             handle = self._lanes.get(lane_key)
             row = next((r for r in rows if handle and r.get("handle") == handle), None)
-            usable = (row is not None and row.get("agentIdentity") == profile.orca_agent
+            usable = (row is not None and row.get("agentIdentity") == _orca_id(profile.agent_cli)
                       and row.get("connected") and row.get("writable")
                       and (not worktree.startswith("path:") or row.get("worktreePath") == worktree[len("path:"):]))
             if not usable:
@@ -162,7 +172,7 @@ class OrcaWorkerTransport:
         matches = [
             row for row in rows
             if row.get("title") == profile.terminal_title
-            and row.get("agentIdentity") == profile.orca_agent
+            and row.get("agentIdentity") == _orca_id(profile.agent_cli)
             and row.get("connected") and row.get("writable")
             # Only a `path:` selector can be compared here; other selectors trust the title.
             and (not worktree.startswith("path:") or row.get("worktreePath") == worktree[len("path:"):])
@@ -235,7 +245,7 @@ class OrcaWorkerTransport:
                 if routing_events is not None:
                     routing_events.append(("model_route", error.code, {"pooled": False}, None))
                 raise
-            if profile.orca_agent not in KIND_BY_ORCA_AGENT:
+            if profile.agent_cli not in KIND_BY_AGENT_CLI:
                 raise TransportError("target is not a recognized agent", code="unsupported_target")
 
         # A request already on the host is only reported back: no new account or model choice, no terminal to prepare.
@@ -271,11 +281,11 @@ class OrcaWorkerTransport:
                 choice_info = hints.get("choice")
                 if outcome == "selected" and choice_info:
                     detail.update(model=choice_info["model"], tier=choice_info["tier"],
-                                  provider=profile.orca_agent, downgraded=choice_info["downgraded"])
+                                  provider=profile.agent_cli, downgraded=choice_info["downgraded"])
                     detail.update({f"{key}_pct": round(value * 100, 2)
                                    for key, value in choice_info.get("quota_before", {}).items()})
                 elif outcome == "fixed_profile":
-                    detail.update(provider=profile.orca_agent)
+                    detail.update(provider=profile.agent_cli)
                     if model is not None:
                         detail["model"] = model
                 routing_events.append(("model_route", outcome, detail, int((time.monotonic() - routing_started) * 1000)))
@@ -291,7 +301,7 @@ class OrcaWorkerTransport:
         try:
             started = self._orchestration.start_worker(
                 WorkerRequest(
-                    run_id=run_id, spec=text, agent=profile.orca_agent,
+                    run_id=run_id, spec=text, agent=_orca_id(profile.agent_cli),
                     request_key=self._key(request_id), model=None if terminal else model,
                     effort=None if terminal or model != profile.model else profile.effort,
                     terminal=terminal, worktree=worktree,
@@ -331,7 +341,7 @@ class OrcaWorkerTransport:
         catalog = self._quota.catalog(command) if command else ModelCatalog({})
         if command and snapshot is None:
             if routing_events is not None:
-                routing_events.append(("model_route_account", "quota_unreadable", {"provider": profile.orca_agent}, None))
+                routing_events.append(("model_route_account", "quota_unreadable", {"provider": profile.agent_cli}, None))
             raise TransportError("the account's quota could not be read", code="quota_unreadable")
         config = RouterConfig(profile.model_tiers, profile.role_tiers, profile.reserve_weekly, profile.reserve_five_hour)
         blocked = {key for key in active if key != "*"}
@@ -360,7 +370,7 @@ class OrcaWorkerTransport:
             raise TransportError(str(error), code="no_model_available") from error
         finally:
             if routing_events is not None:
-                detail = {"provider": profile.orca_agent, "quota_read": snapshot is not None,
+                detail = {"provider": profile.agent_cli, "quota_read": snapshot is not None,
                           "paused_quota_groups": len(paused_groups)}
                 detail.update({reason: len(models) for reason, models in rejected.items()})
                 routing_events.append(("model_route_account", outcome, detail, None))
@@ -420,7 +430,7 @@ class OrcaWorkerTransport:
                     continue
             except TransportError as error:
                 if routing_events is not None:
-                    routing_events.append(("model_route_account", error.code, {"provider": member.orca_agent}, None))
+                    routing_events.append(("model_route_account", error.code, {"provider": member.agent_cli}, None))
                 continue
             try:
                 choice = self._route(profile, active, role, tier, fresh=fresh, routing_events=routing_events)
@@ -524,7 +534,7 @@ class OrcaWorkerTransport:
         if lane_key is not None:
             self._lanes.put(lane_key, handle)
         deadline = self._monotonic() + NEW_TERMINAL_TIMEOUT_S
-        if not self._wait_for_agent_identity(handle, profile.orca_agent, deadline):
+        if not self._wait_for_agent_identity(handle, _orca_id(profile.agent_cli), deadline):
             raise TransportError("the new agent terminal did not settle in time", code="target_not_ready")
         if not self._settled_until(handle, deadline):
             # Nothing was typed. The terminal stays; the next attempt finds it and waits again.

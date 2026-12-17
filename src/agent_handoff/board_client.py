@@ -196,6 +196,21 @@ def rename_card(url: str | None, home: Path | str, task_id: str, title: str, *, 
     return _post(url, home, "card-rename", f"/api/tasks/{quote(task_id, safe='')}/rename", {"title": title}, event_id=event_id)
 
 
+def _adapter_for_target(home: Path | str, target: str) -> str:
+    from .adapters import adapter_for_profile
+    from .agents import POOL_PREFIX, AgentRegistry, is_pool_ref
+    from .errors import BoardError
+
+    registry = AgentRegistry(Path(home).expanduser() / "agents.json")
+    try:
+        if is_pool_ref(target):
+            members = registry.pool_members(target[len(POOL_PREFIX):])
+            return adapter_for_profile(members[0]) if members else "orca-orchestration"
+        return adapter_for_profile(registry.get(target))
+    except BoardError:
+        return "orca-orchestration"
+
+
 def send_step(
     url: str | None,
     home: Path | str,
@@ -212,7 +227,7 @@ def send_step(
 ) -> dict:
     path = f"/api/tasks/{quote(task_id, safe='')}/dispatch"
     target_payload: dict[str, object] = {
-        "adapter": "orca-orchestration",
+        "adapter": _adapter_for_target(home, target),
         "session_ref": target,
         "isolation": isolation,
     }

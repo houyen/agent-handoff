@@ -18,8 +18,8 @@ class StalledApiTest(ServiceCase):
     def setUp(self):
         TempDirTestCase.setUp(self)
         registry = AgentRegistry(self.tmp / "agents.json")
-        registry.add(AgentProfile(name="codex-main", orca_agent="codex", model="gpt-6-luna"))
-        registry.add(AgentProfile(name="codex-fb", orca_agent="codex", model="gpt-6-luna", fallback_models=["gpt-6.2-sol"]))
+        registry.add(AgentProfile(name="codex-main", agent_cli="codex", model="gpt-6-luna"))
+        registry.add(AgentProfile(name="codex-fb", agent_cli="codex", model="gpt-6-luna", fallback_models=["gpt-6.2-sol"]))
         self.orca = FakeOrchestration()
         transport = OrcaWorkerTransport(OrcaCli(binary="/fake/orca", runner=self.orca), registry, namespace="ns")
         self.logs = []

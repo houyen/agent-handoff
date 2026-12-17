@@ -226,12 +226,15 @@ def build_parser() -> argparse.ArgumentParser:
     agent.add_parser("list")
     add_agent = agent.add_parser("add")
     add_agent.add_argument("--name", required=True)
-    add_agent.add_argument("--orca-agent", required=True, help="Orca agent id, for example codex or antigravity")
+    add_agent.add_argument("--agent-cli", help="agent CLI id, for example codex, claude or antigravity")
+    add_agent.add_argument("--orca-agent", dest="orca_agent", help=argparse.SUPPRESS)
+    add_agent.add_argument("--host", default="orca", choices=("orca", "subprocess"), help="where the agent runs (default: orca)")
     add_agent.add_argument("--launch", default="new", choices=("new", "terminal"))
     add_agent.add_argument("--model")
     add_agent.add_argument("--effort")
     add_agent.add_argument("--terminal-title")
     add_agent.add_argument("--launch-command", help="start the agent with this command when no terminal exists")
+    add_agent.add_argument("--launch-arg", action="append", default=[], help="extra CLI word for a subprocess profile (repeatable, at most 12; use --launch-arg=--flag for leading '-')")
     add_agent.add_argument("--account", help="label of the login behind this profile; never a secret")
     add_agent.add_argument("--expires-on", help="YYYY-MM-DD, the first day the agent is not usable")
     add_agent.add_argument("--fallback-model", action="append", default=[], help="model to use when the previous one hits its quota (repeatable, in order)")
@@ -554,10 +557,19 @@ def _run_agent(args: argparse.Namespace) -> dict:
     if args.action == "list":
         return {"agents": [p.to_json() for p in registry.list()]}
     if args.action == "add":
+        agent_cli = args.agent_cli
+        if args.orca_agent is not None:
+            if agent_cli is not None and agent_cli != args.orca_agent:
+                raise InvalidInput("--agent-cli and --orca-agent disagree")
+            agent_cli = args.orca_agent
+        if not agent_cli:
+            raise InvalidInput("--agent-cli is required")
         reserves = {"reserve_five_hour": args.reserve_five_hour, "reserve_weekly": args.reserve_weekly}
         profile = AgentProfile.from_json({
-            "name": args.name, "orca_agent": args.orca_agent, "launch": args.launch, "model": args.model,
-            "effort": args.effort, "terminal_title": args.terminal_title, "launch_command": args.launch_command, "account": args.account, "fallback_models": args.fallback_model, "quota_command": args.quota_command, "pool": args.pool,
+            "name": args.name, "agent_cli": agent_cli, "host": args.host, "launch": args.launch, "model": args.model,
+            "effort": args.effort, "terminal_title": args.terminal_title, "launch_command": args.launch_command,
+            "launch_args": args.launch_arg, "account": args.account, "fallback_models": args.fallback_model,
+            "quota_command": args.quota_command, "pool": args.pool,
             **(ANTIGRAVITY_PRESET if args.preset == "antigravity" else {}),
             "expires_on": args.expires_on, "note": args.note,
             "hold_for_quota": args.hold_for_quota, "max_active": args.max_active,

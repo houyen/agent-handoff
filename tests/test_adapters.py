@@ -65,6 +65,20 @@ class AdapterCapabilitiesTest(TempDirTestCase):
         self.assertEqual(set(adapters.adapters_with_capability("workspace")), {"orca-orchestration"})
         self.assertEqual(adapters.adapters_with_capability("nonexistent"), ())
 
+    def test_adapter_for_profile_maps_host_to_adapter(self):
+        from agent_handoff.errors import InvalidInput
+
+        self.assertEqual(
+            adapters.adapter_for_profile(AgentProfile("orca-p", "codex", model="m1", host="orca")),
+            "orca-orchestration",
+        )
+        self.assertEqual(
+            adapters.adapter_for_profile(AgentProfile("sub-p", "claude", model="m1", host="subprocess")),
+            "subprocess",
+        )
+        with self.assertRaises(InvalidInput):
+            adapters.adapter_for_profile(AgentProfile("bad-p", "codex", model="m1", host="unknown"))
+
 
 class SubprocessIntentsCapabilityTest(TempDirTestCase):
     def setUp(self):
@@ -73,7 +87,7 @@ class SubprocessIntentsCapabilityTest(TempDirTestCase):
         self.addCleanup(self.board.close)
         self.repo = make_git_repo(self.tmp, "book")
         self.now = datetime.now(timezone.utc).replace(microsecond=0)
-        self.profile = AgentProfile("codex-sub", "codex", model="gpt", hold_for_quota=True)
+        self.profile = AgentProfile("codex-sub", "codex", model="gpt", host="subprocess", hold_for_quota=True)
         self.registry = FakeRegistry([self.profile])
 
     def _queue_subprocess(self, count: int = 1, ref: str | None = None) -> list[str]:
@@ -137,7 +151,8 @@ class SubprocessServiceDispatchTest(ServiceCase):
     def setUp(self):
         super().setUp()
         self.registry = AgentRegistry(self.home / "agents.json")
-        self.registry.add(AgentProfile("codex-sub", "codex", model="gpt"), replace=True)
+        self.registry.add(AgentProfile("codex-sub", "codex", model="gpt", host="subprocess"), replace=True)
+        self.registry.add(AgentProfile("codex-orca", "codex", model="gpt", host="orca"), replace=True)
         self.service._agent_registry = self.registry
 
     def test_dispatch_resolves_subprocess_profile_target_and_isolation(self):
@@ -157,6 +172,23 @@ class SubprocessServiceDispatchTest(ServiceCase):
         self.assertEqual(view["target"]["session_ref"], f"codex-sub@isolated-wt:{self.repo_a}")
         self.assertEqual(view["target"]["expect"], {"agent": "codex-sub"})
         self.assertEqual(view["target"]["exclude"], ["notes.tmp"])
+
+    def test_profile_target_derives_adapter_from_profile_host(self):
+        task, (step1, step2) = self.make_card(steps=2)
+        res_sub = self.result("POST", f"/api/tasks/{task}/dispatch", {
+            "event_id": "derive-sub",
+            "step_id": step1,
+            "text": "Derive subprocess adapter",
+            "target": {"adapter": "orca-orchestration", "session_ref": "codex-sub", "isolation": "none"},
+        })
+        res_orca = self.result("POST", f"/api/tasks/{task}/dispatch", {
+            "event_id": "derive-orca",
+            "step_id": step2,
+            "text": "Derive orca adapter",
+            "target": {"adapter": "subprocess", "session_ref": "codex-orca", "isolation": "none"},
+        })
+        self.assertEqual(self.seed.get_attempt(res_sub["attempt_ids"][0])["target"]["adapter"], "subprocess")
+        self.assertEqual(self.seed.get_attempt(res_orca["attempt_ids"][0])["target"]["adapter"], "orca-orchestration")
 
 
 class SessionCleanupLiveBindingTest(TempDirTestCase):

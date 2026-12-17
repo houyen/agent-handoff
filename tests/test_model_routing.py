@@ -45,9 +45,9 @@ class RoutingBase(TempDirTestCase):
     def setUp(self):
         super().setUp()
         self.registry = AgentRegistry(self.tmp / "agents.json")
-        self.registry.add(AgentProfile(name="agy", orca_agent="antigravity", model="gemini-3.8-flash-high",
+        self.registry.add(AgentProfile(name="agy", agent_cli="antigravity", model="gemini-3.8-flash-high",
                                        model_tiers=TIERS, role_tiers=ROLE_TIERS))
-        self.registry.add(AgentProfile(name="agy2", orca_agent="antigravity", launch="terminal", terminal_title="agy2",
+        self.registry.add(AgentProfile(name="agy2", agent_cli="antigravity", launch="terminal", terminal_title="agy2",
                                        launch_command="agy2", model_tiers=TIERS, role_tiers=ROLE_TIERS))
         self.orca = FakeOrchestration()
         self.agy = FakeAgy()
@@ -201,9 +201,9 @@ class ModelChoiceOnTheCardTest(ServiceCase):
     def setUp(self):
         TempDirTestCase.setUp(self)
         registry = AgentRegistry(self.tmp / "agents.json")
-        registry.add(AgentProfile(name="agy", orca_agent="antigravity", model="gemini-3.8-flash-high",
+        registry.add(AgentProfile(name="agy", agent_cli="antigravity", model="gemini-3.8-flash-high",
                                   model_tiers=TIERS, role_tiers=ROLE_TIERS))
-        registry.add(AgentProfile(name="plain", orca_agent="codex", model="gpt-6-luna"))
+        registry.add(AgentProfile(name="plain", agent_cli="codex", model="gpt-6-luna"))
         self.registry = registry
         self.orca = FakeOrchestration()
         self.agy = FakeAgy()
@@ -282,13 +282,13 @@ class PreviewAndPresetTest(RoutingBase):
         self.assertEqual(self.orca.created_terminals(), [])
 
     def test_the_preview_of_a_profile_without_tiers_is_refused(self):
-        self.registry.add(AgentProfile(name="plain", orca_agent="codex", model="gpt-6-luna"))
+        self.registry.add(AgentProfile(name="plain", agent_cli="codex", model="gpt-6-luna"))
         with self.assertRaises(TransportError):
             self.transport.preview("plain", role="verifier", tier=None)
 
     def test_the_antigravity_preset_is_valid_and_covers_every_role(self):
         from agent_handoff.agents import ANTIGRAVITY_PRESET
-        profile = AgentProfile(name="x", orca_agent="antigravity", model="gemini-3.8-flash-medium", **ANTIGRAVITY_PRESET)
+        profile = AgentProfile(name="x", agent_cli="antigravity", model="gemini-3.8-flash-medium", **ANTIGRAVITY_PRESET)
         profile.validate()
         self.assertEqual(set(profile.role_tiers), {"planner", "researcher", "implementer", "verifier", "recorder"})
         self.assertEqual(set(profile.model_tiers), {"strong", "balanced", "fast"})

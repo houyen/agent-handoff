@@ -36,7 +36,7 @@ class ConcurrentFileWritesTest(TempDirTestCase):
 
     def test_many_processes_pausing_models_lose_no_update(self):
         registry = AgentRegistry(self.tmp / "agents.json")
-        registry.add(AgentProfile(name="agy", orca_agent="antigravity", model="m0"))
+        registry.add(AgentProfile(name="agy", agent_cli="antigravity", model="m0"))
         code = """
             import sys
             from agent_handoff.agents import AgentRegistry

@@ -46,7 +46,7 @@ class DoctorTests(TempDirTestCase):
         board = Board(self.home)
         board.close()
         registry = AgentRegistry(self.home / "agents.json")
-        registry.add(AgentProfile(name="sample-agent", orca_agent="codex", model="gpt-test"))
+        registry.add(AgentProfile(name="sample-agent", agent_cli="codex", model="gpt-test"))
         fake_orca = self._fake_orca_script()
 
         completed = _run_cli(
@@ -140,10 +140,10 @@ class DoctorTests(TempDirTestCase):
         board = Board(self.home)
         board.close()
         registry = AgentRegistry(self.home / "agents.json")
-        registry.add(AgentProfile(name="paused-agent", orca_agent="codex", model="gpt-test"))
+        registry.add(AgentProfile(name="paused-agent", agent_cli="codex", model="gpt-test"))
         registry.block("paused-agent", "auth")
         yesterday = (date.today() - timedelta(days=1)).isoformat()
-        registry.add(AgentProfile(name="expired-agent", orca_agent="codex", model="gpt-test", expires_on=date.fromisoformat(yesterday)))
+        registry.add(AgentProfile(name="expired-agent", agent_cli="codex", model="gpt-test", expires_on=date.fromisoformat(yesterday)))
         fake_orca = self._fake_orca_script()
 
         completed = _run_cli(
@@ -166,11 +166,11 @@ class DoctorTests(TempDirTestCase):
         registry = AgentRegistry(self.home / "agents.json")
         tiers = {"strong": [["gemini-4-neon-high"]]}
         registry.add(AgentProfile(
-            name="agy-missing", orca_agent="antigravity", model="gemini-4-neon-high",
+            name="agy-missing", agent_cli="antigravity", model="gemini-4-neon-high",
             model_tiers=tiers, quota_command="no-such-quota-cmd",
         ))
         registry.add(AgentProfile(
-            name="agy-disabled", orca_agent="antigravity", model="gemini-4-neon-high",
+            name="agy-disabled", agent_cli="antigravity", model="gemini-4-neon-high",
             model_tiers=tiers, quota_command="disabled-missing-cmd", enabled=False,
         ))
         fake_orca = self._fake_orca_script()
@@ -206,7 +206,7 @@ class DoctorTests(TempDirTestCase):
 
         registry = AgentRegistry(self.home / "agents.json")
         registry.add(AgentProfile(
-            name="agy-local-profile", orca_agent="antigravity", model="gemini-4-neon-high",
+            name="agy-local-profile", agent_cli="antigravity", model="gemini-4-neon-high",
             model_tiers={"strong": [["gemini-4-neon-high"]]}, quota_command="agy-local",
         ))
         fake_orca = self._fake_orca_script()

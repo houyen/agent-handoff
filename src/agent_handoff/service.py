@@ -30,7 +30,7 @@ from typing import Callable
 from urllib.parse import parse_qs, urlparse
 
 from . import views
-from .adapters import has_capability
+from .adapters import adapter_for_profile, has_capability
 from .apply_diff import CheckoutNotClean, DiffDoesNotApply
 from .intents import AlreadyReplied, NotStalled, latest_intent_attempt, worktree_info
 from .blobs import verify_blob
@@ -833,19 +833,24 @@ class AgentHandoffService:
         checkout = self.board.repo_checkout_path(task_id)
         if checkout is None:
             raise InvalidInput("no checkout of this repository exists on this machine")
-        chosen = {
-            "adapter": target["adapter"],
-            "session_ref": f"{profile}@{ISOLATION_SELECTORS[mode]}{checkout}",
-            "expect": {"agent": profile},
-        }
+        adapter = target["adapter"]
         tier = target.get("tier")
         if is_pool_ref(profile):
             members = self._agent_registry.pool_members(profile[len("pool:"):]) if self._agent_registry else []
             if not members:
                 raise InvalidInput(f"no agent profile belongs to {profile!r}")
+            adapter = adapter_for_profile(members[0])
             lists_tiers = any(m.model_tiers for m in members)
         else:
-            lists_tiers = self._agent_registry is not None and self._agent_registry.get(profile).model_tiers
+            loaded = self._agent_registry.get(profile) if self._agent_registry is not None else None
+            if loaded is not None:
+                adapter = adapter_for_profile(loaded)
+            lists_tiers = loaded is not None and bool(loaded.model_tiers)
+        chosen = {
+            "adapter": adapter,
+            "session_ref": f"{profile}@{ISOLATION_SELECTORS[mode]}{checkout}",
+            "expect": {"agent": profile},
+        }
         if tier is None and lists_tiers:
             tier = "auto"  # a profile that lists models by tier is always routed, unless the card says otherwise
         if tier is not None:
@@ -1434,11 +1439,11 @@ def profile_targets(registry, quota=None) -> list[dict]:
             usable = False
             note = f"expired on {profile.expires_on}" if error.code == "agent_expired" else (
                 "disabled" if error.code == "agent_disabled" else str(error))
-        detail = " · ".join(part for part in (profile.orca_agent, model, profile.account) if part)
+        detail = " · ".join(part for part in (profile.agent_cli, model, profile.account) if part)
         targets.append({
-            "adapter": "orca-orchestration", "session_ref": profile.name, "kind": "profile", "name": profile.name,
+            "adapter": adapter_for_profile(profile), "session_ref": profile.name, "kind": "profile", "name": profile.name,
             "tiers": bool(profile.model_tiers), "quota": _quota_summary(profile, quota),
-            "label": f"{profile.name} · {detail}", "agent": profile.orca_agent, "worktree_label": "new session",
+            "label": f"{profile.name} · {detail}", "agent": profile.agent_cli, "worktree_label": "new session",
             "model": model, "usable": usable, "paused": bool(paused), "note": note, "expect": {"agent": profile.name},
         })
     for pool in sorted({p.pool for p in registry.list() if p.pool}):
@@ -1450,7 +1455,8 @@ def _pool_target(registry, pool: str, reader) -> dict:
     """One target standing for every account of a pool; the account is chosen when the work is sent."""
     from .errors import TransportError
 
-    members = [m for m in registry.pool_members(pool) if m.model_tiers]
+    all_members = registry.pool_members(pool)
+    members = [m for m in all_members if m.model_tiers]
     usable = []
     for member in members:
         try:
@@ -1460,11 +1466,12 @@ def _pool_target(registry, pool: str, reader) -> dict:
             continue
     quota = [{**g, "name": f"{member.name} · {g['name']}"} for member in members for g in _quota_summary(member, reader)]
     ref = f"pool:{pool}"
+    adapter = adapter_for_profile(all_members[0]) if all_members else "orca-orchestration"
     return {
-        "adapter": "orca-orchestration", "session_ref": ref, "kind": "profile", "name": ref, "tiers": True,
+        "adapter": adapter, "session_ref": ref, "kind": "profile", "name": ref, "tiers": True,
         "quota": quota, "label": f"{pool} · best account for the task ({', '.join(m.name for m in members)})",
         "members": [m.name for m in members],
-        "agent": members[0].orca_agent if members else "", "worktree_label": "new session", "model": None,
+        "agent": members[0].agent_cli if members else "", "worktree_label": "new session", "model": None,
         "usable": bool(usable), "paused": False,
         "note": "" if usable else "no account of this pool can be used right now", "expect": {"agent": ref},
     }

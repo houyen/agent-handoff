@@ -92,7 +92,7 @@ class QuotaApiTest(ServiceCase):
             "pool": "antigravity",
             **ANTIGRAVITY_PRESET,
         }))
-        self.registry.add(AgentProfile(name="codex-main", orca_agent="codex", model="gpt-6-luna"))
+        self.registry.add(AgentProfile(name="codex-main", agent_cli="codex", model="gpt-6-luna"))
 
         self.runner = FakeQuotaRun({
             "agy": _usage_payload(0.86, 0.74, 0.96, 0.48, claude_5h_started=False),
