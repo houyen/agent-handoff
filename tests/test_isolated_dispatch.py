@@ -211,22 +211,28 @@ class WorktreeApiTest(ServiceCase):
 
 
 class StepDoneRemovalTest(IsolatedBase):
-    """A working copy goes once its own step is done; the card does not have to be finished first."""
+    """A working copy stays while its card is open (F12) and goes once the card is done."""
 
     def setUp(self):
         super().setUp()
-        self.board.add_step(self.task, "look at it", "user")  # keeps the card open after the first step
+        # keeps the card open after the first step
+        self.review = self.board.add_step(self.task, "look at it", "user")["step_id"]
 
     def finish(self, attempt):
         dispatch_id = next(iter(self.orca.dispatches))
         self.board.complete_attempt(attempt["attempt_id"], "succeeded", {"via": "cli"})
         self.orca.set_state(dispatch_id, "succeeded")
 
-    def test_the_copy_is_removed_when_its_step_is_done_though_the_card_is_not(self):
+    def test_the_copy_stays_while_the_card_is_open_and_leaves_once_it_is_done(self):
+        # F12: the coordinator and the verifier still work in the copy after its own step is done.
         attempt = self.send()
         row = store.get(self.board.store.conn, attempt["attempt_id"])
         (Path(row["path"]) / "feature.py").write_text("print('hi')\n", encoding="utf-8")
         self.finish(attempt)
+        self.assertEqual(self.dispatcher.manage_worktrees(), [])
+        self.assertTrue(Path(row["path"]).is_dir())
+        self.assertEqual(store.get(self.board.store.conn, attempt["attempt_id"])["state"], "captured")
+        self.board.complete_user_step(self.task, self.review)
         removed = self.dispatcher.manage_worktrees()
         self.assertEqual([r["attempt_id"] for r in removed], [attempt["attempt_id"]])
         self.assertFalse(Path(row["path"]).exists())

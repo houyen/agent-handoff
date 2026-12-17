@@ -665,9 +665,18 @@ class Dispatcher:
             return self._shared_worktree_ready(view, transport)
         if self._uses_done_card_cleanup(view, mark):
             return False
+        # F12: the coordinator and the verifier still read and test in the copy after its own step is done, so it
+        # stays until the card is done or this attempt's result was accepted.
+        if not view["result_accepted"] and not self._card_done(view):
+            return False
         if view["result_accepted"] and session and hasattr(transport, "release"):
             return mark == "released"
         return self._host_quiet(view) and not self.checks_pending(view)
+
+    def _card_done(self, view: dict) -> bool:
+        from . import views
+
+        return views.derive_status(self.board.store.conn, view["task_id"], self.board)["status"] == "done"
 
     def _shared_worktree_ready(self, view: dict, transport) -> bool:
         """A shared-terminal attempt never closes its terminal, so its worktree leaves once the card is done and
