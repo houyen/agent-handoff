@@ -289,3 +289,55 @@ def diff_snapshot_parent(worktree, message: str) -> str:
 def delete_branch(repo, branch) -> None:
     """Force-delete a local branch. The caller must have saved what is on it: unmerged commits are lost."""
     _git(repo, "branch", "-D", "--", branch)
+
+
+def worktree_list(repo) -> list[dict]:
+    """Return registered worktrees for `repo` parsed from `git worktree list --porcelain`."""
+    raw = _git(repo, "worktree", "list", "--porcelain")
+    entries: list[dict] = []
+    current: dict | None = None
+    for line in raw.decode("utf-8", errors="replace").splitlines():
+        if not line:
+            if current is not None:
+                entries.append(current)
+                current = None
+            continue
+        if line.startswith("worktree "):
+            if current is not None:
+                entries.append(current)
+            current = {
+                "path": line[len("worktree "):],
+                "head": None,
+                "branch": None,
+                "detached": False,
+                "prunable": False,
+            }
+        elif current is not None:
+            if line.startswith("HEAD "):
+                current["head"] = line[len("HEAD "):].strip()
+            elif line.startswith("branch "):
+                current["branch"] = line[len("branch "):].strip()
+            elif line == "detached":
+                current["detached"] = True
+            elif line == "prunable" or line.startswith("prunable "):
+                current["prunable"] = True
+    if current is not None:
+        entries.append(current)
+    return entries
+
+
+def worktree_add(repo, path, base_commit: str) -> None:
+    """Create a detached git worktree at `path` checked out at `base_commit`."""
+    commit = _resolve(repo, base_commit, "commit")
+    _git(repo, "worktree", "add", "--detach", os.fspath(path), commit)
+
+
+def worktree_remove(repo, path) -> None:
+    """Force-remove a registered git worktree and prune stale worktree metadata."""
+    _git(repo, "worktree", "remove", "--force", os.fspath(path))
+    _git(repo, "worktree", "prune")
+
+
+def worktree_prune(repo) -> None:
+    """Prune stale git worktree administrative files in `repo`."""
+    _git(repo, "worktree", "prune")

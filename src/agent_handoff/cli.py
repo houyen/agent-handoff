@@ -701,11 +701,15 @@ def _make_dispatcher(board: Board, home: str, lock: bool = True, remote_url: str
             cli, AgentRegistry(Path(home).expanduser() / "agents.json"), namespace=board.instance_id(), quota=quota
         ),
     }
-    from .worktree_manager import WorktreeManager
+    from .worktree_manager import GitWorktreeHost, OrcaWorktreeHost, WorktreeManager
 
+    git_host = GitWorktreeHost(Path(home).expanduser() / "worktrees")
+    orca_host = OrcaWorktreeHost(cli)
     return Dispatcher(
         board, transports, prompt_builder=ContextPrompt(board, remote_url=remote_url),
-        worktrees=WorktreeManager(board, cli, namespace=board.instance_id()),
+        worktrees=WorktreeManager(
+            board, namespace=board.instance_id(), git_host=git_host, orca_host=orca_host,
+        ),
         # Seconds of host-reported idleness before an unfinished attempt is shown as "agent stopped".
         stall_after_seconds=float(os.environ.get("AGENT_HANDOFF_STALL_AFTER_SECONDS", "300")),
     )

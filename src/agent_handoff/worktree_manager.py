@@ -19,18 +19,20 @@ import json
 import re
 from pathlib import Path
 
+from . import adapters
 from . import attempt_worktrees as store
 from . import intents
 from .board import Board
 from .errors import BoardError, InvalidInput, NotFound, TransportError
 from .orca_cli import OrcaCli
 from .store import utc_now
-from typing import Callable, NamedTuple
+from typing import Callable, NamedTuple, Protocol, runtime_checkable
 
 from .worktree_git import (
     DiffApplyError, GitError, PatchTooLarge, apply_diffs_and_commit, commit_exists, commit_tree, delete_branch,
     diff_between, diff_snapshot_parent,
     head_commit, oversize_paths, snapshot_tree, tree_without, untracked_summary,
+    worktree_add, worktree_list, worktree_prune, worktree_remove,
 )
 
 ISOLATED_PREFIX = "isolated:"
@@ -109,7 +111,16 @@ def _save_captured(txn, attempt_id: str, tree: str, artifact_id: str | None, not
     return row
 
 
-class OrcaWorktrees:
+@runtime_checkable
+class WorktreeHost(Protocol):
+    """Host operations needed by WorktreeManager to manage per-attempt working copies."""
+
+    def find(self, name: str) -> dict | None: ...
+    def create(self, name: str, repo_path: str, base_commit: str) -> dict: ...
+    def remove(self, path: str) -> None: ...
+
+
+class OrcaWorktreeHost:
     """The three host operations the manager needs, over the orca CLI."""
 
     def __init__(self, cli: OrcaCli):
@@ -152,17 +163,164 @@ class OrcaWorktrees:
             raise
 
 
+OrcaWorktrees = OrcaWorktreeHost
+
+
+class GitWorktreeHost:
+    """Per-attempt detached git worktrees under `<home>/worktrees/<name>`, requiring no Orca CLI."""
+
+    def __init__(self, root: Path | str):
+        self.root = Path(root).expanduser().resolve()
+
+    def _path_for(self, name: str) -> Path:
+        if not isinstance(name, str) or not name or Path(name).name != name or name in (".", ".."):
+            raise TransportError(f"invalid worktree name: {name!r}", code="worktree_create_failed")
+        return self.root / name
+
+    def owns(self, path: str | Path) -> bool:
+        try:
+            resolved = Path(path).expanduser().resolve()
+        except OSError:
+            return False
+        return resolved != self.root and resolved.is_relative_to(self.root)
+
+    def find(self, name: str) -> dict | None:
+        try:
+            target = self._path_for(name)
+        except TransportError:
+            return None
+        if not target.is_dir():
+            return None
+        try:
+            entries = worktree_list(target)
+        except GitError:
+            return None
+        resolved_target = target.resolve()
+        for entry in entries:
+            if not entry.get("prunable") and Path(entry["path"]).resolve() == resolved_target:
+                return {
+                    "displayName": name,
+                    "path": str(resolved_target),
+                    "branch": entry.get("branch"),
+                    "head": entry.get("head"),
+                }
+        return None
+
+    def create(self, name: str, repo_path: str, base_commit: str) -> dict:
+        target = self._path_for(name)
+        self.root.mkdir(parents=True, exist_ok=True)
+        try:
+            worktree_prune(repo_path)
+            worktree_add(repo_path, target, base_commit)
+        except GitError as error:
+            raise TransportError(
+                f"could not create the worktree: {error}", code="worktree_create_failed"
+            ) from error
+        found = self.find(name)
+        if found is None:
+            raise TransportError("git did not register the worktree", code="worktree_create_failed")
+        return found
+
+    def remove(self, path: str) -> None:
+        target = Path(path).expanduser().resolve()
+        if not target.exists():
+            return
+        # Only copies this host made: never a path outside its root, also not one reached through a symlink.
+        if not self.owns(target):
+            raise TransportError("refusing to remove a worktree outside the board's worktree folder",
+                                 code="worktree_remove_failed")
+        try:
+            entries = worktree_list(target)
+        except GitError as error:
+            raise TransportError(
+                f"could not inspect the worktree: {error}", code="worktree_remove_failed"
+            ) from error
+        if not entries:
+            return
+        main_repo = Path(entries[0]["path"]).resolve()
+        if target == main_repo:
+            raise TransportError("refusing to remove the main repository", code="worktree_remove_failed")
+        if not any(Path(entry["path"]).resolve() == target for entry in entries):
+            return
+        try:
+            worktree_remove(main_repo, target)
+        except GitError as error:
+            raise TransportError(
+                f"could not remove the worktree: {error}", code="worktree_remove_failed"
+            ) from error
+
+
 class WorktreeManager:
     def __init__(
-        self, board: Board, cli: OrcaCli, namespace: str, max_patch_bytes: int = DEFAULT_MAX_PATCH_BYTES,
-        max_snapshot_bytes: int = DEFAULT_MAX_SNAPSHOT_BYTES, max_file_bytes: int = DEFAULT_MAX_FILE_BYTES,
+        self,
+        board: Board,
+        cli: OrcaCli | None = None,
+        namespace: str = "",
+        max_patch_bytes: int = DEFAULT_MAX_PATCH_BYTES,
+        max_snapshot_bytes: int = DEFAULT_MAX_SNAPSHOT_BYTES,
+        max_file_bytes: int = DEFAULT_MAX_FILE_BYTES,
+        *,
+        git_host: WorktreeHost | None = None,
+        orca_host: WorktreeHost | None = None,
     ):
         self._max_snapshot_bytes = max_snapshot_bytes
         self._board = board
-        self._host = OrcaWorktrees(cli)
         self._namespace = namespace
         self._max_patch_bytes = max_patch_bytes
         self._max_file_bytes = max_file_bytes
+        if orca_host is not None:
+            self._orca_host: WorktreeHost | None = orca_host
+        elif cli is not None:
+            self._orca_host = OrcaWorktreeHost(cli)
+        else:
+            self._orca_host = None
+        if git_host is not None:
+            self._git_host: WorktreeHost | None = git_host
+        elif self._orca_host is None:
+            self._git_host = GitWorktreeHost(board.store.home / "worktrees")
+        else:
+            self._git_host = None
+
+    @property
+    def _host(self) -> WorktreeHost:
+        if self._orca_host is not None:
+            return self._orca_host
+        assert self._git_host is not None
+        return self._git_host
+
+    @_host.setter
+    def _host(self, value: WorktreeHost) -> None:
+        if self._orca_host is not None:
+            self._orca_host = value
+        else:
+            self._git_host = value
+
+    def _host_for_attempt(self, view: dict) -> WorktreeHost:
+        adapter = (view.get("target") or {}).get("adapter") or ""
+        if adapters.has_capability(adapter, "workspace"):
+            if self._orca_host is None:
+                raise TransportError("Orca worktree host is not configured", code="worktree_host_unavailable")
+            return self._orca_host
+        if self._git_host is not None:
+            return self._git_host
+        if self._orca_host is not None:
+            return self._orca_host
+        raise TransportError("no worktree host is configured", code="worktree_host_unavailable")
+
+    def _host_for_row(self, row: dict, view: dict) -> WorktreeHost:
+        adapter = (view.get("target") or {}).get("adapter") or ""
+        if adapters.has_capability(adapter, "workspace"):
+            if self._orca_host is None:
+                raise TransportError("Orca worktree host is not configured", code="worktree_host_unavailable")
+            return self._orca_host
+        if self._git_host is not None:
+            owns = getattr(self._git_host, "owns", None)
+            if callable(owns) and not owns(row["path"]) and self._orca_host is not None:
+                return self._orca_host
+            return self._git_host
+        if self._orca_host is not None:
+            return self._orca_host
+        raise TransportError("no worktree host is configured", code="worktree_host_unavailable")
 
     # ---- create -------------------------------------------------------------------------------
 
@@ -200,8 +358,9 @@ class WorktreeManager:
             head = head_commit(repo)
         except GitError as error:
             raise TransportError(f"cannot read the repository: {error}", code="worktree_git_failed") from error
+        host = self._host_for_attempt(intents.attempt_view(conn, attempt_id))
         name = worktree_name(self._namespace, attempt_id)
-        found = self._host.find(name)  # a crash after create and before register leaves one behind
+        found = host.find(name)  # a crash after create and before register leaves one behind
         resolved_repo = str(repo.resolve())
         diff_base = None
         snapshot_message = f"agent-handoff: diff base snapshot for {attempt_id}"
@@ -211,7 +370,7 @@ class WorktreeManager:
                 try:
                     diff_base = diff_snapshot_parent(found["path"], snapshot_message)
                 except GitError as error:
-                    self._cleanup_failed_worktree(worktree, name, resolved_repo)
+                    self._cleanup_failed_worktree(host, worktree, name, resolved_repo)
                     raise TransportError(str(error), code="worktree_git_failed") from error
             try:
                 start = head_commit(found["path"]) if Path(found["path"]).is_dir() else (found.get("head") or head)
@@ -230,7 +389,7 @@ class WorktreeManager:
                         " ON CONFLICT (key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
                         (key, json.dumps(value), utc_now()),
                     )
-            worktree = self._host.create(name, resolved_repo, start)
+            worktree = host.create(name, resolved_repo, start)
         elif base == "head_with_diffs":
             try:
                 diff_base = head
@@ -248,10 +407,10 @@ class WorktreeManager:
                 raise TransportError(str(error), code="diff_does_not_apply") from error
             except GitError as error:
                 raise TransportError(f"cannot build the diff snapshot: {error}", code="worktree_git_failed") from error
-            worktree = self._host.create(name, resolved_repo, start)
+            worktree = host.create(name, resolved_repo, start)
         else:
             start = head
-            worktree = self._host.create(name, resolved_repo, start)
+            worktree = host.create(name, resolved_repo, start)
         with self._board.store.transaction() as txn:
             row = store.register(
                 txn, attempt_id, name, worktree["path"], worktree.get("branch"), resolved_repo, start, base,
@@ -302,9 +461,9 @@ class WorktreeManager:
                     raise TransportError(f"cannot read diff input: {error}", code="worktree_git_failed") from error
         return patches
 
-    def _cleanup_failed_worktree(self, worktree: dict, name: str, repo_path: str) -> None:
+    def _cleanup_failed_worktree(self, host: WorktreeHost, worktree: dict, name: str, repo_path: str) -> None:
         try:
-            self._host.remove(worktree["path"])
+            host.remove(worktree["path"])
         except TransportError:
             pass
         self._delete_own_branch({"name": name, "branch": worktree.get("branch"), "repo_path": repo_path})
@@ -460,11 +619,17 @@ class WorktreeManager:
                     and (force or not any(check["status"] == "pending" for check in fresh["checks"]))
                     and (eligible is None or eligible(latest, fresh)))
 
+        host = self._host_for_row(row, view)
         with self._board.store.host_action("worktree", attempt_id, still_eligible) as started:
             if not started:
                 raise WorktreeNotRemovable("the working copy is still needed or is already being removed")
             if current is not None:
-                self._host.remove(row["path"])
+                host.remove(row["path"])
+            elif isinstance(host, GitWorktreeHost):
+                try:
+                    worktree_prune(row["repo_path"])
+                except GitError:
+                    pass
             self._delete_own_branch(row)
             with self._board.store.transaction() as txn:
                 return store.mark_removed(txn, attempt_id)
