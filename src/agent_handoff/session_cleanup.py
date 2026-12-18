@@ -151,7 +151,7 @@ class SessionCleanup:
             if host["open_question"]:
                 reason = reason or "open question"
             # Closing a terminal is final, so a settled agent that still waits at a prompt keeps its own.
-            if not gone and host["agent_waiting"]:
+            if host["agent_waiting"] and not (gone and host["settled"]):
                 reason = reason or "agent waiting for input"
             if not reason and not gone and host["state"] in ("queued", "accepted", "running", "pending"):
                 reason = "unfinished host worker"

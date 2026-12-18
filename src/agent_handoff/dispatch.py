@@ -677,7 +677,9 @@ class Dispatcher:
         if session and session["reusable"]:
             return self._shared_worktree_hold(view, transport)
         if self._uses_done_card_cleanup(view, mark):
-            return "session still open"
+            cause = self.board.session_hold(view["attempt_id"])
+            # The card is done here, so "unfinished card" is left from before session cleanup looked again.
+            return f"session still open ({cause})" if cause and cause != "unfinished card" else "session still open"
         # F12: the coordinator and the verifier still read and test in the copy after its own step is done, so it
         # stays until the card is done or this attempt's result was accepted.
         if not view["result_accepted"] and not self._card_done(view):
@@ -720,6 +722,8 @@ class Dispatcher:
                 return "user keep-open"
             if host["open_question"]:
                 return "open question"
+            if host["agent_waiting"] and not host["settled"]:
+                return "agent waiting for input"
             return "unfinished host worker" if not host["gone"] and host["activity"] == "working" else None
         return None if self._host_quiet(view) else "host worker not confirmed quiet"
 

@@ -505,7 +505,7 @@ class SessionCleanupTest(ServiceCase):
                 attempt, _, copy, dispatcher, _ = self._waiting_shared_attempt(**record)
                 self.assertEqual(dispatcher.manage_worktrees(), [])
                 self.assertTrue(copy.is_dir())
-                self.assertEqual(self.seed.worktree_hold(attempt), "open question")
+                self.assertEqual(self.seed.worktree_hold(attempt), "agent waiting for input")
 
     def test_an_owned_session_at_a_prompt_is_not_closed(self):
         _, attempt, dispatch = self.marked()
@@ -525,14 +525,14 @@ class SessionCleanupTest(ServiceCase):
 
         dispatcher.manage_worktrees()
         dispatcher.manage_worktrees()
-        self.assertEqual(held(), [f"worktree cleanup held {attempt}: open question"])
+        self.assertEqual(held(), [f"worktree cleanup held {attempt}: agent waiting for input"])
         (self.home / board_signin.FILE_NAME).write_text(json.dumps({board_signin.KEY: self.token}))
         shown = subprocess.run(
             [sys.executable, "-m", "agent_handoff", "--home", str(self.home), "board",
              "sessions", "cleanup", "--url", self.service.origin],
             env={"PYTHONPATH": str(SRC)}, capture_output=True, text=True, timeout=15,
         )
-        self.assertIn("(shared agent terminal; working copy held: open question)", shown.stdout)
+        self.assertIn("(shared agent terminal; working copy held: agent waiting for input)", shown.stdout)
 
         self.orca.dispatches[dispatch].update(state="succeeded", retained_reason="user_kept")
         dispatcher.manage_worktrees()
@@ -597,3 +597,24 @@ class SessionCleanupTest(ServiceCase):
         self.assertEqual([row["attempt_id"] for row in self.apply()], held)
         manager.remove(held[0])
         self.assertEqual([row["attempt_id"] for row in self.apply()], held[1:])
+
+    def test_a_copy_held_by_its_open_session_names_what_holds_the_session(self):
+        _, attempt, dispatch, manager, _ = self._shared_worktree_attempt(done=True)
+        self.seed.store.execute_write(
+            "UPDATE attempt_events SET evidence_json = json_remove(evidence_json, '$.ref.reused_terminal')"
+            " WHERE attempt_id = ?", (attempt,))
+        self.orca.dispatches[dispatch].update(ownership="owned", agent_wait={"source": "hook"})
+        dispatcher = Dispatcher(self.seed, {"orca-orchestration": self.worker}, worktrees=manager, log=lambda _l: None)
+        self.seed.set_session_hold(attempt, "unfinished card")  # left from before the card was done
+        dispatcher.manage_worktrees()
+        self.assertEqual(self.seed.worktree_hold(attempt), "session still open")
+        dispatcher.manage_sessions()
+        dispatcher.manage_worktrees()
+        self.assertEqual(self.seed.worktree_hold(attempt), "session still open (agent waiting for input)")
+
+    def test_a_gone_terminal_that_never_settled_keeps_its_mark_while_it_shows_a_wait(self):
+        _, attempt, dispatch = self.marked()
+        self.orca.dispatches[dispatch].update(state="running", terminal_state="released", agent_wait={"source": "hook"})
+        (row,) = self.apply()
+        self.assertEqual((row["action"], row["reason"]), ("leave", "agent waiting for input"))
+        self.assertEqual(self.seed.session_mark(attempt), "kept_open")

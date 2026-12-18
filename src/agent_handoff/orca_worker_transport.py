@@ -700,16 +700,14 @@ class OrcaWorkerTransport(ProfileRoutingMixin):
                       or handle in self._lanes.items().values())
         observation = details.get("observation") or {}
         # An agent that reported its result can sit at its own prompt for good (agy stops at "/artifact to review"),
-        # so its wait is an open question only until the host settles the work. Inbox questions always count.
+        # so callers weigh a wait against `settled`. An open question is one in the inbox.
         waiting = bool(observation.get("agentWait"))
         # The host closes the dispatch of a failed worker as "failed".
         settled = (worker.get("state"), dispatch.get("status")) in (
             ("succeeded", "completed"), ("failed", "completed"), ("failed", "failed"))
-        question = (waiting and not settled) or any(
-            msg["type"] == "question" for msg in self.pending_messages(ref)
-        )
+        question = any(msg["type"] == "question" for msg in self.pending_messages(ref))
         return {"handle": handle, "gone": gone, "handed_off": handed_off, "open_question": question,
-                "agent_waiting": waiting,
+                "agent_waiting": waiting, "settled": settled,
                 "keep_open": resource.get("retainedReason") == "user_kept",
                 "state": worker.get("state"), "terminal_state": terminal_state,
                 "liveness": liveness, "activity": activity, "owned": ownership == "owned"}
