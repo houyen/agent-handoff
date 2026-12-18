@@ -557,3 +557,43 @@ class SessionCleanupTest(ServiceCase):
         Dispatcher(self.seed, {"orca-orchestration": self.worker}, worktrees=manager, log=logs.append).manage_worktrees()
         self.assertEqual(logs, [])
         self.assertIsNone(self.seed.worktree_hold(attempt))
+
+    def test_a_copy_the_sweep_never_removes_still_reports_why(self):
+        for state, reason in (("needs_attention", "working copy needs attention"),
+                              ("kept", "working copy kept for the user")):
+            for mark in ("kept_open", "released"):
+                with self.subTest(state=state, mark=mark):
+                    _, attempt, _, manager, copy = self._shared_worktree_attempt(done=True)
+                    self.seed.set_session_mark(attempt, mark)
+                    if state == "kept":
+                        manager.keep(attempt)
+                    else:
+                        manager._attention(attempt, "the changes are larger than 5 MB")
+                    logs = []
+                    dispatcher = Dispatcher(self.seed, {"orca-orchestration": self.worker}, worktrees=manager,
+                                            log=logs.append)
+                    self.assertEqual(dispatcher.manage_worktrees(), [])
+                    self.assertEqual(dispatcher.manage_worktrees(), [])
+                    self.assertEqual(logs, [f"worktree cleanup held {attempt}: {reason}"])
+                    for rows in (self.preview(), self.apply()):
+                        (row,) = [row for row in rows if row["attempt_id"] == attempt]
+                        self.assertEqual((row["mark"], row["action"], row["worktree_hold"]), (mark, "leave", reason))
+                    self.assertTrue(copy.is_dir())
+                    self.assertEqual(self.seed.session_mark(attempt), mark)
+                    self.assertEqual(self.orca.releases, [])
+
+    def test_copies_held_after_their_session_closed_do_not_use_up_automatic_batches(self):
+        held = []
+        for _ in range(7):
+            _, attempt, _, manager, _ = self._shared_worktree_attempt(done=True)
+            manager.keep(attempt)
+            self.seed.set_session_mark(attempt, "released")
+            held.append(attempt)
+        dispatcher = Dispatcher(self.seed, {"orca-orchestration": self.worker}, worktrees=manager, log=lambda _l: None)
+        dispatcher.manage_worktrees()
+        _, waiting, _ = self.marked()
+        rows = dispatcher.cleanup_sessions(apply=True, automatic=True)["sessions"]
+        self.assertEqual([row["attempt_id"] for row in rows], [waiting])
+        self.assertEqual([row["attempt_id"] for row in self.apply()], held)
+        manager.remove(held[0])
+        self.assertEqual([row["attempt_id"] for row in self.apply()], held[1:])

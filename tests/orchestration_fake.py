@@ -303,8 +303,9 @@ class FakeOrchestration:
         if "full" in o:
             return self._ok({
                 "dispatch": {"id": dispatch["id"], "taskId": dispatch["task_id"], "runId": dispatch["run_id"],
-                             "status": dispatch.get("status") or (
-                                 "completed" if dispatch["state"] in ("succeeded", "failed") else "dispatched")},
+                             # Like the real host: a failed worker leaves a failed dispatch, not a completed one.
+                             "status": dispatch.get("status") or {
+                                 "succeeded": "completed", "failed": "failed"}.get(dispatch["state"], "dispatched")},
                 "worker": {"state": dispatch["state"], "agentTerminalHandle": dispatch["assignee_handle"]},
                 "projection": {
                     "resource": {"state": dispatch.get("ownership", "owned"),

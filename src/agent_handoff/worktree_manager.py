@@ -661,7 +661,9 @@ class WorktreeManager:
         `on_hold(attempt_view, reason)` hears why each finished attempt's copy stayed, or None once it is removed."""
         conn = self._board.store.conn
         removed: list[dict] = []
-        states = ("created", "captured")
+        # No pass removes a copy in these states; they are visited only to report why it stays.
+        untouchable = {"needs_attention": "working copy needs attention", "kept": "working copy kept for the user"}
+        states = ("created", "captured", *untouchable)
         rows = store.list_by_state(conn, states) if attempt_id is None else [store.get(conn, attempt_id)]
         for row in rows:
             if row is None or row["state"] not in states:
@@ -671,6 +673,9 @@ class WorktreeManager:
             attempt_id = row["attempt_id"]
             view = intents.attempt_view(conn, attempt_id)
             if view["state"] not in TERMINAL_ATTEMPT_STATES:
+                continue
+            if row["state"] in untouchable:
+                on_hold(view, untouchable[row["state"]])
                 continue
             try:
                 if row["state"] == "created":

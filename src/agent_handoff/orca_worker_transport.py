@@ -702,7 +702,9 @@ class OrcaWorkerTransport(ProfileRoutingMixin):
         # An agent that reported its result can sit at its own prompt for good (agy stops at "/artifact to review"),
         # so its wait is an open question only until the host settles the work. Inbox questions always count.
         waiting = bool(observation.get("agentWait"))
-        settled = worker.get("state") in ("succeeded", "failed") and dispatch.get("status") == "completed"
+        # The host closes the dispatch of a failed worker as "failed".
+        settled = (worker.get("state"), dispatch.get("status")) in (
+            ("succeeded", "completed"), ("failed", "completed"), ("failed", "failed"))
         question = (waiting and not settled) or any(
             msg["type"] == "question" for msg in self.pending_messages(ref)
         )

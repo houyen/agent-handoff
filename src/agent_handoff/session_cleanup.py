@@ -25,11 +25,14 @@ class SessionCleanup:
         self.log = log
 
     def batch(self, *, after=0, apply=False, automatic=False):
+        # A copy can outlive its session. People get to see those too; an automatic pass has nothing to do for them.
         rows = self.board.store.conn.execute(
             "SELECT a.seq, a.attempt_id, sm.value AS mark FROM attempts a"
-            " JOIN settings sm ON sm.key = 'session:' || a.attempt_id"
-            " WHERE a.seq > ? AND sm.value IN (?, ?) ORDER BY a.seq LIMIT ?",
-            (after, *OPEN_MARKS, BATCH_SIZE + 1),
+            " LEFT JOIN settings sm ON sm.key = 'session:' || a.attempt_id"
+            " WHERE a.seq > ? AND (sm.value IN (?, ?) OR (? AND EXISTS ("
+            "SELECT 1 FROM attempt_worktrees w JOIN settings h ON h.key = 'worktree_hold:' || w.attempt_id"
+            " WHERE w.attempt_id = a.attempt_id AND w.state != 'removed'))) ORDER BY a.seq LIMIT ?",
+            (after, *OPEN_MARKS, not automatic, BATCH_SIZE + 1),
         ).fetchall()
         sessions = []
         for row in rows[:BATCH_SIZE]:
@@ -64,7 +67,7 @@ class SessionCleanup:
     def _worktree_hold(self, attempt):
         """Why the last worktree pass left this finished card's working copy on disk, or None."""
         copy = attempt_worktrees.get(self.board.store.conn, attempt)
-        if copy is None or copy["state"] not in ("created", "captured"):
+        if copy is None or copy["state"] == "removed":
             return None
         return self.board.worktree_hold(attempt)
 
@@ -108,9 +111,11 @@ class SessionCleanup:
 
     def reconcile(self, view, mark, apply, automatic):
         attempt = view["attempt_id"]
-        row = {"task_id": view["task_id"], "attempt_id": attempt, "mark": mark, "host": "unchecked",
+        row = {"task_id": view["task_id"], "attempt_id": attempt, "mark": mark or "none", "host": "unchecked",
                "presence": "unconfirmed", "action": "leave", "reason": "",
                "worktree_hold": self._worktree_hold(attempt)}
+        if mark not in OPEN_MARKS:
+            return row  # no open session: listed only for the working copy it left
         reason = self._local_hold(view)
         if reason:
             return self._hold(row, attempt, reason, automatic)
