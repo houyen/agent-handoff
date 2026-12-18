@@ -1,4 +1,5 @@
 import json
+import threading
 from datetime import datetime, timezone
 
 from orchestration_fake import FakeOrchestration
@@ -12,6 +13,7 @@ from agent_handoff.agent_quota import QuotaReader
 from agent_handoff.agents import AgentProfile, AgentRegistry
 from agent_handoff.board import Board
 from agent_handoff.dispatch import Dispatcher
+from agent_handoff.doctor import check_agents
 from agent_handoff.errors import InvalidInput, TransportError
 from agent_handoff.orca_cli import OrcaCli
 from agent_handoff.orca_worker_transport import OrcaWorkerTransport
@@ -129,6 +131,41 @@ class PoolSelectionTest(PoolBase):
         self.assertFalse(self.transport.describe("pool:nothing").live)
 
 
+class PoolParallelReadTest(PoolBase):
+    def test_accounts_are_read_at_the_same_time(self):
+        together = threading.Barrier(2, timeout=5)  # breaks if the second read waits for the first to finish
+        answer = self.agy
+
+        def run(argv, timeout_s):
+            if "/usage" in argv:
+                together.wait()
+            return answer(argv, timeout_s)
+
+        self.agy = run
+        self.build()
+        _, hints = self.send(role="verifier", tier="auto")
+        self.assertEqual(hints["choice"]["profile"], "agy2")
+
+    def test_routing_events_follow_the_account_order_whichever_read_ends_first(self):
+        second_done = threading.Event()
+        answer = self.agy
+
+        def run(argv, timeout_s):
+            if "/usage" in argv and argv[0] == "agy":
+                second_done.wait(5)
+                raise OSError("no such command")
+            result = answer(argv, timeout_s)
+            if "/usage" in argv:
+                second_done.set()
+            return result
+
+        self.agy = run
+        self.build()
+        events = []
+        self.send(role="verifier", tier="auto", routing_events=events)
+        self.assertEqual([e[1] for e in events if e[0] == "model_route_account"], ["quota_unreadable", "eligible"])
+
+
 class PoolReplayTest(PoolBase):
     def test_a_replay_reports_the_same_receipt_without_choosing_again(self):
         first, _ = self.send(role="verifier", tier="auto")
@@ -164,6 +201,31 @@ class PoolRegistryTest(TempDirTestCase):
         for bad in ("pool:x", "A B", ""):
             with self.assertRaises(InvalidInput):
                 registry.add(AgentProfile(name="d", agent_cli="codex", model="m", pool=bad), replace=True)
+
+    @staticmethod
+    def antigravity(name, command=None, pool="p"):
+        launch = {"launch": "terminal", "terminal_title": name, "launch_command": command} if command else {"model": "m"}
+        return AgentProfile(name=name, agent_cli="antigravity", pool=pool, **launch)
+
+    def test_two_members_of_a_pool_cannot_read_the_same_account(self):
+        registry = AgentRegistry(self.tmp / "agents.json")
+        registry.add(self.antigravity("agy"))
+        with self.assertRaisesRegex(InvalidInput, "same account as 'agy'.*--launch-command"):
+            registry.add(self.antigravity("agy2"))  # no launcher of its own: it would run on agy's login
+        self.assertEqual([p.name for p in registry.list()], ["agy"])
+        registry.add(self.antigravity("agy2", "agy2"))
+        registry.add(self.antigravity("agy2", "agy2"), replace=True)  # replacing a member is not a clash with itself
+        registry.add(self.antigravity("other", pool="q"))  # another pool may use the same account
+
+    def test_a_file_that_already_has_the_clash_still_loads_and_doctor_names_it(self):
+        path = self.tmp / "agents.json"
+        path.write_text(json.dumps({"agents": [self.antigravity(n).to_json() for n in ("agy", "agy2")]}), encoding="utf-8")
+        registry = AgentRegistry(path)
+        self.assertEqual(len(registry.pool_members("p")), 2)
+        registry.add(AgentProfile(name="codex", agent_cli="codex", model="m"))  # unrelated changes still work
+        found = check_agents(self.tmp)
+        self.assertEqual(found["status"], "warn")
+        self.assertIn("same account in pool p: agy, agy2", found["detail"])
 
 
 class PoolOnTheCardTest(ServiceCase):
@@ -251,4 +313,4 @@ class SharedQuotaReaderTest(TempDirTestCase):
         self.assertIs(transport_2._quota, shared)
         transport_1._resolve_pool(POOL, {"role": "verifier", "tier": "auto"})
         transport_2._resolve_pool(POOL, {"role": "verifier", "tier": "auto"})
-        self.assertEqual([c[0] for c in agy.calls if "/usage" in c], ["agy", "agy2"])
+        self.assertEqual(sorted(c[0] for c in agy.calls if "/usage" in c), ["agy", "agy2"])

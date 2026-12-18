@@ -266,6 +266,7 @@ class AgentRegistry:
         profile.validate()
         profiles[profile.name] = profile
         _validate_pool_hosts(profiles)
+        _refuse_shared_account(profile, profiles)
         self._save(profiles)
         return profile
 
@@ -398,6 +399,29 @@ def _validate_pool_hosts(profiles: dict[str, AgentProfile]) -> None:
         if existing is not None and existing != profile.host:
             raise InvalidInput(f"pool {profile.pool!r} cannot mix hosts ({existing!r} and {profile.host!r})")
         hosts_by_pool[profile.pool] = profile.host
+
+
+def shared_pool_accounts(profiles: list[AgentProfile]) -> list[tuple[str, list[str]]]:
+    """Pools in which several members read the same account's quota: [(pool, [member names])]."""
+    members: dict[tuple[str, str], list[str]] = {}
+    for profile in profiles:
+        command = quota_command_of(profile)
+        if profile.pool is not None and command:
+            members.setdefault((profile.pool, command), []).append(profile.name)
+    return [(pool, names) for (pool, _), names in sorted(members.items()) if len(names) > 1]
+
+
+def _refuse_shared_account(profile: AgentProfile, profiles: dict[str, AgentProfile]) -> None:
+    """Refuse a pool member that is the same account as another one: the pool would count one quota twice.
+
+    Checked when a profile is added, not when the file is read, so an older file keeps working (doctor names it)."""
+    for pool, names in shared_pool_accounts(list(profiles.values())):
+        if profile.name in names:
+            other = next(name for name in names if name != profile.name)
+            raise InvalidInput(
+                f"agent {profile.name!r} uses the same account as {other!r} in pool {pool!r} "
+                f"(both read quota with {quota_command_of(profile)!r}); give it its own launcher: "
+                "--launch terminal --terminal-title NAME --launch-command LAUNCHER")
 
 
 def quota_command_of(profile: AgentProfile) -> str | None:

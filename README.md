@@ -74,6 +74,9 @@ A profile can also list models by tier (strong, balanced, fast) so the board pic
 ```bash
 agent-handoff agent add --name agy --orca-agent antigravity --model gemini-4-hydrogen-high \
     --preset antigravity --pool antigravity
+# Every further account needs a launcher of its own on PATH (here agy2, signed in to the second account)
+agent-handoff agent add --name agy2 --orca-agent antigravity --launch terminal \
+    --terminal-title agy2 --launch-command agy2 --preset antigravity --pool antigravity
 agent-handoff agent route --name pool:antigravity --role implementer
 ```
 

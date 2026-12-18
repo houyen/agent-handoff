@@ -20,6 +20,7 @@ from __future__ import annotations
 import json
 import shlex
 import time
+from concurrent.futures import ThreadPoolExecutor
 from typing import Callable
 
 from dataclasses import replace
@@ -77,6 +78,7 @@ NEW_TERMINAL_TIMEOUT_S = 60.0
 EXISTING_TERMINAL_TIMEOUT_S = 15.0
 BANNER_DISMISS_TEXT = "esc to dismiss"
 BANNER_TAIL_LINES = 20
+POOL_READERS = 4  # accounts of a pool whose quota is read at the same time
 RUN_INDEX_LIMIT = 5000  # newest Runs remembered by request; the host keeps all of them and cannot delete any
 
 
@@ -233,23 +235,38 @@ class ProfileRoutingMixin:
         """The account of a pool that suits the task best, with the model chosen on it.
 
         Prefer a verified reading, then an account that can serve the wanted tier, then the group with more room.
-        Ties go to the first account by name."""
+        Ties go to the first account by name. Accounts are read at the same time: one read takes seconds."""
         pool = pool_ref[len("pool:"):]
         role, tier = (hints or {}).get("role"), (hints or {}).get("tier") or "auto"
         routing_events = (hints or {}).get("routing_events")
-        ranked = []
-        for index, member in enumerate(self._registry.pool_members(pool)):
+        candidates = []  # (profile, its future choice, its own events), or (None, None, events) for one that is skipped
+
+        def route(profile, active, events):
             try:
-                profile, active = self._registry.gate(member.name)
-                if not profile.model_tiers or (eligible is not None and not eligible(profile)):
-                    continue
-            except TransportError as error:
-                if routing_events is not None:
-                    routing_events.append(("model_route_account", error.code, {"provider": member.agent_cli}, None))
-                continue
-            try:
-                choice = self._route(profile, active, role, tier, fresh=fresh, routing_events=routing_events)
+                return self._route(profile, active, role, tier, fresh=fresh, routing_events=events)
             except TransportError:
+                return None
+
+        members = self._registry.pool_members(pool)
+        with ThreadPoolExecutor(max_workers=POOL_READERS, thread_name_prefix="pool-quota") as readers:
+            for member in members:
+                events = None if routing_events is None else []
+                try:
+                    profile, active = self._registry.gate(member.name)
+                    if not profile.model_tiers or (eligible is not None and not eligible(profile)):
+                        continue
+                except TransportError as error:
+                    if events is not None:
+                        events.append(("model_route_account", error.code, {"provider": member.agent_cli}, None))
+                    candidates.append((None, None, events))
+                    continue
+                candidates.append((profile, readers.submit(route, profile, active, events), events))
+        ranked = []
+        for index, (profile, pending, events) in enumerate(candidates):
+            if events:
+                routing_events.extend(events)
+            choice = pending.result() if pending is not None else None
+            if choice is None:
                 continue
             room = choice.headroom if choice.headroom is not None else -1.0
             ranked.append((choice.headroom is not None, not choice.downgraded, room, -index, profile, choice))

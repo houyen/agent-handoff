@@ -13,7 +13,7 @@ from pathlib import Path
 
 from . import orca_cli
 from .agent_quota import resolve_quota_command
-from .agents import AgentRegistry, quota_command_of
+from .agents import AgentRegistry, quota_command_of, shared_pool_accounts
 from .errors import InvalidInput, TransportError
 from .store import SCHEMA_VERSION
 
@@ -154,6 +154,8 @@ def check_agents(home: Path | str) -> dict:
             if command and resolve_quota_command(command) is None:
                 missing_quota.append(f"{profile.name} ({command})")
 
+    shared = shared_pool_accounts(profiles)
+
     parts = [f"{len(profiles)} profile(s)"]
     if paused:
         parts.append(f"paused: {', '.join(paused)}")
@@ -161,7 +163,9 @@ def check_agents(home: Path | str) -> dict:
         parts.append(f"expired: {', '.join(expired)}")
     if missing_quota:
         parts.append(f"quota command not found: {', '.join(missing_quota)}")
-    if not paused and not expired and not missing_quota:
+    for pool, names in shared:
+        parts.append(f"same account in pool {pool}: {', '.join(names)}")
+    if not paused and not expired and not missing_quota and not shared:
         parts.append("none paused or expired")
         return _check("agents", "ok", ", ".join(parts))
     return _check("agents", "warn", "; ".join(parts))

@@ -1,8 +1,9 @@
 """Read how much quota an Antigravity account has left, per model group and window.
 
-Source: `<agy command> -p "/usage" --output-format json`. Observed on this machine: it answers from local state in a
-fraction of a second, runs no model turn (`num_turns: 0`, zero tokens), and the account is chosen by the command itself
-(`agy` and the `agy2` wrapper keep separate logins, so their numbers differ). The data holds, per group of models, a
+Source: `<agy command> -p "/usage" --output-format json`. Observed on this machine: it asks Google's servers
+each time (about 3 seconds; with no network it fails instead of repeating an old number), so it also shows what another
+machine spent on the same account. It runs no model turn (`num_turns: 0`, zero tokens), and the account is chosen by the
+command itself (`agy` and the `agy2` wrapper keep separate logins, so their numbers differ). The data holds, per group of models, a
 weekly and a 5-hour bucket with the fraction left and when it refreshes.
 
 Everything here fails closed to "unknown": a command that cannot run, output that does not parse, or a model the
