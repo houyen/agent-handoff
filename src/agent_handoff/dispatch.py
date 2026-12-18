@@ -628,7 +628,7 @@ class Dispatcher:
     def manage_worktrees(self) -> list[dict]:
         """Save finished attempts' changes and remove worktrees that are safe to remove."""
         # A working copy stays until the criteria that run in it have run.
-        return (self.worktrees.sweep(ready=self._worktree_ready, stopping=self.stopping)
+        return (self.worktrees.sweep(hold=self._worktree_hold, on_hold=self._note_worktree_hold, stopping=self.stopping)
                 if self.worktrees is not None else [])
 
     def settle_accepted_result(self, attempt_id: str) -> str:
@@ -647,7 +647,8 @@ class Dispatcher:
                 self._release_automatically(view, transport, _latest_ref(view))
 
         if self.worktrees is not None:
-            self.worktrees.sweep(ready=self._worktree_ready, stopping=self.stopping, attempt_id=attempt_id)
+            self.worktrees.sweep(hold=self._worktree_hold, on_hold=self._note_worktree_hold, stopping=self.stopping,
+                                 attempt_id=attempt_id)
         copy = self.board.get_attempt(attempt_id)["worktree"]
         if copy is None:
             return "none"
@@ -657,52 +658,70 @@ class Dispatcher:
             return "kept"
         return "pending"
 
-    def _worktree_ready(self, view: dict) -> bool:
+    def _note_worktree_hold(self, view: dict, reason: str | None) -> None:
+        """Keep the reason a done card's working copy stays, and log it when it changes. An open card needs its copy."""
+        attempt_id = view["attempt_id"]
+        if reason is not None and not self._card_done(view):
+            reason = None
+        if self.board.worktree_hold(attempt_id) == reason:
+            return
+        self.board.set_worktree_hold(attempt_id, reason)
+        if reason is not None:
+            self.log(f"worktree cleanup held {attempt_id}: {reason}")
+
+    def _worktree_hold(self, view: dict) -> str | None:
+        """Why the worktree must stay for now, or None when it can go."""
         session = view["session"]
         transport = self.transports.get(view["target"]["adapter"])
         mark = self.board.session_mark(view["attempt_id"])
         if session and session["reusable"]:
-            return self._shared_worktree_ready(view, transport)
+            return self._shared_worktree_hold(view, transport)
         if self._uses_done_card_cleanup(view, mark):
-            return False
+            return "session still open"
         # F12: the coordinator and the verifier still read and test in the copy after its own step is done, so it
         # stays until the card is done or this attempt's result was accepted.
         if not view["result_accepted"] and not self._card_done(view):
-            return False
+            return "unfinished card"
         if view["result_accepted"] and session and hasattr(transport, "release"):
-            return mark == "released"
-        return self._host_quiet(view) and not self.checks_pending(view)
+            return None if mark == "released" else "session still open"
+        if not self._host_quiet(view):
+            return "host worker not confirmed quiet"
+        return "acceptance checks pending" if self.checks_pending(view) else None
 
     def _card_done(self, view: dict) -> bool:
         from . import views
 
         return views.derive_status(self.board.store.conn, view["task_id"], self.board)["status"] == "done"
 
-    def _shared_worktree_ready(self, view: dict, transport) -> bool:
+    def _shared_worktree_hold(self, view: dict, transport) -> str | None:
         """A shared-terminal attempt never closes its terminal, so its worktree leaves once the card is done and
         the board holds the attempt's result. The attempt reports over HTTP, so the host worker of a reused lane
         terminal never settles (state stays "ready", activity "unknown"); only an explicit busy, waiting or
         user-kept signal from the host holds the worktree back."""
-        from . import views
-
-        if views.derive_status(self.board.store.conn, view["task_id"], self.board)["status"] != "done":
-            return False
-        if view["state"] not in TERMINAL_STATES or self.checks_pending(view):
-            return False
+        if not self._card_done(view):
+            return "unfinished card"
+        if view["state"] not in TERMINAL_STATES:
+            return "unfinished attempt"
+        if self.checks_pending(view):
+            return "acceptance checks pending"
         ref = _latest_ref(view)
         if not ref:
-            return True
+            return None
         observe_cleanup = getattr(transport, "cleanup_observation", None)
         if observe_cleanup is not None:
             try:
                 host = observe_cleanup(view["request_id"], ref)
             except TransportError:
-                return False
-            if host is None or host["keep_open"] or host["open_question"]:
-                return False
+                return "host check failed"
+            if host is None:
+                return "another home or namespace"
             # "retained / user_requested" marks a lane terminal, not a user's keep: only "user_kept" (keep_open) holds.
-            return bool(host["gone"] or host["activity"] != "working")
-        return self._host_quiet(view)
+            if host["keep_open"]:
+                return "user keep-open"
+            if host["open_question"]:
+                return "open question"
+            return "unfinished host worker" if not host["gone"] and host["activity"] == "working" else None
+        return None if self._host_quiet(view) else "host worker not confirmed quiet"
 
     def _host_quiet(self, view: dict) -> bool:
         """True when closing the attempt's terminal cannot cut a worker off: the host shows it settled or idle, or

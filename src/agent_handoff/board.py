@@ -1665,6 +1665,22 @@ class Board:
             (f"session_hold:{attempt_id}", reason, utc_now()),
         )
 
+    def worktree_hold(self, attempt_id: str) -> str | None:
+        """Why the last worktree pass kept this attempt's working copy although its card is done, if it did."""
+        row = self.store.conn.execute(
+            "SELECT value FROM settings WHERE key = ?", (f"worktree_hold:{attempt_id}",)
+        ).fetchone()
+        return row["value"] if row else None
+
+    def set_worktree_hold(self, attempt_id: str, reason: str | None) -> None:
+        if reason is None:
+            self.store.execute_write("DELETE FROM settings WHERE key = ?", (f"worktree_hold:{attempt_id}",))
+            return
+        self.store.execute_write(
+            "INSERT OR REPLACE INTO settings (key, value, updated_at) VALUES (?, ?, ?)",
+            (f"worktree_hold:{attempt_id}", reason, utc_now()),
+        )
+
     def check_mark(self, attempt_id: str, index: int) -> dict | None:
         """The result of running one machine criterion of the attempt's step (see acceptance_checks)."""
         row = self.store.conn.execute("SELECT value FROM settings WHERE key = ?", (f"check:{attempt_id}:{index}",)).fetchone()

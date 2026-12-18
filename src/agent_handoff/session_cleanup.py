@@ -61,6 +61,13 @@ class SessionCleanup:
                 return "terminal handed to the user"
         return None
 
+    def _worktree_hold(self, attempt):
+        """Why the last worktree pass left this finished card's working copy on disk, or None."""
+        copy = attempt_worktrees.get(self.board.store.conn, attempt)
+        if copy is None or copy["state"] not in ("created", "captured"):
+            return None
+        return self.board.worktree_hold(attempt)
+
     def _working_copy_hold(self, view):
         """Agents leave their work uncommitted, so compare the board's own copy with what it saved.
 
@@ -102,7 +109,8 @@ class SessionCleanup:
     def reconcile(self, view, mark, apply, automatic):
         attempt = view["attempt_id"]
         row = {"task_id": view["task_id"], "attempt_id": attempt, "mark": mark, "host": "unchecked",
-               "presence": "unconfirmed", "action": "leave", "reason": ""}
+               "presence": "unconfirmed", "action": "leave", "reason": "",
+               "worktree_hold": self._worktree_hold(attempt)}
         reason = self._local_hold(view)
         if reason:
             return self._hold(row, attempt, reason, automatic)
@@ -137,6 +145,9 @@ class SessionCleanup:
                 reason = reason or "terminal handed to the user"
             if host["open_question"]:
                 reason = reason or "open question"
+            # Closing a terminal is final, so a settled agent that still waits at a prompt keeps its own.
+            if not gone and host["agent_waiting"]:
+                reason = reason or "agent waiting for input"
             if not reason and not gone and host["state"] in ("queued", "accepted", "running", "pending"):
                 reason = "unfinished host worker"
             if not reason and not gone and (

@@ -1004,7 +1004,10 @@ def main(argv: list[str] | None = None) -> int:
 
             for row in cleanup_sessions(args.url, args.home, apply=args.apply):
                 line = f"{row['task_id']} {row['attempt_id']} | {row['mark']} | {row['host']} | {row['action']}"
-                print(f"{line} ({row['reason']})" if row["reason"] else line, flush=True)
+                # An older service does not send worktree_hold.
+                held = f"working copy held: {row['worktree_hold']}" if row.get("worktree_hold") else ""
+                notes = "; ".join(note for note in (row["reason"], held) if note)
+                print(f"{line} ({notes})" if notes else line, flush=True)
             return 0
         result = _run_args(args)
     except BoardError as error:

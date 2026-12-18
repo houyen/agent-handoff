@@ -699,10 +699,15 @@ class OrcaWorkerTransport(ProfileRoutingMixin):
         handed_off = (ownership in ("transferred", "user_owned", "external")
                       or handle in self._lanes.items().values())
         observation = details.get("observation") or {}
-        question = bool(observation.get("agentWait")) or any(
+        # An agent that reported its result can sit at its own prompt for good (agy stops at "/artifact to review"),
+        # so its wait is an open question only until the host settles the work. Inbox questions always count.
+        waiting = bool(observation.get("agentWait"))
+        settled = worker.get("state") in ("succeeded", "failed") and dispatch.get("status") == "completed"
+        question = (waiting and not settled) or any(
             msg["type"] == "question" for msg in self.pending_messages(ref)
         )
         return {"handle": handle, "gone": gone, "handed_off": handed_off, "open_question": question,
+                "agent_waiting": waiting,
                 "keep_open": resource.get("retainedReason") == "user_kept",
                 "state": worker.get("state"), "terminal_state": terminal_state,
                 "liveness": liveness, "activity": activity, "owned": ownership == "owned"}

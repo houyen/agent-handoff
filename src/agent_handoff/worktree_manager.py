@@ -651,12 +651,14 @@ class WorktreeManager:
 
     # ---- the periodic pass --------------------------------------------------------------------
 
-    def sweep(self, ready: Callable[[dict], bool] | None = None, *,
-              stopping: Callable[[], bool] = lambda: False, attempt_id: str | None = None) -> list[dict]:
+    def sweep(self, hold: Callable[[dict], str | None] | None = None, *,
+              stopping: Callable[[], bool] = lambda: False, attempt_id: str | None = None,
+              on_hold: Callable[[dict, str | None], None] = lambda view, reason: None) -> list[dict]:
         """Save changes of finished attempts and remove worktrees that are safe to remove. Returns what it removed.
 
-        `ready(attempt_view)` lets the caller hold removal back (changes are still saved); it is how the dispatcher
-        waits for the host to show the worker quiet before its terminal is closed."""
+        `hold(attempt_view)` lets the caller hold removal back by naming a reason (changes are still saved); it is how
+        the dispatcher waits for the host to show the worker quiet before its terminal is closed.
+        `on_hold(attempt_view, reason)` hears why each finished attempt's copy stayed, or None once it is removed."""
         conn = self._board.store.conn
         removed: list[dict] = []
         states = ("created", "captured")
@@ -674,30 +676,41 @@ class WorktreeManager:
                 if row["state"] == "created":
                     row = self.capture(attempt_id)
                     if row["state"] != "captured":
+                        on_hold(view, "working copy needs attention")
                         continue
                 # An empty captured diff remains eligible for retry after a failed removal.
                 # remove() still verifies the current tree against that saved snapshot.
                 untouched = (view["state"] != "succeeded" and row["diff_artifact_id"] is None
                              and not _failed_without_agent_report(view))
-                if not stopping() and self._eligible_for_sweep(row, view, untouched) and (ready is None or ready(view)):
+                if stopping():
+                    break
+                reason = self._sweep_hold(row, view, untouched) or (hold(view) if hold is not None else None)
+                if reason is None:
                     removed.append(self.remove(
                         attempt_id, eligible=lambda latest, fresh: (
-                            not stopping() and self._eligible_for_sweep(latest, fresh, untouched)
+                            not stopping() and self._sweep_hold(latest, fresh, untouched) is None
                         )
                     ))
-            except (WorktreeChanged, WorktreeNotRemovable, TransportError, GitError, BoardError):
-                continue  # try again on the next pass; the record says where it stands
+                on_hold(view, reason)
+            except (WorktreeChanged, WorktreeNotRemovable, TransportError, GitError, BoardError) as error:
+                # Try again on the next pass. Only the code is reported: the message can name a path on this machine.
+                if not stopping():
+                    on_hold(view, f"removal failed ({getattr(error, 'code', 'git_error')})")
         return removed
 
-    def _eligible_for_sweep(self, row: dict, view: dict, untouched: bool) -> bool:
+    def _sweep_hold(self, row: dict, view: dict, untouched: bool) -> str | None:
+        """Why the board's own records keep this working copy, or None when they let it go."""
         from . import views  # local: views imports the board
 
-        if row["state"] != "captured" or _has_left_out_note(row) or self._board.keep_open_requested(view["attempt_id"]):
-            return False
+        if row["state"] != "captured":
+            return "working copy needs attention"
+        if _has_left_out_note(row):
+            return "files too large to save"
+        if self._board.keep_open_requested(view["attempt_id"]):
+            return "user keep-open"
         conn = self._board.store.conn
-        if view["result_accepted"]:
-            return True
-        card_done = views.derive_status(conn, view["task_id"], self._board)["status"] == "done"
+        if view["result_accepted"] or views.derive_status(conn, view["task_id"], self._board)["status"] == "done":
+            return None
         if view["state"] != "succeeded" and row["diff_artifact_id"] is None:
-            return card_done or untouched
-        return card_done or views.step_is_done(conn, view["task_id"], view["step_id"], self._board)
+            return None if untouched else "unfinished card"
+        return None if views.step_is_done(conn, view["task_id"], view["step_id"], self._board) else "unfinished step"

@@ -141,7 +141,7 @@ class SessionCleanupTest(ServiceCase):
                                 (dirty, "unsaved working-copy changes"), (unknown, "unknown host state"),
                                 (running, "unfinished host worker"), (busy, "unfinished host worker"),
                                 (handoff, "terminal handed to the user"), (host_keep, "user keep-open"),
-                                (host_question, "open question")):
+                                (host_question, "agent waiting for input")):
             with self.subTest(attempt=attempt):
                 self.assertEqual((rows[attempt]["action"], rows[attempt]["reason"]), ("leave", reason))
                 self.assertEqual(self.seed.session_mark(attempt), "kept_open")
@@ -469,3 +469,91 @@ class SessionCleanupTest(ServiceCase):
         dispatcher = Dispatcher(self.seed, {"orca-orchestration": self.worker}, clock=lambda: now, log=self.logs.append)
         dispatcher.manage_sessions()
         self.assertEqual([line for line in self.logs if attempt in line], hold_logs)
+
+    def _waiting_shared_attempt(self, **record):
+        """A reused agy terminal that stopped at its "/artifact to review" prompt."""
+        _, attempt, dispatch, manager, copy = self._shared_worktree_attempt(done=True, activity="waiting")
+        self.orca.dispatches[dispatch].update({"agent_wait": {"source": "hook"}, **record})
+        logs = []
+        dispatcher = Dispatcher(self.seed, {"orca-orchestration": self.worker}, worktrees=manager, log=logs.append)
+        dispatcher.manage_sessions()
+        return attempt, dispatch, copy, dispatcher, logs
+
+    def test_settled_worker_at_a_prompt_does_not_hold_its_worktree(self):
+        for state in ("succeeded", "failed"):
+            with self.subTest(state=state):
+                attempt, _, copy, dispatcher, logs = self._waiting_shared_attempt(state=state)
+                self.assertEqual([r["attempt_id"] for r in dispatcher.manage_worktrees()], [attempt])
+                self.assertFalse(copy.exists())
+                self.assertEqual([line for line in logs if "worktree" in line], [])
+                # The shared terminal itself is never closed.
+                self.assertEqual((self.orca.releases, self.orca.stops, self.orca.closed), ([], [], []))
+                self.assertEqual(self.seed.session_mark(attempt), "kept_open")
+
+    def test_unanswered_inbox_question_holds_the_worktree_of_a_settled_worker(self):
+        attempt, dispatch, copy, dispatcher, logs = self._waiting_shared_attempt(state="succeeded")
+        self.orca.add_inbox_message(self.orca.dispatches[dispatch]["run_id"], "question", "Which one?",
+                                    dispatch_id=dispatch)
+        self.assertEqual(dispatcher.manage_worktrees(), [])
+        self.assertTrue(copy.is_dir())
+        self.assertEqual([line for line in logs if "worktree" in line],
+                         [f"worktree cleanup held {attempt}: open question"])
+
+    def test_running_worker_at_a_prompt_holds_the_worktree(self):
+        for record in ({"state": "running"}, {"state": "succeeded", "status": "dispatched"}):
+            with self.subTest(record=record):
+                attempt, _, copy, dispatcher, _ = self._waiting_shared_attempt(**record)
+                self.assertEqual(dispatcher.manage_worktrees(), [])
+                self.assertTrue(copy.is_dir())
+                self.assertEqual(self.seed.worktree_hold(attempt), "open question")
+
+    def test_an_owned_session_at_a_prompt_is_not_closed(self):
+        _, attempt, dispatch = self.marked()
+        self.orca.dispatches[dispatch]["agent_wait"] = {"source": "hook"}
+        (row,) = self.apply()
+        self.assertEqual((row["action"], row["reason"]), ("leave", "agent waiting for input"))
+        self.assertEqual(self.orca.releases, [])
+        self.orca.dispatches[dispatch]["terminal_state"] = "released"
+        self.assertEqual(self.apply()[0]["action"], "clear mark")
+        self.assertEqual(self.seed.session_mark(attempt), "released")
+
+    def test_worktree_hold_is_logged_on_change_and_shown_by_the_cleanup_command(self):
+        attempt, dispatch, _, dispatcher, logs = self._waiting_shared_attempt(state="running")
+
+        def held():
+            return [line for line in logs if line.startswith("worktree cleanup held")]
+
+        dispatcher.manage_worktrees()
+        dispatcher.manage_worktrees()
+        self.assertEqual(held(), [f"worktree cleanup held {attempt}: open question"])
+        (self.home / board_signin.FILE_NAME).write_text(json.dumps({board_signin.KEY: self.token}))
+        shown = subprocess.run(
+            [sys.executable, "-m", "agent_handoff", "--home", str(self.home), "board",
+             "sessions", "cleanup", "--url", self.service.origin],
+            env={"PYTHONPATH": str(SRC)}, capture_output=True, text=True, timeout=15,
+        )
+        self.assertIn("(shared agent terminal; working copy held: open question)", shown.stdout)
+
+        self.orca.dispatches[dispatch].update(state="succeeded", retained_reason="user_kept")
+        dispatcher.manage_worktrees()
+        self.assertEqual(held()[1:], [f"worktree cleanup held {attempt}: user keep-open"])
+        self.orca.dispatches[dispatch]["retained_reason"] = None
+        self.assertEqual(len(dispatcher.manage_worktrees()), 1)
+        self.assertIsNone(self.seed.worktree_hold(attempt))
+        self.assertIsNone(self.preview()[0]["worktree_hold"])
+        self.assertEqual(len(held()), 2)
+
+    def test_a_failed_worktree_removal_is_logged_by_code_without_host_paths(self):
+        attempt, _, copy, dispatcher, logs = self._waiting_shared_attempt(state="succeeded")
+        with patch.object(WorktreeManager, "remove", side_effect=TransportError(f"cannot remove {copy}", code="timeout")):
+            dispatcher.manage_worktrees()
+            dispatcher.manage_worktrees()
+        self.assertEqual([line for line in logs if "worktree" in line],
+                         [f"worktree cleanup held {attempt}: removal failed (timeout)"])
+
+    def test_an_open_card_does_not_report_a_worktree_hold(self):
+        _, attempt, _, manager, _ = self._shared_worktree_attempt(done=False)
+        logs = []
+        Dispatcher(self.seed, {"orca-orchestration": self.worker}, worktrees=manager, log=logs.append).manage_worktrees()
+        self.assertEqual(logs, [])
+        self.assertIsNone(self.seed.worktree_hold(attempt))

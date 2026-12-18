@@ -554,12 +554,12 @@ class SweepReadinessTest(ManagerBase):
         self.finish(self.attempt)
 
     def test_a_held_back_removal_still_saves_the_changes(self):
-        self.assertEqual(self.manager.sweep(ready=lambda view: False), [])
+        self.assertEqual(self.manager.sweep(hold=lambda view: "busy"), [])
         row = self.row(self.attempt)
         self.assertEqual(row["state"], "captured")
         self.assertTrue(Path(row["path"]).is_dir())
 
     def test_when_the_caller_says_ready_the_worktree_goes(self):
-        self.manager.sweep(ready=lambda view: False)
-        removed = self.manager.sweep(ready=lambda view: True)
+        self.manager.sweep(hold=lambda view: "busy")
+        removed = self.manager.sweep(hold=lambda view: None)
         self.assertEqual([r["attempt_id"] for r in removed], [self.attempt])
