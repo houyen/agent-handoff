@@ -1,4 +1,5 @@
 import json
+import queue
 import threading
 import time
 from unittest.mock import patch
@@ -156,7 +157,7 @@ class ApiUsageEventsTest(ServiceCase):
         )
 
     def test_dispatch_response_does_not_wait_for_the_background_send(self):
-        workers = []
+        workers = queue.Queue()  # the launch may still be under way when the response is back
 
         def launch_slow_send():
             def send():
@@ -164,16 +165,15 @@ class ApiUsageEventsTest(ServiceCase):
                 self.service._run_dispatcher()
 
             thread = threading.Thread(target=send)
-            workers.append(thread)
             thread.start()
+            workers.put(thread)
 
         self.service.auto_dispatch = True
         with patch.object(self.service, "_dispatch_in_background", launch_slow_send):
             sent = self.result("POST", f"/api/tasks/{self.task}/dispatch", {
                 "step_id": self.s1, "text": "do it", "target": TARGET, "event_id": "dispatch",
             })
-        for worker in workers:
-            worker.join(timeout=2)
+        workers.get(timeout=2).join(timeout=2)
         (action,) = self.usage("action")
         self.assertEqual(action["attempt_id"], sent["attempt_ids"][0])
         details = json.loads(action["detail_json"])
