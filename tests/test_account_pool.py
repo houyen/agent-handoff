@@ -104,8 +104,83 @@ class PoolSelectionTest(PoolBase):
         self.build()
         with self.assertRaises(TransportError) as raised:
             self.send(role="verifier", tier="auto")
+        self.assertEqual(raised.exception.code, "quota_unreadable")
+        self.assertIn("quota", str(raised.exception).lower())
+        self.assertEqual(self.orca.start_calls(), [])
+
+    def test_pool_keeps_no_model_available_when_one_account_was_read_and_had_no_room(self):
+        self.agy = ByCommand({"agy": USAGE_AGY.replace("0.971", "0.02").replace("0.4828", "0.02")})
+        self.build()
+        with self.assertRaises(TransportError) as raised:
+            self.send(role="verifier", tier="auto")
         self.assertEqual(raised.exception.code, "no_model_available")
         self.assertEqual(self.orca.start_calls(), [])
+
+    def test_pool_survives_failed_fresh_read_with_recent_good_reading_and_marks_stale_event(self):
+        self.transport.preview(POOL, "verifier", "auto")
+        self.agy = ByCommand({})  # fresh reads now fail for both accounts
+        clock = FakeClock()
+        # Keep the same QuotaReader so the recent reading is preserved.
+        self.transport._quota._run = self.agy
+        events = []
+        receipt, hints = self.send(role="verifier", tier="auto", routing_events=events)
+        self.assertEqual(receipt.ref["profile"], "agy2")
+        self.assertNotIn("quota_before", hints["choice"])
+        self.assertIn("earlier reading", hints["choice"]["reason"])
+        route_event = next(e for e in events if e[0] == "model_route")
+        self.assertEqual(route_event[1], "selected")
+        self.assertTrue(route_event[2].get("quota_stale"))
+        account_events = [e for e in events if e[0] == "model_route_account"]
+        self.assertTrue(all(e[2].get("quota_stale") for e in account_events))
+        # No account names or command output leaked into routing events.
+        serialized = json.dumps(events)
+        self.assertNotIn("agy2", serialized)
+        self.assertNotIn("no such command", serialized)
+
+    def test_pool_retries_once_on_transient_failure_with_no_prior_reading(self):
+        calls = {"agy2": 0}
+        base = ByCommand({"agy": USAGE_AGY, "agy2": USAGE_AGY2})
+
+        def flaky(argv, timeout_s):
+            if "/usage" in argv and argv[0] == "agy2":
+                calls["agy2"] += 1
+                if calls["agy2"] == 1:
+                    return 1, "temporary glitch"
+            return base(argv, timeout_s)
+
+        self.agy = flaky
+        self.build()
+        events = []
+        _, hints = self.send(role="verifier", tier="auto", routing_events=events)
+        self.assertEqual(hints["choice"]["profile"], "agy2")
+        self.assertIn("quota_before", hints["choice"])
+        route_event = next(e for e in events if e[0] == "model_route")
+        self.assertNotIn("quota_stale", route_event[2])
+
+    def _stale_and_fresh(self, stale_command, usage_by_command, request="r1"):
+        """Read both accounts once, then make only `stale_command` fail so the send falls back to its old reading."""
+        self.transport.preview(POOL, "verifier", "auto")
+        run = ByCommand(usage_by_command)
+        self.transport._quota._run = lambda argv, timeout_s: (
+            (_ for _ in ()).throw(OSError("down")) if "/usage" in argv and argv[0] == stale_command
+            else run(argv, timeout_s))
+        return self.send(request=request, role="verifier", tier="auto")
+
+    def test_a_fresh_reading_beats_an_old_one_even_when_the_old_one_has_more_room(self):
+        self.agy = ByCommand({"agy": USAGE_AGY, "agy2": USAGE_AGY2})
+        self.build()
+        receipt, hints = self._stale_and_fresh("agy2", {"agy": USAGE_AGY})
+        self.assertEqual(hints["choice"]["profile"], "agy")
+        self.assertIn("quota_before", hints["choice"])
+
+    def test_with_equal_room_the_fresh_reading_wins_whatever_the_name_order(self):
+        self.agy = ByCommand({"agy": USAGE_AGY2, "agy2": USAGE_AGY2})
+        self.build()
+        _, hints = self._stale_and_fresh("agy", {"agy2": USAGE_AGY2})
+        self.assertEqual(hints["choice"]["profile"], "agy2")
+        self.build()
+        _, hints = self._stale_and_fresh("agy2", {"agy": USAGE_AGY2}, request="r2")
+        self.assertEqual(hints["choice"]["profile"], "agy")
 
     def test_an_explicit_tier_is_kept_and_a_missing_tier_means_auto(self):
         _, hints = self.send(request="a", role="verifier", tier="fast")

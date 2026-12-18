@@ -359,3 +359,251 @@ class QuotaDiagnosticsAndConcurrencyTest(unittest.TestCase):
         t2.join(timeout=5)
         self.assertEqual(errors, [])
         self.assertIsNotNone(reader.peek("agy2"))
+
+
+class SendPathQuotaReadTest(unittest.TestCase):
+    def test_send_uses_last_good_reading_within_ttl_and_keeps_it_across_failures(self):
+        now = NOW
+        mode = {"state": "ok"}
+        calls: list[list[str]] = []
+
+        def fake_run(argv, timeout_s):
+            calls.append(argv)
+            if "/usage" not in argv:
+                return 0, MODELS
+            if mode["state"] == "timeout":
+                raise subprocess.TimeoutExpired(argv, timeout_s)
+            return 0, USAGE
+
+        reader = QuotaReader(fake_run, ttl_seconds=600.0, failure_ttl_seconds=120.0, clock=lambda: now)
+        good = reader.read("agy")
+        self.assertIsNotNone(good)
+
+        mode["state"] = "timeout"
+        now += timedelta(seconds=300)
+        snap1, stale1 = reader.read_for_send("agy")
+        self.assertIs(snap1, good)
+        self.assertTrue(stale1)
+        self.assertEqual(reader.last_error("agy"), "timeout")
+        # Only one fresh attempt was made (no retry when a usable last good reading exists).
+        self.assertEqual(len([c for c in calls if "/usage" in c]), 2)
+
+        # Non-fresh read (quota view) and fresh read (post-attempt cost) still report failure.
+        self.assertIsNone(reader.read("agy", fresh=False))
+        self.assertIsNone(reader.read("agy", fresh=True))
+
+        # Another send still within 10 minutes survives: failed reads did not destroy the last good reading.
+        now += timedelta(seconds=300)  # exactly 600s old (at most 10 minutes)
+        snap2, stale2 = reader.read_for_send("agy")
+        self.assertIs(snap2, good)
+        self.assertTrue(stale2)
+
+    def test_send_retries_once_when_no_usable_reading_and_stops_after_one_retry(self):
+        now = NOW
+        outcomes = [subprocess.TimeoutExpired(["agy"], 20.0), (0, USAGE)]
+        calls: list[list[str]] = []
+
+        def fake_run(argv, timeout_s):
+            calls.append(argv)
+            item = outcomes.pop(0)
+            if isinstance(item, Exception):
+                raise item
+            return item
+
+        reader = QuotaReader(fake_run, ttl_seconds=600.0, clock=lambda: now)
+        snap, stale = reader.read_for_send("agy")
+        self.assertIsNotNone(snap)
+        self.assertFalse(stale)
+        self.assertIsNone(reader.last_error("agy"))
+        self.assertEqual(len(calls), 2)
+
+        # Never retries more than once when both attempts fail.
+        outcomes[:] = [
+            subprocess.TimeoutExpired(["agy2"], 20.0),
+            (1, "boom"),
+            (0, USAGE),
+        ]
+        calls.clear()
+        snap_fail, stale_fail = reader.read_for_send("agy2")
+        self.assertIsNone(snap_fail)
+        self.assertFalse(stale_fail)
+        self.assertEqual(reader.last_error("agy2"), "exit 1")
+        self.assertEqual(len(calls), 2)
+
+    def test_send_retries_once_when_last_good_reading_is_older_than_ttl(self):
+        now = NOW
+        mode = {"state": "ok"}
+        calls: list[list[str]] = []
+
+        def fake_run(argv, timeout_s):
+            calls.append(argv)
+            if mode["state"] == "fail":
+                return 2, "transient"
+            return 0, USAGE
+
+        reader = QuotaReader(fake_run, ttl_seconds=600.0, clock=lambda: now)
+        self.assertIsNotNone(reader.read("agy"))
+
+        now += timedelta(seconds=601)
+        mode["state"] = "fail"
+        calls.clear()
+        snap, stale = reader.read_for_send("agy")
+        self.assertIsNone(snap)
+        self.assertFalse(stale)
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(reader.last_error("agy"), "exit 2")
+
+    def test_send_does_not_retry_permanent_command_not_found(self):
+        calls: list[list[str]] = []
+
+        def fake_run(argv, timeout_s):
+            calls.append(argv)
+            raise FileNotFoundError(2, "No such file", argv[0])
+
+        reader = QuotaReader(fake_run, ttl_seconds=600.0, clock=lambda: NOW)
+        snap, stale = reader.read_for_send("agy")
+        self.assertIsNone(snap)
+        self.assertFalse(stale)
+        self.assertEqual(reader.last_error("agy"), "command not found")
+        self.assertEqual(len(calls), 1)
+
+    def test_non_fresh_cooldown_after_failure_is_preserved_even_after_prior_good_reading(self):
+        now = NOW
+        mode = {"state": "ok"}
+        calls: list[list[str]] = []
+
+        def fake_run(argv, timeout_s):
+            calls.append(argv)
+            if mode["state"] == "fail":
+                raise OSError("temporary")
+            return 0, USAGE
+
+        reader = QuotaReader(fake_run, ttl_seconds=600.0, failure_ttl_seconds=120.0, clock=lambda: now)
+        self.assertIsNotNone(reader.read("agy"))
+        now += timedelta(seconds=601)
+        mode["state"] = "fail"
+        calls.clear()
+        self.assertIsNone(reader.read("agy"))
+        self.assertIsNone(reader.read("agy"))
+        self.assertEqual(len(calls), 1)
+
+    def test_codex_quota_reader_fresh_read_never_returns_stale_reading(self):
+        from agent_handoff.agent_quota import CodexQuotaReader, QuotaGroup, QuotaSnapshot, Window
+
+        reader = CodexQuotaReader()
+        good = QuotaSnapshot([QuotaGroup("Codex", weekly=Window(0.8, None), five_hour=Window(0.9, None))])
+        with patch.object(reader, "_fetch", return_value=(good, None)):
+            self.assertIsNotNone(reader.read("codex", fresh=True))
+        with patch.object(reader, "_fetch", return_value=(None, "Codex App Server timed out")) as fetch:
+            self.assertIsNone(reader.read("codex", fresh=True))
+            self.assertEqual(fetch.call_count, 1)
+            self.assertEqual(reader.last_error("codex"), "Codex App Server timed out")
+
+
+class _Gate:
+    """A fake runner whose chosen calls wait for an event, so the order of finishing is controlled."""
+
+    def __init__(self, script):
+        self.script, self.calls, self.timeouts = script, [], []
+        self.entered = [threading.Event() for _ in script]
+        self.release = [threading.Event() for _ in script]
+        self._lock = threading.Lock()
+
+    def __call__(self, argv, timeout_s):
+        if "/usage" not in argv:
+            return 0, MODELS
+        with self._lock:
+            index = len(self.calls)
+            self.calls.append(argv)
+            self.timeouts.append(timeout_s)
+        self.entered[index].set()
+        self.release[index].wait(timeout=10)
+        outcome = self.script[index]
+        if isinstance(outcome, Exception):
+            raise outcome
+        return 0, outcome
+
+
+def _usage_with(weekly):
+    return USAGE.replace("0.971", str(weekly))
+
+
+class LateResultTest(unittest.TestCase):
+    def _in_thread(self, action):
+        box = {}
+        thread = threading.Thread(target=lambda: box.update(result=action()))
+        thread.start()
+        return thread, box
+
+    def test_a_slow_read_that_fails_late_does_not_overwrite_a_newer_success(self):
+        run = _Gate([subprocess.TimeoutExpired(["agy"], 15), USAGE])
+        reader = QuotaReader(run, ttl_seconds=600.0, clock=lambda: NOW)
+        slow, box = self._in_thread(lambda: reader.read("agy", fresh=True))
+        self.assertTrue(run.entered[0].wait(5))
+        run.release[1].set()
+        snapshot, stale = reader.read_for_send("agy")
+        self.assertIsNotNone(snapshot)
+        self.assertFalse(stale)
+        run.release[0].set()
+        slow.join(5)
+        self.assertIsNone(box["result"])  # the late reader still sees its own failure
+        self.assertIsNone(reader.last_error("agy"))
+        self.assertIs(reader.read("agy"), snapshot)  # served from memory: no cooldown, no new command call
+        self.assertEqual(len(run.calls), 2)
+
+    def test_a_slow_read_that_succeeds_late_does_not_overwrite_a_newer_reading(self):
+        run = _Gate([_usage_with(0.9), _usage_with(0.2)])
+        reader = QuotaReader(run, ttl_seconds=600.0, clock=lambda: NOW)
+        slow, box = self._in_thread(lambda: reader.read("agy", fresh=True))
+        self.assertTrue(run.entered[0].wait(5))
+        run.release[1].set()
+        newer, _ = reader.read_for_send("agy")
+        run.release[0].set()
+        slow.join(5)
+        self.assertIsNotNone(box["result"])  # its own snapshot
+        self.assertIsNot(box["result"], newer)
+        self.assertIs(reader.read("agy"), newer)
+        self.assertIs(reader._usable_last_good("agy"), newer)
+
+    def test_an_earlier_send_that_times_out_late_does_not_replace_a_later_send(self):
+        run = _Gate([subprocess.TimeoutExpired(["agy"], 15), USAGE])
+        reader = QuotaReader(run, ttl_seconds=600.0, clock=lambda: NOW)
+        first, box = self._in_thread(lambda: reader.read_for_send("agy"))
+        self.assertTrue(run.entered[0].wait(5))
+        run.release[1].set()
+        second, stale = reader.read_for_send("agy")
+        self.assertFalse(stale)
+        run.release[0].set()
+        first.join(5)
+        self.assertIsNone(reader.last_error("agy"))
+        self.assertIs(reader.read("agy"), second)
+
+    def test_a_refresh_does_not_expire_a_reading_that_became_fresh_after_it_was_requested(self):
+        run = _Gate([USAGE])
+        run.release[0].set()
+        reader = QuotaReader(run, ttl_seconds=600.0, clock=lambda: NOW)
+        fresh = reader.read("agy")
+        reader._refresh("agy")
+        self.assertEqual(len(run.calls), 1)
+        self.assertIs(reader.read("agy"), fresh)
+
+
+class RetryTimeLimitTest(unittest.TestCase):
+    def test_the_one_retry_has_a_shorter_limit_and_the_command_ends_before_it(self):
+        seen = []
+
+        def fake_run(argv, timeout_s):
+            if "/usage" not in argv:
+                return 0, MODELS
+            seen.append((argv, timeout_s))
+            return 1, "glitch"
+
+        reader = QuotaReader(fake_run, ttl_seconds=600.0, timeout_seconds=20.0, clock=lambda: NOW)
+        self.assertIsNone(reader.read_for_send("agy")[0])
+        self.assertEqual(len(seen), 2)
+        (first_argv, first_limit), (retry_argv, retry_limit) = seen
+        self.assertEqual(first_limit, 20.0)
+        self.assertEqual(retry_limit, 8.0)
+        own = float(retry_argv[retry_argv.index("--print-timeout") + 1].rstrip("s"))
+        self.assertLess(own, retry_limit)
+        self.assertEqual(first_argv[first_argv.index("--print-timeout") + 1], "15s")

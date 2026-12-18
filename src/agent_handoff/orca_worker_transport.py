@@ -134,6 +134,8 @@ class ProfileRoutingMixin:
                 if outcome == "selected" and choice_info and profile is not None:
                     detail.update(model=choice_info["model"], tier=choice_info["tier"],
                                   provider=profile.agent_cli, downgraded=choice_info["downgraded"])
+                    if choice_info.get("quota_stale"):
+                        detail["quota_stale"] = True
                     detail.update({f"{key}_pct": round(value * 100, 2)
                                    for key, value in choice_info.get("quota_before", {}).items()})
                 elif outcome == "fixed_profile" and profile is not None:
@@ -147,12 +149,18 @@ class ProfileRoutingMixin:
     def _route(self, profile: AgentProfile, active: dict, role: str | None, tier: str, *, fresh: bool = False, routing_events=None):
         """Choose from the account's quota groups and skip groups paused by the runtime."""
         command = quota_command_of(profile)
-        snapshot = self._quota.read(command, fresh=fresh) if command else None
-        catalog = self._quota.catalog(command) if command else ModelCatalog({})
+        if command:
+            if fresh:
+                snapshot, quota_stale = self._quota.read_for_send(command)
+            else:
+                snapshot, quota_stale = self._quota.read(command, fresh=False), False
+        else:
+            snapshot, quota_stale = None, False
         if command and snapshot is None:
             if routing_events is not None:
                 routing_events.append(("model_route_account", "quota_unreadable", {"provider": profile.agent_cli}, None))
             raise TransportError("the account's quota could not be read", code="quota_unreadable")
+        catalog = self._quota.catalog(command) if command else ModelCatalog({})
         config = RouterConfig(profile.model_tiers, profile.role_tiers, profile.reserve_weekly, profile.reserve_five_hour)
         blocked = {key for key in active if key != "*"}
         paused_groups = set()
@@ -173,6 +181,8 @@ class ProfileRoutingMixin:
             choice = choose_model(config, role=role, tier=None if tier == "auto" else tier, snapshot=snapshot,
                                   catalog=catalog, blocked=blocked, now=self._clock(), allow_unknown=command is None,
                                   rejected=rejected)
+            if quota_stale:
+                choice = replace(choice, quota_stale=True)
             outcome = "eligible"
             return choice
         except NoModelAvailable as error:
@@ -182,15 +192,21 @@ class ProfileRoutingMixin:
             if routing_events is not None:
                 detail = {"provider": profile.agent_cli, "quota_read": snapshot is not None,
                           "paused_quota_groups": len(paused_groups)}
+                if quota_stale:
+                    detail["quota_stale"] = True
                 detail.update({reason: len(models) for reason, models in rejected.items()})
                 routing_events.append(("model_route_account", outcome, detail, None))
 
     @staticmethod
     def _choice_record(profile: AgentProfile, choice, pooled: bool = False) -> dict:
         reason = f"account {profile.name}, {choice.reason}" if pooled else choice.reason
+        if choice.quota_stale:
+            reason = f"{reason} (using earlier reading)"
         record = {"profile": profile.name, "model": choice.model, "tier": choice.tier, "group": choice.group,
                   "reason": reason, "downgraded": choice.downgraded}
-        if choice.weekly is not None:
+        if choice.quota_stale:
+            record["quota_stale"] = True
+        elif choice.weekly is not None:
             record["quota_before"] = {"weekly": choice.weekly, "five_hour": choice.five_hour}
         return record
 
@@ -234,7 +250,8 @@ class ProfileRoutingMixin:
     ):
         """The account of a pool that suits the task best, with the model chosen on it.
 
-        Prefer a verified reading, then an account that can serve the wanted tier, then the group with more room.
+        Prefer a fresh reading over an old one, then a verified reading, then an account that can serve the wanted
+        tier, then the group with more room.
         Ties go to the first account by name. Accounts are read at the same time: one read takes seconds."""
         pool = pool_ref[len("pool:"):]
         role, tier = (hints or {}).get("role"), (hints or {}).get("tier") or "auto"
@@ -243,9 +260,9 @@ class ProfileRoutingMixin:
 
         def route(profile, active, events):
             try:
-                return self._route(profile, active, role, tier, fresh=fresh, routing_events=events)
-            except TransportError:
-                return None
+                return self._route(profile, active, role, tier, fresh=fresh, routing_events=events), None
+            except TransportError as error:
+                return None, error.code
 
         members = self._registry.pool_members(pool)
         with ThreadPoolExecutor(max_workers=POOL_READERS, thread_name_prefix="pool-quota") as readers:
@@ -262,19 +279,26 @@ class ProfileRoutingMixin:
                     continue
                 candidates.append((profile, readers.submit(route, profile, active, events), events))
         ranked = []
+        error_codes = []
         for index, (profile, pending, events) in enumerate(candidates):
             if events:
                 routing_events.extend(events)
-            choice = pending.result() if pending is not None else None
+            choice, error_code = pending.result() if pending is not None else (None, None)
             if choice is None:
+                if error_code is not None:
+                    error_codes.append(error_code)
                 continue
             room = choice.headroom if choice.headroom is not None else -1.0
-            ranked.append((choice.headroom is not None, not choice.downgraded, room, -index, profile, choice))
+            ranked.append((not choice.quota_stale, choice.headroom is not None, not choice.downgraded, room, -index,
+                           profile, choice))
         if not ranked:
+            if error_codes and all(code == "quota_unreadable" for code in error_codes):
+                raise TransportError(f"quota could not be read for any account in pool {pool!r}",
+                                     code="quota_unreadable")
             raise TransportError(f"no account in pool {pool!r} has a model available for this task",
                                  code="no_model_available")
-        best = max(ranked, key=lambda r: r[:4])
-        return best[4], best[5]
+        best = max(ranked, key=lambda r: r[:5])
+        return best[5], best[6]
 
     def preview(self, name: str, role: str | None, tier: str | None) -> dict:
         """What a send to `name` (a profile or a pool) would run on right now, and the quota it saw. Reads quota;

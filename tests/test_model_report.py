@@ -26,8 +26,35 @@ class QuotaBeforeTest(RoutingBase):
         self.transport.preview("agy", "verifier", "auto")
         self.agy.fail = True
         hints = {"role": "verifier", "tier": "auto"}
+        self.transport.send("agy", "do it", "r1", hints=hints)
+        self.assertIn("choice", hints)
+        self.assertNotIn("quota_before", hints["choice"])
+        self.assertIn("earlier reading", hints["choice"]["reason"])
+
+    def test_when_a_fresh_reading_fails_and_last_reading_is_older_than_ten_minutes_send_fails(self):
+        from datetime import datetime, timedelta, timezone
+        from test_orca_worker_transport import FakeClock
+        from agent_handoff.agent_quota import QuotaReader
+        from agent_handoff.orca_cli import OrcaCli
+        from agent_handoff.orca_worker_transport import OrcaWorkerTransport
+
+        now = datetime(2026, 11, 30, 9, 0, tzinfo=timezone.utc)
+        clock = FakeClock()
+        transport = OrcaWorkerTransport(
+            OrcaCli(binary="/fake/orca", runner=self.orca),
+            self.registry,
+            namespace="ns",
+            sleep=clock.sleep,
+            monotonic=clock.monotonic,
+            quota=QuotaReader(self.agy, clock=lambda: now),
+            clock=lambda: now,
+        )
+        transport.preview("agy", "verifier", "auto")
+        now += timedelta(minutes=10, seconds=1)
+        self.agy.fail = True
+        hints = {"role": "verifier", "tier": "auto"}
         with self.assertRaises(TransportError) as raised:
-            self.transport.send("agy", "do it", "r1", hints=hints)
+            transport.send("agy", "do it", "r1", hints=hints)
         self.assertEqual(raised.exception.code, "quota_unreadable")
         self.assertNotIn("choice", hints)
 

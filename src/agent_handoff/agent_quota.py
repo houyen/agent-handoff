@@ -143,6 +143,11 @@ Run = Callable[[list, float], "tuple[int, str]"]
 # reactive pause after a real failure is the safety net.
 DEFAULT_TTL_SECONDS = 600.0
 DEFAULT_FAILURE_TTL_SECONDS = 120.0
+# The one retry of a send is cut short: the send holds a host lock, and a normal read takes about 4 seconds. The
+# command's own limit must stay below this so it ends first.
+RETRY_TIMEOUT_SECONDS = 8.0
+RETRY_PRINT_TIMEOUT = "6s"
+_PERMANENT_ERRORS = frozenset({"command not found", "Codex CLI not found"})
 
 
 def _default_ttl() -> float:
@@ -216,8 +221,18 @@ class QuotaReader:
         self._refreshing: set[str] = set()
         self._guard = threading.Lock()
         self._usage: dict[str, tuple[float, QuotaSnapshot | None]] = {}
+        self._last_good: dict[str, tuple[float, QuotaSnapshot]] = {}
         self._catalogs: dict[str, ModelCatalog] = {}
         self._last_error: dict[str, str] = {}
+        self._started: dict[str, int] = {}  # per command: how many reads have started
+        self._recorded: dict[str, int] = {}  # per command: the start order of the newest read whose result was kept
+
+    def _begin_read(self, command: str) -> int:
+        """Number a read by when it starts, so a result that arrives late cannot replace a newer one."""
+        with self._guard:
+            order = self._started.get(command, 0) + 1
+            self._started[command] = order
+            return order
 
     def _now(self) -> float:
         return self._clock().timestamp()
@@ -232,9 +247,9 @@ class QuotaReader:
         stamp, snapshot = cached
         return self._now() - stamp < (self._ttl if snapshot is not None else self._failure_ttl)
 
-    def _run_command(self, argv: list[str]) -> tuple[str | None, str | None]:
+    def _run_command(self, argv: list[str], timeout_s: float | None = None) -> tuple[str | None, str | None]:
         try:
-            code, out = self._run(argv, self._timeout)
+            code, out = self._run(argv, self._timeout if timeout_s is None else timeout_s)
         except FileNotFoundError:
             return None, "command not found"
         except OSError:
@@ -254,12 +269,48 @@ class QuotaReader:
         with self._guard:
             return self._last_error.get(command)
 
-    def _fetch(self, command: str) -> tuple[QuotaSnapshot | None, str | None]:
-        out, error = self._run_command([command, "-p", "/usage", "--output-format", "json", "--print-timeout", "15s"])
+    def _fetch(self, command: str, retry: bool = False) -> tuple[QuotaSnapshot | None, str | None]:
+        if retry:
+            limit = min(self._timeout, RETRY_TIMEOUT_SECONDS)
+            argv = [command, "-p", "/usage", "--output-format", "json", "--print-timeout", RETRY_PRINT_TIMEOUT]
+            out, error = self._run_command(argv, limit)
+        else:
+            out, error = self._run_command(
+                [command, "-p", "/usage", "--output-format", "json", "--print-timeout", "15s"])
         if out is None:
             return None, error
         snapshot = parse_usage(out)
         return snapshot, None if snapshot else "invalid output"
+
+    def _record_result(self, command: str, snapshot: QuotaSnapshot | None, error: str | None,
+                       order: int | None = None) -> QuotaSnapshot | None:
+        """Keep a result unless a read that started later has already been kept. The caller gets its own result."""
+        if snapshot is not None:
+            snapshot = QuotaSnapshot(snapshot.groups, read_at=self._clock())
+        now = self._now()
+        with self._guard:
+            if order is not None:
+                if order < self._recorded.get(command, 0):
+                    return snapshot
+                self._recorded[command] = order
+            self._usage[command] = (now, snapshot)
+            if snapshot is not None:
+                self._last_good[command] = (now, snapshot)
+            if error is None:
+                self._last_error.pop(command, None)
+            else:
+                self._last_error[command] = error
+        if error is not None:
+            self._emit_error(command, error)
+        return snapshot
+
+    def _usable_last_good(self, command: str) -> QuotaSnapshot | None:
+        with self._guard:
+            good = self._last_good.get(command)
+        if good is None:
+            return None
+        stamp, snapshot = good
+        return snapshot if self._now() - stamp <= self._ttl else None
 
     def read(self, command: str, fresh: bool = False) -> QuotaSnapshot | None:
         """The account's reading, from the command or from memory. `fresh` skips memory: used right after work, when
@@ -271,18 +322,32 @@ class QuotaReader:
                 cached = self._usage.get(command)
             if self._is_fresh(cached):
                 return cached[1]
+        order = self._begin_read(command)
         snapshot, error = self._fetch(command)
+        return self._record_result(command, snapshot, error, order)
+
+    def read_for_send(self, command: str) -> tuple[QuotaSnapshot | None, bool]:
+        """Read quota for routing a send, falling back to a recent good reading or a single retry on failure.
+
+        Returns `(snapshot, stale)`. A failed read still updates `last_error` and `_usage` without destroying the
+        remembered good reading."""
+        if not _PLAIN_WORD.match(command or ""):
+            return None, False
+        order = self._begin_read(command)
+        snapshot, error = self._fetch(command)
+        snapshot = self._record_result(command, snapshot, error, order)
         if snapshot is not None:
-            snapshot = QuotaSnapshot(snapshot.groups, read_at=self._clock())
-        with self._guard:
-            self._usage[command] = (self._now(), snapshot)
-            if error is None:
-                self._last_error.pop(command, None)
-            else:
-                self._last_error[command] = error
-        if error is not None:
-            self._emit_error(command, error)
-        return snapshot
+            return snapshot, False
+        fallback = self._usable_last_good(command)
+        if fallback is not None:
+            return fallback, True
+        if error not in _PERMANENT_ERRORS:
+            order = self._begin_read(command)
+            snapshot, error = self._fetch(command, retry=True)
+            snapshot = self._record_result(command, snapshot, error, order)
+            if snapshot is not None:
+                return snapshot, False
+        return None, False
 
     def peek(self, command: str) -> QuotaSnapshot | None:
         """What is remembered for this account, at once. Never waits for the command.
@@ -303,10 +368,7 @@ class QuotaReader:
 
     def _refresh(self, command: str) -> None:
         try:
-            with self._guard:
-                stamp = self._usage.get(command)
-                if stamp is not None:
-                    self._usage[command] = (0.0, stamp[1])  # expired, so read() asks the command again
+            # read() checks freshness itself: a reading that became fresh since the refresh was requested is kept.
             self.read(command)
         finally:
             with self._guard:
@@ -377,7 +439,11 @@ class CodexQuotaReader(QuotaReader):
         with self._read_lock:
             return super().read(command, fresh=fresh)
 
-    def _fetch(self, command: str) -> tuple[QuotaSnapshot | None, str | None]:
+    def read_for_send(self, command: str = "codex") -> tuple[QuotaSnapshot | None, bool]:
+        with self._read_lock:
+            return super().read_for_send(command)
+
+    def _fetch(self, command: str, retry: bool = False) -> tuple[QuotaSnapshot | None, str | None]:
         resolved = resolve_quota_command(command)
         if resolved is None:
             return None, "Codex CLI not found"

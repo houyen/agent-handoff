@@ -412,3 +412,129 @@ class RoutingUsageTest(RoutingBase):
         self.assertEqual(report["decisions"], {"quota_unreadable": 1})
         self.assertEqual(report["account_outcomes"], {"quota_unreadable": 1})
         self.assertEqual(self.orca.start_calls(), [])
+
+    def test_stale_fallback_records_quota_stale_event_and_omits_quota_before_while_preserving_errors(self):
+        from datetime import timedelta
+        from agent_handoff.model_report import model_report
+        from agent_handoff.service import quota_overview
+
+        now = datetime(2026, 11, 30, 9, 0, tzinfo=timezone.utc)
+        clock = FakeClock()
+        reader = QuotaReader(self.agy, clock=lambda: now)
+        self.transport = OrcaWorkerTransport(
+            OrcaCli(binary="/fake/orca", runner=self.orca), self.registry, namespace="ns",
+            sleep=clock.sleep, monotonic=clock.monotonic, quota=reader, clock=lambda: now,
+        )
+        self.dispatcher = Dispatcher(self.board, {"orca-orchestration": self.transport})
+
+        # Warm the reader with a good reading and catalog, then fail fresh reads 5 minutes later.
+        self.assertIsNotNone(reader.read("agy"))
+        self.assertTrue(reader.catalog("agy"))
+        now += timedelta(minutes=5)
+        self.agy.fail = True
+
+        attempt = self.dispatch()
+        self.assertEqual(attempt["state"], "accepted")
+        self.assertNotIn("quota_before", attempt["model_choice"])
+        self.assertIn("earlier reading", attempt["model_choice"]["reason"])
+
+        rows = self.board.store.conn.execute(
+            "SELECT * FROM usage_events WHERE event IN ('model_route', 'model_route_account') ORDER BY seq"
+        ).fetchall()
+        self.assertEqual([(r["event"], r["outcome"]) for r in rows],
+                         [("model_route_account", "eligible"), ("model_route", "selected")])
+        for row in rows:
+            detail = json.loads(row["detail_json"])
+            self.assertTrue(detail.get("quota_stale"))
+            self.assertNotIn("weekly_pct", detail)
+            self.assertNotIn("five_hour_pct", detail)
+
+        # last_error and quota_overview still show that the latest read failed.
+        self.assertEqual(reader.last_error("agy"), "command failed")
+        overview = quota_overview(self.registry, reader, fresh=False, now=now)
+        agy_view = next(a for a in overview["accounts"] if a["name"] == "agy")
+        self.assertEqual(agy_view["error"], "command failed")
+        self.assertEqual(agy_view["groups"], [])
+
+        # quota_reading() still requires a true fresh reading, never an old one.
+        with self.assertRaises(TransportError) as raised:
+            self.transport.quota_reading(attempt["model_choice"])
+        self.assertEqual(raised.exception.code, "quota_unreadable")
+
+        # model_report copes when quota_before is absent.
+        self.board.complete_attempt(attempt["attempt_id"], "succeeded", {"via": "test"})
+        self.dispatcher.record_quota()
+        summary = model_report(self.board)
+        self.assertEqual(len(summary["models"]), 1)
+        self.assertIsNone(summary["models"][0]["avg_weekly_spent_points"])
+        self.assertEqual(summary["models"][0]["quota_readings"], 0)
+
+    def test_stale_fallback_respects_reset_windows_reserves_and_paused_groups(self):
+        from datetime import timedelta
+
+        now = datetime(2026, 11, 30, 9, 0, tzinfo=timezone.utc)
+        clock = FakeClock()
+        # Gemini 5h window is at 2% and resets at 13:46:28Z; Claude weekly is at 48.28%.
+        spent_5h = USAGE_ALL.replace("0.9899", "0.02")
+        self.agy = FakeAgy(usage=spent_5h)
+        reader = QuotaReader(self.agy, clock=lambda: now)
+        transport = OrcaWorkerTransport(
+            OrcaCli(binary="/fake/orca", runner=self.orca), self.registry, namespace="ns",
+            sleep=clock.sleep, monotonic=clock.monotonic, quota=reader, clock=lambda: now,
+        )
+        # Take reading at 13:42Z (before 5h reset at 13:46:28Z).
+        now = datetime(2026, 11, 30, 13, 42, tzinfo=timezone.utc)
+        self.assertIsNotNone(reader.read("agy"))
+        self.assertIsNotNone(reader.catalog("agy"))
+
+        # At 13:44Z (still before reset), fresh read fails: Gemini is below reserve, so Claude is chosen.
+        now = datetime(2026, 11, 30, 13, 44, tzinfo=timezone.utc)
+        self.agy.fail = True
+        hints1 = {"role": "implementer", "tier": "auto"}
+        transport.send("agy", "do it", "r-before-reset", hints=hints1)
+        self.assertEqual(hints1["choice"]["model"], "claude-sonnet-5-5-medium")
+
+        # At 13:47Z (5 minutes after reading, past the 13:46:28Z 5h reset), Gemini 5h counts as 100%, so Gemini wins.
+        now = datetime(2026, 11, 30, 13, 47, tzinfo=timezone.utc)
+        hints2 = {"role": "implementer", "tier": "auto"}
+        transport.send("agy", "do it", "r-after-reset", hints=hints2)
+        self.assertEqual(hints2["choice"]["model"], "gemini-4-argon-medium")
+
+        # Pausing one Gemini model pauses the whole Gemini group even on stale fallback.
+        self.registry.block("agy", "quota", model="gemini-4-neon-high", when=now)
+        hints3 = {"role": "implementer", "tier": "auto"}
+        transport.send("agy", "do it", "r-paused-group", hints=hints3)
+        self.assertEqual(hints3["choice"]["model"], "claude-sonnet-5-5-medium")
+
+    def test_send_retries_once_on_transient_failure_and_skips_retry_on_command_not_found(self):
+        import subprocess
+
+        calls = []
+        outcomes = [subprocess.TimeoutExpired(["agy"], 20.0), (0, USAGE_ALL)]
+
+        def flaky(argv, timeout_s):
+            calls.append(argv)
+            if "/usage" not in argv:
+                return 0, MODELS_ALL
+            item = outcomes.pop(0)
+            if isinstance(item, Exception):
+                raise item
+            return item
+
+        self.build(flaky)
+        hints = {"role": "verifier", "tier": "auto", "routing_events": []}
+        self.transport.send("agy", "do it", "r-retry", hints=hints)
+        self.assertEqual(hints["choice"]["model"], "gemini-4-neon-high")
+        self.assertIn("quota_before", hints["choice"])
+        self.assertEqual(len([c for c in calls if "/usage" in c]), 2)
+
+        def missing(argv, timeout_s):
+            calls.append(argv)
+            raise FileNotFoundError(2, "No such file", argv[0])
+
+        calls.clear()
+        self.build(missing)
+        with self.assertRaises(TransportError) as raised:
+            self.transport.send("agy", "do it", "r-missing", hints={"role": "verifier", "tier": "auto"})
+        self.assertEqual(raised.exception.code, "quota_unreadable")
+        self.assertEqual(len([c for c in calls if "/usage" in c]), 1)

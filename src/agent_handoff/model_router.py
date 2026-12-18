@@ -40,6 +40,7 @@ class Choice:
     headroom: float | None = None  # room left in the model's quota group; None when the reading did not say
     weekly: float | None = None  # the group's weekly and 5-hour fractions left when the model was chosen
     five_hour: float | None = None
+    quota_stale: bool = False
 
 
 def _pct(value: float) -> str:
