@@ -6,6 +6,7 @@ Callers own the transaction; nothing here commits or nests one.
 from __future__ import annotations
 
 import sqlite3
+from pathlib import Path
 
 from .errors import BoardError, InvalidInput, NotFound
 from .store import utc_now
@@ -78,6 +79,11 @@ def register(
         (attempt_id, name, path, branch, repo_path, base_commit, base_mode, now, now),
     )
     return _required(conn, attempt_id)
+
+
+def is_missing(row: dict) -> bool:
+    """True when something outside the board deleted the folder of a copy the board still has on record."""
+    return row["state"] != "removed" and not Path(row["path"]).is_dir()
 
 
 def get(conn: sqlite3.Connection, attempt_id: str) -> dict | None:

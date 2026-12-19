@@ -834,7 +834,7 @@ def _left_out(conn: sqlite3.Connection, attempt_id: str) -> list[str]:
 def worktree_info(conn: sqlite3.Connection, attempt_id: str, attempt_state: str) -> dict | None:
     """The attempt's own working copy as the user sees it (no absolute path), or None when it has none."""
     row = conn.execute(
-        "SELECT name, branch, state, diff_artifact_id, note, base_mode FROM attempt_worktrees WHERE attempt_id = ?", (attempt_id,)
+        "SELECT name, path, branch, state, diff_artifact_id, note, base_mode FROM attempt_worktrees WHERE attempt_id = ?", (attempt_id,)
     ).fetchone()
     if row is None:
         return None
@@ -844,8 +844,9 @@ def worktree_info(conn: sqlite3.Connection, attempt_id: str, attempt_state: str)
     diff_base = _setting(conn, f"diff_base:{attempt_id}")
     return {
         "state": state, "name": row["name"], "branch": branch,
-        # Removal needs the changes saved first and the attempt finished.
-        "can_remove": state in ("captured", "kept") and attempt_state in ("succeeded", "failed", "cancelled"),
+        # Removal needs the attempt finished and its changes saved first, unless the folder is already gone.
+        "can_remove": (state in ("captured", "kept") or (state == "needs_attention" and attempt_worktrees.is_missing(row)))
+        and attempt_state in ("succeeded", "failed", "cancelled"),
         "diff_artifact_id": row["diff_artifact_id"], "note": row["note"], "base": row["base_mode"],
         "left_out": _left_out(conn, attempt_id),
         **({"untracked": json.loads(untracked)} if untracked is not None else {}),

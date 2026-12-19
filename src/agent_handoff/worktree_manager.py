@@ -29,6 +29,7 @@ from .store import utc_now
 from typing import Callable, NamedTuple, Protocol, runtime_checkable
 
 from .worktree_git import (
+    branch_commit,
     DiffApplyError, GitError, PatchTooLarge, apply_diffs_and_commit, commit_exists, commit_tree, delete_branch,
     diff_between, diff_snapshot_parent,
     head_commit, oversize_paths, snapshot_tree, tree_without, untracked_summary,
@@ -590,14 +591,15 @@ class WorktreeManager:
         view = intents.attempt_view(conn, attempt_id)
         if view["state"] not in TERMINAL_ATTEMPT_STATES:
             raise WorktreeNotRemovable("the attempt is still running")
-        if row["state"] == "needs_attention":
-            raise WorktreeNotRemovable(row["note"] or "the working copy needs your attention first")
         if row["state"] == "created":
             row = self.capture(attempt_id)
-            if row["state"] == "needs_attention":
-                raise WorktreeNotRemovable(row["note"] or "the working copy needs your attention first")
             if not force and _has_left_out_note(row):
                 raise WorktreeNotRemovable(row["note"])
+        missing = store.is_missing(row)
+        if row["state"] == "needs_attention" and not missing:
+            raise WorktreeNotRemovable(row["note"] or "the working copy needs your attention first")
+        if missing and row["state"] != "captured" and not Path(row["repo_path"]).is_dir():
+            raise WorktreeNotRemovable("the repository is missing too, so the working copy may only be out of reach")
         if not force and row["state"] == "captured" and _has_left_out_note(row):
             raise WorktreeNotRemovable(row["note"])
         try:
@@ -630,9 +632,20 @@ class WorktreeManager:
                     worktree_prune(row["repo_path"])
                 except GitError:
                     pass
-            self._delete_own_branch(row)
+            if not missing or self._nothing_unsaved_on_branch(row):
+                self._delete_own_branch(row)
             with self._board.store.transaction() as txn:
                 return store.mark_removed(txn, attempt_id)
+
+    @staticmethod
+    def _nothing_unsaved_on_branch(row: dict) -> bool:
+        """For a copy whose folder is gone: its branch can be the only trace of work the board never saved."""
+        if row["state"] == "captured":
+            return True
+        try:
+            return branch_commit(row["repo_path"], row["branch"] or "") == row["base_commit"]
+        except GitError:
+            return False
 
     def _delete_own_branch(self, row: dict) -> None:
         """The host's own delete is a safe `git branch -d`, which keeps a branch whose commits are not merged into
@@ -675,7 +688,7 @@ class WorktreeManager:
             if view["state"] not in TERMINAL_ATTEMPT_STATES:
                 continue
             if row["state"] in untouchable:
-                on_hold(view, untouchable[row["state"]])
+                on_hold(view, "working copy is missing" if store.is_missing(row) else untouchable[row["state"]])
                 continue
             try:
                 if row["state"] == "created":

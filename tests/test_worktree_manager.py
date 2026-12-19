@@ -153,6 +153,49 @@ class CaptureAndRemoveTest(ManagerBase):
             small.remove(self.attempt)
         self.assertTrue(Path(row["path"]).is_dir())
 
+    def lost_copy(self, *, commit: bool):
+        """A copy whose changes were never saved and whose folder something outside the board deleted."""
+        small = WorktreeManager(self.board, OrcaCli(binary="/fake/orca", runner=self.orca), "ns1", max_patch_bytes=50)
+        self.edit(self.attempt, "big.txt", "x" * 500)
+        self.finish(self.attempt)
+        row = small.capture(self.attempt)
+        if commit:
+            git(Path(row["path"]), "add", "big.txt")
+            git(Path(row["path"]), "commit", "-q", "-m", "work")
+        self.assertFalse(intents.attempt_view(self.board.store.conn, self.attempt)["worktree"]["can_remove"])
+        git(self.repo, "worktree", "remove", "--force", row["path"])
+        return small, row
+
+    def branches(self):
+        return subprocess.run(["git", "-C", str(self.repo), "for-each-ref", "--format=%(refname)", "refs/heads"],
+                              check=True, capture_output=True, text=True).stdout.split()
+
+    def test_the_record_of_a_lost_copy_can_be_removed_by_hand_but_not_by_the_sweep(self):
+        small, row = self.lost_copy(commit=False)
+        self.assertEqual(small.sweep(), [])
+        self.assertEqual(self.row(self.attempt)["state"], "needs_attention")
+        self.assertTrue(intents.attempt_view(self.board.store.conn, self.attempt)["worktree"]["can_remove"])
+        self.assertEqual(small.remove(self.attempt)["state"], "removed")
+        self.assertNotIn(row["branch"], self.branches())
+
+    def test_removing_the_record_of_a_lost_copy_keeps_a_branch_with_unsaved_commits(self):
+        small, row = self.lost_copy(commit=True)
+        self.assertEqual(small.remove(self.attempt, force=True)["state"], "removed")
+        self.assertIn(row["branch"], self.branches())
+
+    def test_a_kept_lost_copy_also_keeps_its_branch_with_unsaved_commits(self):
+        small, row = self.lost_copy(commit=True)
+        small.keep(self.attempt)
+        self.assertEqual(small.remove(self.attempt, force=True)["state"], "removed")
+        self.assertIn(row["branch"], self.branches())
+
+    def test_a_lost_copy_is_not_written_off_while_its_repository_is_missing_too(self):
+        small, _ = self.lost_copy(commit=False)
+        self.repo.rename(self.tmp / "elsewhere")
+        with self.assertRaises(WorktreeNotRemovable):
+            small.remove(self.attempt, force=True)
+        self.assertEqual(self.row(self.attempt)["state"], "needs_attention")
+
     def test_capture_with_one_big_file_leaves_it_out_and_refuses_auto_or_plain_remove(self):
         self.assertEqual(DEFAULT_MAX_FILE_BYTES, 1_000_000)
         manager = WorktreeManager(

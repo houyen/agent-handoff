@@ -1005,7 +1005,9 @@ def main(argv: list[str] | None = None) -> int:
             for row in cleanup_sessions(args.url, args.home, apply=args.apply):
                 line = f"{row['task_id']} {row['attempt_id']} | {row['mark']} | {row['host']} | {row['action']}"
                 # An older service does not send worktree_hold.
-                held = f"working copy held: {row['worktree_hold']}" if row.get("worktree_hold") else ""
+                held = row.get("worktree_hold") or ""
+                if held and held != "working copy is missing":
+                    held = f"working copy held: {held}"
                 notes = "; ".join(note for note in (row["reason"], held) if note)
                 print(f"{line} ({notes})" if notes else line, flush=True)
             return 0

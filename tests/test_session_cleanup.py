@@ -618,3 +618,30 @@ class SessionCleanupTest(ServiceCase):
         (row,) = self.apply()
         self.assertEqual((row["action"], row["reason"]), ("leave", "agent waiting for input"))
         self.assertEqual(self.seed.session_mark(attempt), "kept_open")
+
+    def test_a_lost_copy_is_reported_missing_and_its_record_can_be_removed(self):
+        for state in ("needs_attention", "kept"):
+            with self.subTest(state=state):
+                _, attempt, _, manager, copy = self._shared_worktree_attempt(done=True)
+                if state == "kept":
+                    manager.keep(attempt)
+                else:
+                    manager._attention(attempt, "the changes are larger than 5 MB")
+                self.seed.set_session_mark(attempt, "released")
+                subprocess.run(["git", "-C", str(self.repo_a), "worktree", "remove", "--force", str(copy)],
+                               check=True, capture_output=True)
+                logs = []
+                dispatcher = Dispatcher(self.seed, {"orca-orchestration": self.worker}, worktrees=manager,
+                                        log=logs.append)
+                dispatcher.manage_worktrees()
+                self.assertEqual(logs, [f"worktree cleanup held {attempt}: working copy is missing"])
+                (self.home / board_signin.FILE_NAME).write_text(json.dumps({board_signin.KEY: self.token}))
+                shown = subprocess.run(
+                    [sys.executable, "-m", "agent_handoff", "--home", str(self.home), "board",
+                     "sessions", "cleanup", "--url", self.service.origin],
+                    env={"PYTHONPATH": str(SRC)}, capture_output=True, text=True, timeout=15,
+                ).stdout
+                (line,) = [line for line in shown.splitlines() if attempt in line]
+                self.assertTrue(line.endswith("leave (working copy is missing)"), line)
+                self.assertEqual(manager.remove(attempt, force=True)["state"], "removed")
+                self.assertNotIn(attempt, [row["attempt_id"] for row in self.preview()])

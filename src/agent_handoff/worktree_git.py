@@ -57,6 +57,10 @@ def head_commit(worktree) -> str:
     return _resolve(worktree, "HEAD", "commit")
 
 
+def branch_commit(repo, ref: str) -> str:
+    return _resolve(repo, ref, "commit")
+
+
 def _temp_index_parent(worktree) -> tuple[Path, Path]:
     root = Path(os.fsdecode(_git(worktree, "rev-parse", "--show-toplevel")[:-1])).resolve()
     temp_parent = Path(tempfile.gettempdir()).resolve()
