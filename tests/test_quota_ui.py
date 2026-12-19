@@ -136,6 +136,12 @@ assert.match(root.textContent, /Read 3 min ago/);
 assert.match(root.textContent, /Gemini 4 Neon · Gemini 4 Hydrogen/);
 assert.match(root.textContent, /Window not started/);
 
+const titleRows = findAll(root, (node) => node.className === 'quota-card-title-row');
+assert.equal(titleRows.length, 2);
+assert.equal(titleRows[0].children[0].tagName, 'h3');
+assert.equal(titleRows[0].children[1].tagName, 'time');
+assert.equal(titleRows[0].children[1].className, 'card-time');
+
 const meters = findAll(root, (node) => node.tagName === 'progress');
 assert.equal(meters.length, 4);
 assert.equal(meters[0].attrs.value, '86');
@@ -147,6 +153,38 @@ assert.ok(liftButton);
 await liftButton.listeners.click();
 assert.deepEqual(calls, [['/api/agents/agy2/unblock', 'POST', { model: 'claude-opus-5-5-high' }]]);
 assert.equal(refreshed, 1);
+
+// Grouped profiles sharing one account show every pool and unblock the exact paused profile.
+calls.length = 0;
+const groupedCard = renderQuotaAccount({
+  name: 'agy2',
+  profiles: ['agy2', 'agy2-headless'],
+  account: 'agy2',
+  pool: 'antigravity',
+  pools: ['antigravity', 'antigravity-headless'],
+  command: 'agy2',
+  enabled: true,
+  usable: true,
+  status_note: '',
+  paused: [{
+    profile: 'agy2-headless',
+    target: 'gemini-4-hydrogen-high',
+    label: 'gemini-4-hydrogen-high',
+    cause: 'quota',
+    until: '2026-11-30T10:30:00+00:00',
+  }],
+  reserve_five_hour: 10,
+  reserve_weekly: 10,
+  read_at: '2026-11-30T09:00:00+00:00',
+  error: null,
+  groups: [],
+}, Date.parse('2026-11-30T09:00:00+00:00'), async () => {});
+assert.match(groupedCard.textContent, /pool:antigravity/);
+assert.match(groupedCard.textContent, /pool:antigravity-headless/);
+assert.match(groupedCard.textContent, /agy2-headless: gemini-4-hydrogen-high/);
+const groupedLift = find(groupedCard, (node) => node.tagName === 'button' && node.textContent === 'Lift pause');
+await groupedLift.listeners.click();
+assert.deepEqual(calls, [['/api/agents/agy2-headless/unblock', 'POST', { model: 'gemini-4-hydrogen-high' }]]);
 """)
 
     def test_codex_card_displays_observed_quota_and_missing_window(self) -> None:

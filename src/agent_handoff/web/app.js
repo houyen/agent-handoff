@@ -2306,17 +2306,23 @@ function renderQuotaAccount(account, nowMs, onRefresh) {
       text: readAge ? `Read ${readAge}` : account.read_at,
     })
     : null;
+  const profiles = Array.isArray(account.profiles) ? account.profiles : [account.name];
+  const multiProfile = profiles.length > 1;
+  const pools = Array.isArray(account.pools) ? account.pools : (account.pool ? [account.pool] : []);
   const pauseSection = paused.length
     ? h('div', { className: 'quota-pause-box' },
       paused.map((item) => {
+        const profileName = item.profile || account.name;
         const untilText = item.until ? resetCountdown(item.until, nowMs, true) : 'Until lifted';
-        const detail = [item.label || item.target, item.cause, untilText].filter(Boolean).join(' · ');
+        const targetLabel = item.label || item.target;
+        const headline = multiProfile ? `${profileName}: ${targetLabel}` : targetLabel;
+        const detail = [headline, item.cause, untilText].filter(Boolean).join(' · ');
         const button = h('button', {
           type: 'button',
           className: 'secondary',
           text: 'Lift pause',
-          'aria-label': `Lift pause on ${account.name} ${item.label || item.target}`,
-          onclick: () => unblockQuotaAccount(account.name, item.target, button, onRefresh),
+          'aria-label': `Lift pause on ${profileName} ${targetLabel}`,
+          onclick: () => unblockQuotaAccount(profileName, item.target, button, onRefresh),
         });
         return h('div', { className: 'quota-pause-row' },
           h('span', { className: 'note', text: detail }),
@@ -2338,14 +2344,14 @@ function renderQuotaAccount(account, nowMs, onRefresh) {
     })];
   return h('article', { className: 'quota-card' },
     h('header', { className: 'quota-card-header' },
-      h('div', { className: 'quota-card-heading' },
+      h('div', { className: 'quota-card-title-row' },
         h('h3', { text: account.name }),
-        h('div', { className: 'step-meta' },
-          account.account ? h('span', { className: 'repo-chip', text: account.account }) : null,
-          account.pool ? h('span', { className: 'id-chip', text: `pool:${account.pool}` }) : null,
-          account.command ? h('span', { className: 'agent-chip', text: account.command }) : null,
-          account.observation_only ? null : statusLabel(state, 'status-badge'))),
-      readNode),
+        readNode),
+      h('div', { className: 'step-meta' },
+        account.account && account.account !== account.name ? h('span', { className: 'repo-chip', text: account.account }) : null,
+        ...pools.map((pool) => h('span', { className: 'id-chip', text: `pool:${pool}` })),
+        account.command && account.command !== account.name ? h('span', { className: 'agent-chip', text: account.command }) : null,
+        account.observation_only ? null : statusLabel(state, 'status-badge'))),
     pauseSection,
     unusableAlert,
     ...body);

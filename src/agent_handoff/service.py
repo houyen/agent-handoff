@@ -1529,29 +1529,42 @@ def quota_overview(registry, reader, *, fresh: bool = False, now=None, registry_
 
     accounts = []
     with guard:
+        grouped: dict[str, list] = {}
         for profile, command in tracked:
-            active = registry.active_blocks(profile.name, now=moment)
-            paused = [
-                {
-                    "target": key,
-                    "label": "whole account" if key == BLOCK_ALL else key,
-                    "cause": str(block.get("cause") or ""),
-                    "at": block.get("at"),
-                    "until": block.get("until"),
-                }
-                for key, block in sorted(active.items())
-            ]
-            try:
-                _, model = registry.usable_model(profile.name, today=moment.date(), now=moment)
-                usable, status_note = True, ""
-                if paused and model:
-                    paused_names = ", ".join(p["label"] for p in paused if p["target"] != BLOCK_ALL)
-                    if paused_names:
-                        status_note = f"paused: {paused_names}; fallback {model}"
-            except TransportError as error:
-                usable = False
-                status_note = f"expired on {profile.expires_on}" if error.code == "agent_expired" else (
-                    "disabled" if error.code == "agent_disabled" else str(error))
+            grouped.setdefault(command, []).append(profile)
+
+        for command, profiles in grouped.items():
+            primary = next((p for p in profiles if p.name == command), profiles[0])
+            ordered_profiles = [primary, *(p for p in profiles if p.name != primary.name)]
+            paused = []
+            notes = []
+            usable_any = False
+            for profile in ordered_profiles:
+                active = registry.active_blocks(profile.name, now=moment)
+                profile_paused = [
+                    {
+                        "profile": profile.name,
+                        "target": key,
+                        "label": "whole account" if key == BLOCK_ALL else key,
+                        "cause": str(block.get("cause") or ""),
+                        "at": block.get("at"),
+                        "until": block.get("until"),
+                    }
+                    for key, block in sorted(active.items())
+                ]
+                paused.extend(profile_paused)
+                try:
+                    _, model = registry.usable_model(profile.name, today=moment.date(), now=moment)
+                    usable_any = True
+                    if profile_paused and model:
+                        paused_names = ", ".join(p["label"] for p in profile_paused if p["target"] != BLOCK_ALL)
+                        if paused_names:
+                            note = f"paused: {paused_names}; fallback {model}"
+                            notes.append(f"{profile.name}: {note}" if len(ordered_profiles) > 1 else note)
+                except TransportError as error:
+                    note = f"expired on {profile.expires_on}" if error.code == "agent_expired" else (
+                        "disabled" if error.code == "agent_disabled" else str(error))
+                    notes.append(f"{profile.name}: {note}" if len(ordered_profiles) > 1 else note)
 
             snapshot = snapshots.get(command)
             groups = []
@@ -1575,17 +1588,21 @@ def quota_overview(registry, reader, *, fresh: bool = False, now=None, registry_
                         },
                     })
 
+            pools = list(dict.fromkeys(p.pool for p in ordered_profiles if p.pool))
+            account_label = next((p.account for p in ordered_profiles if p.account), "")
             accounts.append({
-                "name": profile.name,
-                "account": profile.account or "",
-                "pool": profile.pool,
+                "name": primary.name,
+                "profiles": [p.name for p in ordered_profiles],
+                "account": account_label,
+                "pool": pools[0] if pools else None,
+                "pools": pools,
                 "command": command,
-                "enabled": profile.enabled,
-                "usable": usable,
-                "status_note": status_note,
+                "enabled": any(p.enabled for p in ordered_profiles),
+                "usable": usable_any,
+                "status_note": "; ".join(dict.fromkeys(notes)),
                 "paused": paused,
-                "reserve_five_hour": round(profile.reserve_five_hour * 100),
-                "reserve_weekly": round(profile.reserve_weekly * 100),
+                "reserve_five_hour": round(primary.reserve_five_hour * 100),
+                "reserve_weekly": round(primary.reserve_weekly * 100),
                 "read_at": snapshot.read_at.isoformat() if snapshot and snapshot.read_at else None,
                 "error": reader.last_error(command) if snapshot is None else None,
                 "groups": groups,

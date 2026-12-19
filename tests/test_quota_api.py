@@ -228,6 +228,43 @@ class QuotaApiTest(ServiceCase):
         after_all = self.api("GET", "/api/quota")["result"]["accounts"][1]
         self.assertEqual(after_all["paused"], [])
 
+    def test_profiles_sharing_an_account_are_grouped_into_one_quota_card_with_per_profile_pauses(self):
+        self.registry.add(AgentProfile.from_json({
+            "name": "agy-headless",
+            "agent_cli": "antigravity",
+            "host": "subprocess",
+            "account": "primary",
+            "pool": "antigravity-headless",
+            "launch_args": ["--mode=auto", "--sandbox"],
+            **ANTIGRAVITY_PRESET,
+        }))
+        self.registry.add(AgentProfile.from_json({
+            "name": "agy2-headless",
+            "agent_cli": "antigravity",
+            "host": "subprocess",
+            "account": "secondary",
+            "quota_command": "agy2",
+            "pool": "antigravity-headless",
+            "launch_args": ["--mode=auto", "--sandbox"],
+            **ANTIGRAVITY_PRESET,
+        }))
+        until = NOW + timedelta(hours=1)
+        self.registry.block("agy2-headless", "quota", model="gemini-4-hydrogen-high", until=until, when=NOW)
+
+        accounts = self.api("GET", "/api/quota")["result"]["accounts"]
+        self.assertEqual([a["name"] for a in accounts], ["agy", "agy2"])
+        self.assertEqual(accounts[0]["profiles"], ["agy", "agy-headless"])
+        self.assertEqual(accounts[0]["pools"], ["antigravity", "antigravity-headless"])
+        self.assertEqual(accounts[1]["profiles"], ["agy2", "agy2-headless"])
+        self.assertEqual(accounts[1]["paused"], [{
+            "profile": "agy2-headless",
+            "target": "gemini-4-hydrogen-high",
+            "label": "gemini-4-hydrogen-high",
+            "cause": "quota",
+            "at": NOW.isoformat(),
+            "until": until.isoformat(),
+        }])
+
     def test_print_url_includes_standalone_quota_url(self):
         completed = subprocess.run(
             [sys.executable, "-m", "agent_handoff", "--home", str(self.home), "serve", "--port", "9123", "--print-url"],
