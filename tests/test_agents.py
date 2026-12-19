@@ -134,7 +134,7 @@ class AgentRegistryTest(TempDirTestCase):
 
     def test_subprocess_host_validation_and_launch_args(self):
         twelve = [f"--arg-{i}" for i in range(12)]
-        for cli_name in ("claude", "codex"):
+        for cli_name in ("claude", "codex", "antigravity"):
             profile = AgentProfile(
                 name=f"{cli_name}-sub", agent_cli=cli_name, host="subprocess", model="m1",
                 launch_args=twelve, hold_for_quota=(cli_name == "codex"),
@@ -144,9 +144,18 @@ class AgentRegistryTest(TempDirTestCase):
             self.assertEqual(reloaded.host, "subprocess")
             self.assertEqual(reloaded.launch_args, twelve)
 
+        # Tiered subprocess profiles (e.g. antigravity preset) need no fixed model.
+        from agent_handoff.agents import ANTIGRAVITY_PRESET
+        tiered = AgentProfile(
+            name="agy-sub-tiered", agent_cli="antigravity", host="subprocess",
+            quota_command="agy2", launch_args=["--mode=auto", "--sandbox"], **ANTIGRAVITY_PRESET,
+        )
+        self.registry.add(tiered)
+        self.assertIsNone(AgentRegistry(self.path).get("agy-sub-tiered").model)
+
         bad = [
             AgentProfile(name="bad-host", agent_cli="codex", host="docker", model="m1"),
-            AgentProfile(name="bad-cli", agent_cli="antigravity", host="subprocess", model="m1"),
+            AgentProfile(name="bad-cli", agent_cli="gemini", host="subprocess", model="m1"),
             AgentProfile(name="bad-launch", agent_cli="claude", host="subprocess", launch="terminal", terminal_title="t"),
             AgentProfile(name="bad-hold", agent_cli="claude", host="subprocess", model="m1", hold_for_quota=True),
             AgentProfile(name="orca-args", agent_cli="codex", host="orca", model="m1", launch_args=["--foo"]),

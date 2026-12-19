@@ -240,7 +240,7 @@ def build_parser() -> argparse.ArgumentParser:
     add_agent.add_argument("--fallback-model", action="append", default=[], help="model to use when the previous one hits its quota (repeatable, in order)")
     add_agent.add_argument("--preset", choices=("antigravity",), help="list models by tier for this kind of agent")
     add_agent.add_argument("--pool", help="name of a pool of interchangeable accounts; send to pool:<name> to let the board pick the account")
-    add_agent.add_argument("--quota-command", help="single word that reads this account's quota (default: agy, or the first word of --launch-command)")
+    add_agent.add_argument("--quota-command", help="single word that reads this account's quota (and launches headless antigravity; default: agy, or the first word of --launch-command)")
     add_agent.add_argument("--hold-for-quota", action="store_true", help="hold queued Codex work until quota is available")
     add_agent.add_argument("--max-active", type=int, default=1, help="active attempt limit (1 to 10) when holding for quota")
     add_agent.add_argument("--reserve-five-hour", type=_reserve_percentage, help="5-hour quota reserve (0 to 99 percent)")

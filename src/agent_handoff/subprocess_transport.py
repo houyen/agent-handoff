@@ -1,4 +1,4 @@
-"""SessionTransport that runs headless `claude` or `codex` CLIs directly as detached subprocesses.
+"""SessionTransport that runs headless `claude`, `codex`, or `antigravity` CLIs directly as detached subprocesses.
 
 `session_ref` follows the same shape as `OrcaWorkerTransport`:
     claude-headless                      working directory defaults to current / configured cwd
@@ -18,6 +18,7 @@ Delivery follows the SessionTransport contract:
 from __future__ import annotations
 
 import hashlib
+import json
 import os
 import re
 import selectors
@@ -30,8 +31,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Callable
 
-from .agent_quota import QuotaReader
-from .agents import AgentProfile, AgentRegistry, SUBPROCESS_CLIS, is_pool_ref, pick_listed_model
+from .agent_quota import QuotaReader, resolve_quota_command
+from .agents import AgentProfile, AgentRegistry, SUBPROCESS_CLIS, is_pool_ref, pick_listed_model, quota_command_of
 from .errors import TransportError
 from .orca_worker_transport import KIND_BY_AGENT_CLI, ProfileRoutingMixin, split_ref
 from .stop_cause import classify_stop, format_tail
@@ -182,8 +183,23 @@ class SubprocessTransport(ProfileRoutingMixin):
             return
         self._pending_runners = [proc for proc in self._pending_runners if proc.poll() is None]
 
+    @staticmethod
+    def _cli_command(profile: AgentProfile) -> str:
+        if profile.agent_cli == "antigravity":
+            return quota_command_of(profile) or "agy"
+        return profile.agent_cli
+
+    def _resolve_executable(self, profile: AgentProfile) -> str | None:
+        command = self._cli_command(profile)
+        found = self._which(command)
+        if found is not None:
+            return found
+        if self._which is shutil.which:
+            return resolve_quota_command(command)
+        return None
+
     def _is_runnable_profile(self, profile: AgentProfile) -> bool:
-        return profile.agent_cli in SUBPROCESS_CLIS and self._which(profile.agent_cli) is not None
+        return profile.agent_cli in SUBPROCESS_CLIS and self._resolve_executable(profile) is not None
 
     def _runner_env(self) -> dict[str, str]:
         env = dict(os.environ)
@@ -216,7 +232,7 @@ class SubprocessTransport(ProfileRoutingMixin):
         if profile.agent_cli not in SUBPROCESS_CLIS:
             attributes["unavailable_code"] = "unsupported_target"
             return TargetInfo(session_ref, kind, live=False, attributes=attributes)
-        if self._which(profile.agent_cli) is None:
+        if self._resolve_executable(profile) is None:
             attributes["unavailable_code"] = "not_writable"
             return TargetInfo(session_ref, kind, live=False, attributes=attributes)
         return TargetInfo(session_ref, kind, live=True, attributes=attributes)
@@ -251,7 +267,7 @@ class SubprocessTransport(ProfileRoutingMixin):
     # ---- argv & cwd ----------------------------------------------------------------------
 
     @staticmethod
-    def _build_argv(exe: str, profile: AgentProfile, model: str | None) -> list[str]:
+    def _build_argv(exe: str, profile: AgentProfile, model: str | None, cwd: str | None = None) -> list[str]:
         if profile.agent_cli == "claude":
             argv = [exe, "-p"]
             if model:
@@ -267,7 +283,27 @@ class SubprocessTransport(ProfileRoutingMixin):
                 argv.extend(["-c", f"model_reasoning_effort={effort}"])
             argv.extend(profile.launch_args)
             return argv
+        if profile.agent_cli == "antigravity":
+            argv = [exe, "--input-format", "stream-json", "--output-format", "stream-json"]
+            if model:
+                argv.extend(["--model", model])
+            effort = profile.effort if profile.effort and model == profile.model else None
+            if effort:
+                argv.extend(["--effort", effort])
+            has_settings = any(arg == "--settings" or arg.startswith("--settings=") for arg in profile.launch_args)
+            if cwd and not has_settings:
+                settings = json.dumps({"trustedWorkspaces": [cwd]}, separators=(",", ":"))
+                argv.extend(["--settings", settings])
+            argv.extend(profile.launch_args)
+            return argv
         raise TransportError(f"unsupported subprocess agent CLI: {profile.agent_cli!r}", code="unsupported_target")
+
+    @staticmethod
+    def _encode_prompt(profile: AgentProfile, text: str) -> bytes:
+        if profile.agent_cli == "antigravity":
+            payload = json.dumps({"event": "user", "message": {"content": text}}, ensure_ascii=False) + "\n"
+            return payload.encode("utf-8")
+        return text.encode("utf-8")
 
     def _resolve_cwd(self, worktree: str) -> str:
         if worktree == "current":
@@ -384,8 +420,8 @@ class SubprocessTransport(ProfileRoutingMixin):
                 raise
             if profile.agent_cli not in SUBPROCESS_CLIS:
                 raise TransportError(f"unsupported subprocess agent CLI: {profile.agent_cli!r}", code="unsupported_target")
-            if self._which(profile.agent_cli) is None:
-                raise TransportError(f"{profile.agent_cli} CLI not found on PATH", code="not_writable")
+            if self._resolve_executable(profile) is None:
+                raise TransportError(f"{self._cli_command(profile)} CLI not found on PATH", code="not_writable")
 
         profile, model = self._route_for_send(
             name,
@@ -395,12 +431,12 @@ class SubprocessTransport(ProfileRoutingMixin):
             hints,
             eligible=self._is_runnable_profile,
         )
-        exe = self._which(profile.agent_cli)
+        exe = self._resolve_executable(profile)
         if exe is None:
-            raise TransportError(f"{profile.agent_cli} CLI not found on PATH", code="not_writable")
+            raise TransportError(f"{self._cli_command(profile)} CLI not found on PATH", code="not_writable")
 
         cwd = self._resolve_cwd(worktree)
-        argv = self._build_argv(exe, profile, model)
+        argv = self._build_argv(exe, profile, model, cwd=cwd)
         log_path = self._log_path(request_key)
 
         initial_record = {
@@ -447,7 +483,7 @@ class SubprocessTransport(ProfileRoutingMixin):
             raise TransportError(f"failed to start subprocess runner: {error}", code="spawn_failed") from error
 
         try:
-            _write_stdin_bounded(proc.stdin, text.encode("utf-8"), deadline, self._monotonic)
+            _write_stdin_bounded(proc.stdin, self._encode_prompt(profile, text), deadline, self._monotonic)
             remaining = deadline - self._monotonic()
             if remaining > 0:
                 try:

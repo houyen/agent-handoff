@@ -292,6 +292,26 @@ class PoolRegistryTest(TempDirTestCase):
         registry.add(self.antigravity("agy2", "agy2"), replace=True)  # replacing a member is not a clash with itself
         registry.add(self.antigravity("other", pool="q"))  # another pool may use the same account
 
+    def test_subprocess_pool_members_cannot_share_default_account_and_hint_names_quota_command(self):
+        from agent_handoff.agents import ANTIGRAVITY_PRESET
+        registry = AgentRegistry(self.tmp / "agents.json")
+        registry.add(AgentProfile(
+            name="agy-h", agent_cli="antigravity", host="subprocess", pool="headless", **ANTIGRAVITY_PRESET,
+        ))
+        with self.assertRaisesRegex(InvalidInput, "same account as 'agy-h'.*--quota-command"):
+            registry.add(AgentProfile(
+                name="agy2-h", agent_cli="antigravity", host="subprocess", pool="headless", **ANTIGRAVITY_PRESET,
+            ))
+        registry.add(AgentProfile(
+            name="agy2-h", agent_cli="antigravity", host="subprocess", quota_command="agy2",
+            pool="headless", **ANTIGRAVITY_PRESET,
+        ))
+        registry.add(AgentProfile(
+            name="agy3-h", agent_cli="antigravity", host="subprocess", quota_command="agy3",
+            pool="headless", **ANTIGRAVITY_PRESET,
+        ))
+        self.assertEqual([p.name for p in registry.pool_members("headless")], ["agy-h", "agy2-h", "agy3-h"])
+
     def test_a_file_that_already_has_the_clash_still_loads_and_doctor_names_it(self):
         path = self.tmp / "agents.json"
         path.write_text(json.dumps({"agents": [self.antigravity(n).to_json() for n in ("agy", "agy2")]}), encoding="utf-8")

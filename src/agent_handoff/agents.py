@@ -24,7 +24,7 @@ from .file_lock import file_lock
 
 LAUNCH_MODES = ("new", "terminal")
 HOSTS = ("orca", "subprocess")
-SUBPROCESS_CLIS = ("claude", "codex")
+SUBPROCESS_CLIS = ("claude", "codex", "antigravity")
 MAX_LAUNCH_ARGS = 12
 _NAME = re.compile(r"^[a-z0-9][a-z0-9_-]{0,39}$")
 # Typed into a shell, so only plain words, paths, flags and key=value are allowed: no quoting, no operators.
@@ -105,7 +105,7 @@ class AgentProfile:
                 raise InvalidInput(f"subprocess host requires agent_cli to be one of {SUBPROCESS_CLIS}")
             if self.launch != "new":
                 raise InvalidInput("subprocess host requires launch='new'")
-        if self.launch == "new" and not self.model:
+        if self.launch == "new" and not self.model and not self.model_tiers:
             raise InvalidInput("a profile that opens a new session needs a model: the host refuses to start one without")
         models = [self.model, *self.fallback_models]
         if self.fallback_models:
@@ -357,19 +357,16 @@ POOL_PREFIX = "pool:"
 def is_pool_ref(name: str) -> bool:
     return name.startswith(POOL_PREFIX)
 
-# Models by tier for an Antigravity account, on the Claude scale, from what Google publishes (model cards and docs, as of
-# November 2026): Gemini 4 Neon and Carbon are Opus-class (their cards compare them with Claude Opus 5.5; Neon is the
-# cheaper and faster of the two, Carbon spends more thinking for the hardest long-horizon work); Hydrogen is
-# Sonnet-class (its card compares it with Claude Sonnet 5.5 and is "built for rapid execution"); Argon is the efficient
-# frontier model Carbon is built on, a little below Opus. Google publishes no Haiku-class Gemini 4, so the fast tier is
-# Hydrogen at low effort, older Gemini 3.8 Flash and GPT-OSS. These are Google's own benchmark tables, not
-# measurements on this board's tasks. Models in one inner list are equals: the one whose quota group has the most room
-# is used, which spares the scarcer group. Edit the profile to change any of it.
+# Models by tier for an Antigravity account, on the Claude scale, aligned with `agy models` (1.6.x): Gemini 4 Neon and
+# Carbon are Opus-class (Neon is faster and cheaper; Carbon spends more thinking for long-horizon work); Hydrogen and
+# Helium are Sonnet-class / fast everyday models available on all plans; Claude Opus 5.5 and Sonnet 5.5 sit in the
+# separate third-party quota group. Models in one inner list are equals: the one whose quota group has the most room is
+# used, which spares the scarcer group. Edit the profile to change any of it.
 ANTIGRAVITY_PRESET = {
     "model_tiers": {
         "strong": [["gemini-4-neon-high", "claude-opus-5-5-high"], ["gemini-4-carbon-high"]],
-        "balanced": [["gemini-4-hydrogen-high", "claude-sonnet-5-5-medium"], ["gemini-4-argon-medium"]],
-        "fast": [["gemini-4-hydrogen-low", "gemini-3.8-flash-medium"], ["gpt-oss-120b-medium"]],
+        "balanced": [["gemini-4-hydrogen-high", "claude-sonnet-5-5-medium"], ["gemini-helium-high"]],
+        "fast": [["gemini-4-hydrogen-low", "claude-sonnet-5-5-low"], ["gemini-helium-low"]],
     },
     "role_tiers": {
         "planner": "strong", "verifier": "strong", "implementer": "balanced", "researcher": "balanced",
@@ -418,10 +415,15 @@ def _refuse_shared_account(profile: AgentProfile, profiles: dict[str, AgentProfi
     for pool, names in shared_pool_accounts(list(profiles.values())):
         if profile.name in names:
             other = next(name for name in names if name != profile.name)
+            launcher_hint = (
+                "--quota-command LAUNCHER"
+                if profile.host == "subprocess"
+                else "--launch terminal --terminal-title NAME --launch-command LAUNCHER"
+            )
             raise InvalidInput(
                 f"agent {profile.name!r} uses the same account as {other!r} in pool {pool!r} "
                 f"(both read quota with {quota_command_of(profile)!r}); give it its own launcher: "
-                "--launch terminal --terminal-title NAME --launch-command LAUNCHER")
+                f"{launcher_hint}")
 
 
 def quota_command_of(profile: AgentProfile) -> str | None:

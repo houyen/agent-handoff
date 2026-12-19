@@ -702,6 +702,151 @@ print(receipt.ref["pid"])
         attempt_id = intent["attempt_ids"][0]
         self.assertIn(attempt_id, runs[0]["stdin"])
 
+    def test_antigravity_headless_builds_stream_json_argv_and_pipes_ndjson_prompt(self):
+        _write_fake_cli(self.bin_dir, "agy")
+        self.registry.add(AgentProfile(
+            name="agy-headless",
+            agent_cli="antigravity",
+            host="subprocess",
+            model="gemini-4-hydrogen-high",
+            effort="medium",
+            launch_args=["--mode=auto", "--sandbox", "--tag=agy-headless"],
+        ))
+        transport = self._make_transport(namespace="ns")
+        info = transport.describe("agy-headless")
+        self.assertTrue(info.live)
+        self.assertEqual(info.kind, TargetKind.ANTIGRAVITY_AGENT)
+
+        prompt_text = "Run checks\nand report via HTTP."
+        receipt = transport.send(f"agy-headless@path:{self.workdir}", prompt_text, "req-agy-1")
+        self.assertEqual(receipt.started, Tri.YES)
+        self.assertEqual(receipt.ref["profile"], "agy-headless")
+        self.assertEqual(receipt.ref["model"], "gemini-4-hydrogen-high")
+        _wait_for_records_exited(self.home / "subprocess")
+
+        runs = _read_deliveries(self.out_dir, "agy-headless")
+        self.assertEqual(len(runs), 1)
+        argv = runs[0]["argv"]
+        self.assertEqual(argv[0], str(self.bin_dir / "agy"))
+        self.assertEqual(argv[1:5], ["--input-format", "stream-json", "--output-format", "stream-json"])
+        self.assertIn("--model", argv)
+        self.assertEqual(argv[argv.index("--model") + 1], "gemini-4-hydrogen-high")
+        self.assertIn("--effort", argv)
+        self.assertEqual(argv[argv.index("--effort") + 1], "medium")
+        self.assertIn("--settings", argv)
+        settings = json.loads(argv[argv.index("--settings") + 1])
+        self.assertEqual(settings, {"trustedWorkspaces": [str(self.workdir)]})
+        self.assertIn("--mode=auto", argv)
+        self.assertIn("--sandbox", argv)
+        # Prompt is sent only as NDJSON on stdin, never in argv or durable record.
+        self.assertNotIn(prompt_text, " ".join(argv))
+        payload = json.loads(runs[0]["stdin"])
+        self.assertEqual(payload, {"event": "user", "message": {"content": prompt_text}})
+
+        record_text = (self.home / "subprocess" / "ns.req-agy-1.json").read_text(encoding="utf-8")
+        self.assertNotIn(prompt_text, record_text)
+        # Replay returns same receipt; mismatched prompt is refused.
+        self.assertEqual(transport.send(f"agy-headless@path:{self.workdir}", prompt_text, "req-agy-1"), receipt)
+        with self.assertRaises(TransportError) as mismatch:
+            transport.send(f"agy-headless@path:{self.workdir}", "different prompt", "req-agy-1")
+        self.assertEqual(mismatch.exception.code, "request_mismatch")
+
+    def test_antigravity_headless_respects_user_settings_flag(self):
+        _write_fake_cli(self.bin_dir, "agy")
+        self.registry.add(AgentProfile(
+            name="agy-custom-settings",
+            agent_cli="antigravity",
+            host="subprocess",
+            model="gemini-4-hydrogen-low",
+            launch_args=["--settings=/tmp/custom.json", "--tag=agy-custom"],
+        ))
+        transport = self._make_transport()
+        transport.send(f"agy-custom-settings@path:{self.workdir}", "hi", "req-agy-settings")
+        _wait_for_records_exited(self.home / "subprocess")
+        runs = _read_deliveries(self.out_dir, "agy-custom")
+        self.assertEqual(len(runs), 1)
+        settings_flags = [a for a in runs[0]["argv"] if a == "--settings" or a.startswith("--settings=")]
+        self.assertEqual(settings_flags, ["--settings=/tmp/custom.json"])
+
+    def test_antigravity_headless_multi_account_pool_routes_to_launcher_command(self):
+        from agent_handoff.agents import ANTIGRAVITY_PRESET
+
+        for cmd in ("agy", "agy2", "agy3"):
+            _write_fake_cli(self.bin_dir, cmd)
+            self.registry.add(AgentProfile(
+                name=f"{cmd}-headless",
+                agent_cli="antigravity",
+                host="subprocess",
+                quota_command=None if cmd == "agy" else cmd,
+                pool="antigravity-headless",
+                launch_args=["--mode=auto", "--sandbox", f"--tag={cmd}-headless"],
+                **ANTIGRAVITY_PRESET,
+            ))
+
+        models_v16 = "\n".join([
+            "gemini-4-neon-high\tGemini Neon (High)",
+            "gemini-4-carbon-high\tGemini Carbon (High)",
+            "gemini-helium-high\tGemini Helium (High)",
+            "gemini-helium-low\tGemini Helium (Low)",
+            "gemini-4-hydrogen-high\tGemini Hydrogen (High)",
+            "gemini-4-hydrogen-low\tGemini Hydrogen (Low)",
+            "claude-opus-5-5-high\tClaude Opus 5.5 (High)",
+            "claude-sonnet-5-5-medium\tClaude Sonnet 5.5 (Medium)",
+            "claude-sonnet-5-5-low\tClaude Sonnet 5.5 (Low)",
+        ])
+
+        def usage_json(gemini_wk: float, claude_wk: float) -> str:
+            return json.dumps({"command": {"data": {"groups": [
+                {
+                    "name": "Gemini Models",
+                    "description": "Models within this group: Gemini Neon, Gemini Carbon, Gemini Helium, Gemini Hydrogen",
+                    "buckets": [
+                        {"window": "weekly", "remaining_fraction": gemini_wk, "reset_time": "2026-12-07T00:00:00Z"},
+                        {"window": "5h", "remaining_fraction": 0.9, "reset_time": "2026-11-30T14:00:00Z"},
+                    ],
+                },
+                {
+                    "name": "Claude and GPT models",
+                    "description": "Models within this group: Claude Opus 5.5, Claude Sonnet 5.5",
+                    "buckets": [
+                        {"window": "weekly", "remaining_fraction": claude_wk, "reset_time": "2026-12-07T00:00:00Z"},
+                        {"window": "5h", "remaining_fraction": 0.9, "reset_time": "2026-11-30T14:00:00Z"},
+                    ],
+                },
+            ]}}})
+
+        fixed_now = datetime(2026, 11, 30, 9, 0, tzinfo=timezone.utc)
+        usage_by_cmd = {
+            "agy": usage_json(0.20, 0.25),
+            "agy2": usage_json(0.40, 0.35),
+            "agy3": usage_json(0.85, 0.50),
+        }
+
+        def fake_quota_run(argv, _timeout_s):
+            if "/usage" in argv:
+                return 0, usage_by_cmd[argv[0]]
+            return 0, models_v16
+
+        transport = self._make_transport(
+            quota=QuotaReader(fake_quota_run, clock=lambda: fixed_now),
+            clock=lambda: fixed_now,
+        )
+        info = transport.describe("pool:antigravity-headless")
+        self.assertTrue(info.live)
+        self.assertEqual(info.kind, TargetKind.ANTIGRAVITY_AGENT)
+
+        hints = {"role": "implementer", "tier": "auto", "routing_events": [], "timings_ms": {}}
+        receipt = transport.send(f"pool:antigravity-headless@path:{self.workdir}", "implement feature", "req-agy-pool", hints=hints)
+        self.assertEqual(receipt.ref["profile"], "agy3-headless")
+        self.assertEqual(receipt.ref["model"], "gemini-4-hydrogen-high")
+        self.assertEqual(hints["choice"]["profile"], "agy3-headless")
+        _wait_for_records_exited(self.home / "subprocess")
+
+        runs = _read_deliveries(self.out_dir, "agy3-headless")
+        self.assertEqual(len(runs), 1)
+        self.assertEqual(runs[0]["argv"][0], str(self.bin_dir / "agy3"))
+        self.assertEqual(json.loads(runs[0]["stdin"]), {"event": "user", "message": {"content": "implement feature"}})
+
 
 if __name__ == "__main__":
     unittest.main()
