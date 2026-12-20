@@ -133,6 +133,47 @@ class VerdictTableTest(TempDirTestCase):
         )
         self.assertEqual(self._reasons(), [])
 
+    COMPARISON = (
+        "| # | Checklist item | `base` arm | `skill` arm |\n"
+        "|---|---|---|---|\n"
+        "| 1 | Finds the bug | **pass** - found | **pass** - found |\n"
+        "| 2 | Scores every section | **fail** - no scores | **pass** - all scored |\n"
+    )
+
+    def test_comparison_table_is_not_counted_next_to_criterion_lines(self) -> None:
+        self._add_verdict("- suites: pass - green\n- pilot: pass - 6 of 6 calls\n\n" + self.COMPARISON)
+        self.assertEqual(self._reasons(), [])
+
+    def test_failed_line_still_counts_next_to_a_comparison_table(self) -> None:
+        self._add_verdict("- suites: fail - red\n- pilot: pass - 6 of 6 calls\n\n" + self.COMPARISON)
+        self.assertEqual(self._reasons(), ["verdict: 1 of 2 criteria failed"])
+
+    def test_comparison_table_counts_without_criterion_lines(self) -> None:
+        for number, summary in enumerate(("", "\nOverall verdict: pass\n")):
+            with self.subTest(summary=summary):
+                text = self.COMPARISON + summary
+                self.assertEqual(views._extract_verdicts(text).count("fail"), 1)
+
+    def test_table_with_a_verdict_column_counts_even_with_several_verdict_cells(self) -> None:
+        for header in ("Result", "Verdict", "pass/fail", "Final status", "Outcome"):
+            with self.subTest(header=header):
+                text = (
+                    "- suites: pass - green\n- lint: pass - clean\n\n"
+                    f"| Criterion | {header} | Previous round |\n"
+                    "|---|---|---|\n"
+                    "| Edge case | fail | pass |\n"
+                )
+                self.assertEqual(views._extract_verdicts(text), ["pass", "pass", "fail"])
+
+    def test_single_verdict_table_counts_next_to_criterion_lines_under_any_header(self) -> None:
+        text = (
+            "- suites: pass - green\n- lint: pass - clean\n\n"
+            "| Criterion | Checked | Notes |\n"
+            "|---|---|---|\n"
+            "| Edge case | fail | hung |\n"
+        )
+        self.assertEqual(views._extract_verdicts(text), ["pass", "pass", "fail"])
+
 
 if __name__ == "__main__":
     unittest.main()

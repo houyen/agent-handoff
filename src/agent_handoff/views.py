@@ -32,6 +32,7 @@ _TABLE_VERDICT_CELL = re.compile(
     r"^(?:\*\*(pass|fail|inconclusive)\*\*|`(pass|fail|inconclusive)`|(pass|fail|inconclusive))(?:$|[ (])",
     re.IGNORECASE,
 )
+_VERDICT_HEADER = re.compile(r"\b(?:verdict|result|status|outcome|pass|fail|inconclusive)", re.IGNORECASE)
 VERDICT_READ_LIMIT_BYTES = 64 * 1024
 
 
@@ -60,11 +61,38 @@ def _cell_verdict(cell: str) -> str | None:
             return None
 
 
+def _comparison_rows(parsed: list[list[str] | None]) -> set[int]:
+    """Rows of tables that compare things side by side instead of giving one verdict per criterion.
+
+    Such a table has a header without a verdict column and at least one row with several verdict cells.
+    """
+    rows: set[int] = set()
+    start = 0
+    while start < len(parsed):
+        end = start
+        while end < len(parsed) and parsed[end] is not None:
+            end += 1
+        if end - start > 2 and _is_table_separator(parsed[start + 1]):
+            named = any(_VERDICT_HEADER.search(cell) for cell in parsed[start])
+            several = any(
+                sum(_cell_verdict(cell) is not None for cell in cells[1:]) > 1 for cells in parsed[start + 2:end]
+            )
+            if several and not named:
+                rows.update(range(start, end))
+        start = end + 1
+    return rows
+
+
 def _extract_verdicts(text: str) -> list[str]:
     lines = text.splitlines()
     parsed = [_table_cells(line) for line in lines]
+    # One line may be only an overall summary, so a comparison table is left out only next to two or more.
+    line_count = sum(cells is None and _VERDICT_LINE.search(line) is not None for line, cells in zip(lines, parsed))
+    skipped = _comparison_rows(parsed) if line_count > 1 else set()
     verdicts: list[str] = []
     for index, (line, cells) in enumerate(zip(lines, parsed)):
+        if index in skipped:
+            continue
         if cells is not None:
             if _is_table_separator(cells):
                 continue
