@@ -1,12 +1,14 @@
 # agent-handoff
 
-A local Kanban board for handing work between coding-agent sessions (such as Claude Code, Codex, or Antigravity) running in [Orca](https://orca.build) (1). It tracks tasks, ordered steps with roles, decisions, SHA-256-indexed artifacts, and acceptance checks across sessions—with zero third-party Python or JavaScript dependencies.
+A local Kanban board for handing work between coding-agent sessions (such as Claude Code, Codex, or Antigravity) running in [Orca](https://orca.build) or as headless background processes on your machine. It tracks tasks, ordered steps with roles, decisions, SHA-256-indexed artifacts, and acceptance checks across sessions—with zero third-party Python or JavaScript dependencies.
 
 ## Requirements
 
 - **Python 3.13+**
 - **Git**
-- **Orca** with the `orca` CLI (only needed when dispatching work to agent terminals; the board, CLI, and web UI work without it)
+- **One way to run agents** (only needed to send work; the board, CLI, and web UI work without either):
+  - **Orca** with the `orca` CLI, to run agents in Orca terminals and worker sessions, or
+  - the agent's own CLI on `PATH` (`claude`, `codex`, or `agy` for Antigravity), to run it headless with `--host subprocess` (no Orca needed)
 
 ## Installation
 
@@ -38,7 +40,7 @@ agent-handoff demo     # a throwaway board full of sample cards; nothing is sent
 agent-handoff doctor   # read-only checks: Python, Git, data folder, database, Orca CLI, agent profiles
 ```
 
-`demo` needs no Orca and never touches your data folder; Ctrl+C deletes it. `doctor` only reads: a missing Orca is a warning because it is needed only to send work to agents.
+`demo` needs no Orca and never touches your data folder; Ctrl+C deletes it. `doctor` only reads: a missing Orca is a warning, because it is needed only to send work to Orca-hosted profiles.
 
 ## 3-Minute Quick Start (No Orca Required)
 
@@ -80,6 +82,20 @@ agent-handoff agent add --name agy2 --orca-agent antigravity --launch terminal \
 agent-handoff agent route --name pool:antigravity --role implementer
 ```
 
+#### Running Agents Without Orca
+Set `--host subprocess` to run `claude`, `codex`, or `antigravity` as a headless background process instead of in an Orca terminal. The board gives each write attempt its own git worktree, pipes the prompt over stdin (never on the command line or in logs), and keeps the process running across service restarts:
+
+```bash
+agent-handoff agent add --name claude-headless --agent-cli claude --host subprocess --model claude-sonnet-5-5
+agent-handoff agent add --name agy-headless --agent-cli antigravity --host subprocess --preset antigravity --pool headless
+# A second Antigravity account in the same pool reads quota (and starts) through its own launcher
+agent-handoff agent add --name agy2-headless --agent-cli antigravity --host subprocess --preset antigravity \
+    --pool headless --quota-command agy2
+```
+
+Subprocess profiles always open a new session (`--launch terminal` is refused). Use `--launch-arg` (repeatable, at most 12; write `--launch-arg=--flag` for a leading `-`) to pass extra CLI words.
+
+#### Fallbacks, Reserves, and Holding for Quota
 Pass `--fallback-model` to `agent add` to name models to use when one hits its quota, and `agent unblock --name <profile>` to lift a pause.
 
 Set `--reserve-five-hour` and `--reserve-weekly` on `agent add` to whole percentages from 0 to 99, with omitted values retaining the existing reserves on replacement or defaulting to 10% on a new profile.
@@ -87,7 +103,7 @@ Set `--reserve-five-hour` and `--reserve-weekly` on `agent add` to whole percent
 Add `--hold-for-quota` to a Codex profile outside a pool to keep queued work waiting until a fresh quota reading shows room above the reserves. The board allows one active attempt by default. Set `--max-active` to a value from 1 to 10 to change the limit. Use `agent unblock --name <profile>` to resume after a failure or after signing in again. A quota pause with a known reset time ends automatically. Use **Withdraw** in the card drawer or `board withdraw --attempt AT-n` to cancel queued work.
 
 ### Sessions
-Inspect Orca agent terminals and attach a board card to a terminal that does not have one yet:
+Inspect Orca agent terminals and attach a board card to a terminal that does not have one yet (Orca only):
 
 ```bash
 agent-handoff session list
@@ -133,6 +149,17 @@ agent-handoff board worktree remove --attempt AT-1
 agent-handoff board artifact apply --artifact A-1 --version 1
 agent-handoff board artifact accept --artifact A-2 --version 1 --note "Reviewed"
 ```
+
+Recover from a send that did not go as planned:
+
+```bash
+agent-handoff board resend --attempt AT-3     # new attempt for a failed or cancelled send
+agent-handoff board withdraw --attempt AT-4   # cancel a queued attempt
+agent-handoff board accept --attempt AT-5 --note "Good enough"   # keep the result of a failed attempt
+agent-handoff board sessions cleanup          # preview leftover worker sessions; add --apply to reconcile
+```
+
+A working copy is kept until its card is done, or while an agent still has an open question. A copy whose folder has gone missing is reported as missing; `board worktree remove` (or **Remove** in the web UI) clears its record.
 
 Writes use a deterministic `event_id` by default. `board check rerun --attempt AT-n --index I` and `board check accept --attempt AT-n --index I [--note TEXT]` use a fresh ID for each invocation and a zero-based criterion index. Use `--event-id` to replay the same action. `board wait` exits `0` when the attempt finishes or has an open agent message, and `3` on timeout. Custom machine acceptance commands remain CLI-only via `agent-handoff step add --accept-run`.
 
