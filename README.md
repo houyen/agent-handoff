@@ -1,6 +1,6 @@
 # agent-handoff
 
-A local Kanban board for handing work between coding-agent sessions (such as Claude Code, Codex, or Antigravity) running in [Orca](https://orca.build). It tracks tasks, ordered steps with roles, decisions, SHA-256-indexed artifacts, and acceptance checks across sessions—with zero third-party Python or JavaScript dependencies.
+A local Kanban board for handing work between coding-agent sessions (such as Claude Code, Codex, or Antigravity) running in [Orca](https://orca.build) (1). It tracks tasks, ordered steps with roles, decisions, SHA-256-indexed artifacts, and acceptance checks across sessions—with zero third-party Python or JavaScript dependencies.
 
 ## Requirements
 
