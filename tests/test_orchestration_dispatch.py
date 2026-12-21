@@ -76,6 +76,34 @@ class OrchestrationDispatchTest(OrchestrationBase):
         self.dispatcher.collect_completions()
         self.assertEqual(self.attempt(attempt["attempt_id"])["state"], "failed")
 
+    def test_a_ready_input_accepted_working_worker_moves_accepted_to_running_then_succeeded(self):
+        attempt = self.submit_and_send()
+        attempt_id = attempt["attempt_id"]
+        self.assertEqual(attempt["state"], "accepted")
+        dispatch_id = next(iter(self.orca.dispatches))
+
+        self.orca.set_state(dispatch_id, "ready", stage="input_accepted")
+        self.orca.set_activity(dispatch_id, "working", liveness="live")
+        moved = self.dispatcher.collect_completions()
+        self.assertEqual([v["state"] for v in moved], ["running"])
+        self.assertEqual(self.attempt(attempt_id)["state"], "running")
+
+        self.orca.set_state(dispatch_id, "succeeded")
+        moved = self.dispatcher.collect_completions()
+        self.assertEqual([v["state"] for v in moved], ["succeeded"])
+
+        final = self.attempt(attempt_id)
+        self.assertEqual(final["state"], "succeeded")
+        self.assertEqual(
+            [e["to"] for e in final["events"]],
+            ["queued", "claimed", "accepted", "running", "succeeded"],
+        )
+        rows = self.board.store.conn.execute(
+            "SELECT outcome FROM usage_events WHERE event = 'dispatch_timing' AND attempt_id = ?",
+            (attempt_id,),
+        ).fetchall()
+        self.assertIn("queued_to_running_observed", [r["outcome"] for r in rows])
+
     def test_an_expired_agent_fails_the_attempt_with_its_own_code_and_starts_nothing(self):
         self.registry.add(AgentProfile(name="codex-main", agent_cli="codex", model="m",
                                        expires_on=date(2020, 1, 1)), replace=True)

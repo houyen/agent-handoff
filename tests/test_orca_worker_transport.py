@@ -274,6 +274,45 @@ class WorkerTransportTest(TempDirTestCase):
         self.fake.set_state(receipt.ref["dispatch_id"], "paused", stage="manual")
         self.assertIsNone(self.transport.completion("codex-main", "r1", receipt.ref))
 
+    def test_completion_reports_running_when_ready_input_accepted_working_and_live(self):
+        receipt = self.transport.send("codex-main", "do it", "r1")
+        dispatch_id = receipt.ref["dispatch_id"]
+        self.fake.set_state(dispatch_id, "ready", stage="input_accepted")
+        self.fake.set_activity(dispatch_id, "working", liveness="live")
+        result = self.transport.completion("codex-main", "r1", receipt.ref)
+        self.assertIsNotNone(result)
+        state, evidence = result
+        self.assertEqual(state, "running")
+        self.assertEqual(evidence["via"], "orca_worker_status")
+        self.assertEqual(evidence["ref"], receipt.ref)
+        self.assertEqual(evidence["host_state"], "ready")
+        self.assertEqual(evidence["stage"], "input_accepted")
+        self.assertEqual(evidence["activity"], "working")
+        self.assertEqual(evidence["liveness"], "live")
+
+    def test_completion_returns_none_for_ready_input_accepted_without_working_and_live(self):
+        cases = [
+            ("activity_idle", "idle", "live"),
+            ("activity_missing", None, "live"),
+            ("liveness_unverifiable", "working", "unverifiable"),
+            ("liveness_exited", "working", "exited"),
+        ]
+        for label, activity, liveness in cases:
+            with self.subTest(case=label):
+                req = f"r-{label}"
+                receipt = self.transport.send("codex-main", "do it", req)
+                dispatch_id = receipt.ref["dispatch_id"]
+                self.fake.set_state(dispatch_id, "ready", stage="input_accepted")
+                self.fake.set_activity(dispatch_id, activity, liveness=liveness)
+                self.assertIsNone(self.transport.completion("codex-main", req, receipt.ref))
+
+    def test_completion_returns_none_for_ready_without_stage_even_when_working(self):
+        receipt = self.transport.send("codex-main", "do it", "r1")
+        dispatch_id = receipt.ref["dispatch_id"]
+        self.fake.set_state(dispatch_id, "ready", stage=None)
+        self.fake.set_activity(dispatch_id, "working", liveness="live")
+        self.assertIsNone(self.transport.completion("codex-main", "r1", receipt.ref))
+
     def test_ambiguous_send_carries_ref_and_tail_on_non_started_state_and_stays_backward_compatible(self):
         plain = AmbiguousSend("lost reply", "r0")
         self.assertEqual(plain.request_id, "r0")

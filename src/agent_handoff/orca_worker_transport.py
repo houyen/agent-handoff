@@ -887,7 +887,14 @@ class OrcaWorkerTransport(ProfileRoutingMixin):
                 ref["model"] = found.model
             dispatch_id = found.dispatch_id
         status = self._orchestration.worker_status(dispatch_id)
-        evidence = {"via": "orca_worker_status", "ref": ref, "host_state": status.state, "stage": status.stage}
+        evidence = {
+            "via": "orca_worker_status",
+            "ref": ref,
+            "host_state": status.state,
+            "stage": status.stage,
+            "activity": status.activity,
+            "liveness": status.liveness,
+        }
         if status.state == "succeeded":
             return "succeeded", evidence
         if status.state in FAILED_STATES:
@@ -903,6 +910,11 @@ class OrcaWorkerTransport(ProfileRoutingMixin):
             else:
                 evidence["reason"] = self._failed_reason(status.state, status.stage, bool(tail))
             return "failed", evidence
-        if status.state == "running":
+        if status.state == "running" or (
+            status.state == "ready"
+            and status.stage == "input_accepted"
+            and status.activity == "working"
+            and status.liveness == "live"
+        ):
             return "running", evidence
         return None
