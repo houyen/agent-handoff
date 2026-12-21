@@ -8,6 +8,7 @@ same card, a proxy for how long a finished result waits for a person.
 from __future__ import annotations
 
 import json
+import math
 import statistics
 from collections import Counter, defaultdict
 from datetime import datetime, timezone
@@ -23,6 +24,10 @@ BUSINESS_EVENTS = frozenset({
 HAND_ACTORS = ("user", "coordinator")
 ENDED = ("succeeded", "failed", "cancelled")
 STALE_SESSION_LIMIT = 50
+LAG_STAGE_ORDER = ("queue_wait", "handoff", "to_running", "work", "total")
+ATTEMPT_LAG_NOTE = (
+    "queue_wait includes time held for quota, and to_running is missing for transports that never report running."
+)
 
 
 def _time(value: str) -> datetime:
@@ -85,6 +90,135 @@ def stale_sessions(board: Board, older_than_hours: float = 2.0, now: datetime | 
     return _collect_stale_sessions(board, older_than_hours=older_than_hours, now=now)[:STALE_SESSION_LIMIT]
 
 
+def _adapter_from_input(input_json: str) -> str:
+    try:
+        payload = json.loads(input_json)
+    except (TypeError, ValueError):
+        return "unknown"
+    if not isinstance(payload, dict):
+        return "unknown"
+    target = payload.get("target")
+    if not isinstance(target, dict):
+        return "unknown"
+    adapter = target.get("adapter")
+    return adapter if isinstance(adapter, str) and adapter else "unknown"
+
+
+def _ms_between(start: datetime, end: datetime) -> int:
+    delta = end - start
+    ms = (delta.days * 86_400_000) + (delta.seconds * 1000) + round(delta.microseconds / 1000)
+    return max(0, ms)
+
+
+def _attempt_instants(events: list[tuple[str, str]]) -> tuple[dict[str, datetime], str | None] | None:
+    instants: dict[str, datetime] = {}
+    end_state: str | None = None
+    for to_state, created_at in events:
+        if "queued" not in instants:
+            if to_state == "queued":
+                instants["queued"] = _utc_time(created_at)
+            continue
+        if to_state in ("claimed", "accepted", "running"):
+            instants.setdefault(to_state, _utc_time(created_at))
+        elif to_state in ENDED and "ended" not in instants:
+            instants["ended"] = _utc_time(created_at)
+            end_state = to_state
+    if "queued" not in instants:
+        return None
+    return instants, end_state
+
+
+def _stage_summary(stage: str, values: list[int]) -> dict:
+    ordered = sorted(values)
+    p90_index = math.ceil(0.9 * len(ordered)) - 1
+    return {
+        "stage": stage,
+        "count": len(ordered),
+        "median": statistics.median(ordered),
+        "p90": ordered[p90_index],
+        "max": ordered[-1],
+    }
+
+
+def _attempt_lag_ms(board: Board, repo_id: str | None = None, since_utc: datetime | None = None) -> dict:
+    """Compute per-adapter, per-stage attempt latency statistics from attempt_events."""
+    sql = (
+        "SELECT a.attempt_id, i.input_json, e.to_state, e.created_at"
+        " FROM attempts a"
+        " JOIN dispatch_intents i ON i.intent_key = a.intent_key"
+        " JOIN tasks t ON t.task_id = i.task_id"
+        " JOIN attempt_events e ON e.attempt_id = a.attempt_id"
+        " WHERE 1=1"
+    )
+    args: list[str] = []
+    if repo_id:
+        sql += " AND t.repo_id = ?"
+        args.append(repo_id)
+    sql += " ORDER BY a.attempt_id, e.seq"
+
+    grouped: dict[str, tuple[str, list[tuple[str, str]]]] = {}
+    for row in board.store.conn.execute(sql, args):
+        attempt_id = row["attempt_id"]
+        entry = grouped.get(attempt_id)
+        if entry is None:
+            grouped[attempt_id] = (row["input_json"], [(row["to_state"], row["created_at"])])
+        else:
+            entry[1].append((row["to_state"], row["created_at"]))
+
+    per_adapter: dict[str, dict] = {}
+    for input_json, events in grouped.values():
+        parsed = _attempt_instants(events)
+        if parsed is None:
+            continue
+        instants, end_state = parsed
+        queued = instants["queued"]
+        if since_utc is not None and queued < since_utc:
+            continue
+
+        adapter = _adapter_from_input(input_json)
+        bucket = per_adapter.setdefault(
+            adapter,
+            {"attempts": 0, "reached_running": 0, "stages": defaultdict(list)},
+        )
+        bucket["attempts"] += 1
+        running = instants.get("running")
+        if running is not None:
+            bucket["reached_running"] += 1
+
+        claimed = instants.get("claimed")
+        accepted = instants.get("accepted")
+        ended = instants.get("ended")
+        handoff_end = accepted if accepted is not None else running
+        work_start = accepted if accepted is not None else running
+
+        stage_bounds = (
+            ("queue_wait", queued, claimed),
+            ("handoff", claimed, handoff_end),
+            ("to_running", queued, running),
+            ("work", work_start, ended if end_state in ("succeeded", "failed") else None),
+            ("total", queued, ended if end_state in ("succeeded", "failed") else None),
+        )
+        for stage, start, end in stage_bounds:
+            if start is not None and end is not None:
+                bucket["stages"][stage].append(_ms_between(start, end))
+
+    by_adapter = []
+    for adapter in sorted(per_adapter):
+        bucket = per_adapter[adapter]
+        stages = [
+            _stage_summary(stage, bucket["stages"][stage])
+            for stage in LAG_STAGE_ORDER
+            if bucket["stages"][stage]
+        ]
+        by_adapter.append({
+            "adapter": adapter,
+            "attempts": bucket["attempts"],
+            "reached_running": bucket["reached_running"],
+            "stages": stages,
+        })
+    return {"by_adapter": by_adapter, "note": ATTEMPT_LAG_NOTE}
+
+
 def _model_routing(rows: list[dict]) -> dict:
     decisions: Counter = Counter()
     account_outcomes: Counter = Counter()
@@ -131,12 +265,12 @@ def usage_report(board: Board, repo_id: str | None = None, since: str | None = N
     if repo_id:
         sql += " AND repo_id = ?"
         args.append(repo_id)
+    since_cutoff: datetime | None = None
     if since:
         sql += " AND ts >= ?"
-        instant = _time(since)
-        if instant.tzinfo is None:
-            instant = instant.replace(tzinfo=timezone.utc)
-        args.append(instant.astimezone(timezone.utc).isoformat(timespec="seconds"))
+        since_iso = _utc_time(since).isoformat(timespec="seconds")
+        args.append(since_iso)
+        since_cutoff = _utc_time(since_iso)
     rows = [dict(r) for r in board.store.conn.execute(sql + " ORDER BY ts, seq", args)]
 
     posts = [r for r in rows if r["event"] == "action"]
@@ -220,5 +354,6 @@ def usage_report(board: Board, repo_id: str | None = None, since: str | None = N
         "stale_sessions_confirmed_open": session_counts["open"],
         "stale_sessions_confirmed_gone": session_counts["gone"],
         "stale_sessions_unconfirmed": session_counts["unconfirmed"],
+        "attempt_lag_ms": _attempt_lag_ms(board, repo_id=repo_id, since_utc=since_cutoff),
         "note": "Actions count successful POST requests, including replays. Turnaround is the gap to the next human POST on the same card. Card span covers the events in this report window.",
     }
