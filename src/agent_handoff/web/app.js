@@ -849,9 +849,9 @@ function renderRename(task, state = {}) {
 function stepProgress(step) {
   const attempt = step.intent?.attempts?.at(-1);
   const checks = attempt?.checks || [];
-  const done = step.role === 'user' ? Boolean(step.done)
-    : Boolean(attempt?.result_accepted)
-      || (attempt?.state === 'succeeded' && !checks.some((check) => ['failed', 'pending'].includes(check.status)));
+  // A step marked done by hand counts whatever its role (the coordinator did it without sending it).
+  const done = Boolean(step.done) || step.role !== 'user' && (Boolean(attempt?.result_accepted)
+      || (attempt?.state === 'succeeded' && !checks.some((check) => ['failed', 'pending'].includes(check.status))));
   const running = ['queued', 'claimed', 'accepted', 'running'].includes(attempt?.state)
     || (attempt?.state === 'succeeded' && checks.some((check) => check.status === 'pending'));
   const message = attempt?.messages?.find((item) => item.type === 'question' || item.type === 'escalation');

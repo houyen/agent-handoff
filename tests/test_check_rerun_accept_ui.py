@@ -106,6 +106,16 @@ step.intent.attempts[0].checks[0].status = 'accepted';
 assert.equal(nextAction({ steps: [step] }).text, 'All steps done');
 """)
 
+    def test_a_hand_done_step_of_any_role_counts_as_done(self):
+        self.run_node(extract("function renderDetail", "function nullNode"), r"""
+const hand = { step_id: 'S-1', position: 1, role: 'implementer', done: { at: 't', note: 'did it by hand' },
+  intent: null };
+assert.equal(stepProgress(hand).done, true);
+const open = { step_id: 'S-2', position: 2, role: 'implementer', done: null, intent: null };
+assert.equal(stepProgress(open).done, false);
+assert.equal(nextAction({ steps: [hand] }).text, 'All steps done');
+""")
+
     def test_accept_result_is_a_drawer_action_with_a_note_and_confirmation(self):
         self.run_node(
             extract("function renderStep", "function renderStalled")
