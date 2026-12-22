@@ -720,7 +720,8 @@ def check_info(conn: sqlite3.Connection, attempt_id: str, step_id: str, attempt_
                result_accepted: bool = False) -> list[dict]:
     """One entry per acceptance criterion of the step, saying whether the program has checked it.
 
-    status: human (a person judges it), unchecked (marked machine but with no command, so nothing checks it),
+    status: human (a person judges it), approved (a person judged it and said it holds),
+    unchecked (marked machine but with no command, so nothing checks it),
     waiting (the attempt has not succeeded yet), skipped (the user accepted the result), pending (ready to run),
     passed, failed, or accepted."""
     row = conn.execute("SELECT acceptance_json FROM steps WHERE step_id = ?", (step_id,)).fetchone()
@@ -731,6 +732,10 @@ def check_info(conn: sqlite3.Connection, attempt_id: str, step_id: str, attempt_
         entry = {"text": item["text"], "check": item["check"]}
         if item["check"] == "human":
             entry["status"] = "human"
+            mark = conn.execute("SELECT value FROM settings WHERE key = ?", (f"check:{attempt_id}:{index}",)).fetchone()
+            approved = json.loads(mark["value"]).get("approved") if mark is not None else None
+            if approved:
+                entry.update(status="approved", approved=approved)
         elif not item.get("run"):
             entry["status"] = "unchecked"
         else:

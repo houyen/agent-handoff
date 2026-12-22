@@ -848,6 +848,30 @@ class Board:
         if step["role"] != "user":
             raise InvalidInput(f"step {step_id} has role {step['role']!r}; only user steps can be marked done")
 
+    def _require_step_can_be_marked_done(self, task_id: str, step_id: str, note: str) -> None:
+        """A user step can always be marked done. A step of another role only when nobody was ever sent it (no
+        attempt for any of its intents, cancelled ones included) and a note says what was done instead."""
+        if not isinstance(step_id, str) or not step_id.strip():
+            raise InvalidInput("step_id must be a non-empty string")
+        step = self.store.conn.execute(
+            "SELECT task_id, role FROM steps WHERE step_id = ?", (step_id,)
+        ).fetchone()
+        if step is None or step["task_id"] != task_id:
+            raise NotFound(f"step {step_id} does not belong to task {task_id}")
+        if step["role"] == "user":
+            return
+        attempted = self.store.conn.execute(
+            "SELECT 1 FROM attempts a JOIN dispatch_intents i ON i.intent_key = a.intent_key"
+            " WHERE i.step_id = ? LIMIT 1", (step_id,),
+        ).fetchone()
+        if attempted is not None:
+            raise InvalidInput(
+                f"step {step_id} has role {step['role']!r} and was already sent; only a step nobody was sent"
+                " can be marked done"
+            )
+        if not note:
+            raise InvalidInput(f"step {step_id} has role {step['role']!r}; say in a note what was done instead")
+
     def step_done(self, step_id: str) -> dict | None:
         row = self.store.conn.execute(
             "SELECT value FROM settings WHERE key = ?", (f"step_done:{step_id}",)
@@ -863,7 +887,10 @@ class Board:
         decision_revision: int | None = None,
         event_id: str | None = None,
     ) -> dict:
-        """Mark a user step done without starting any agent. Idempotent if already done."""
+        """Mark a user step done without starting any agent. Idempotent if already done.
+
+        A step of another role can be marked done the same way, with a note, while it has never had an attempt
+        (the coordinator did it by hand)."""
         if not isinstance(created_by, str) or not created_by.strip() or len(created_by.strip()) > 80:
             raise InvalidInput("created_by must be 1 to 80 characters")
         if note is None:
@@ -879,10 +906,11 @@ class Board:
         def operation() -> dict:
             self._require_task(task_id)
             intents.require_open_task(self.store.conn, task_id)
-            self._require_user_step(task_id, step_id)
-            existing = self.step_done(step_id)
+            existing = self.step_done(step_id) if isinstance(step_id, str) else None
             if existing is not None:
+                self._require_step(task_id, step_id)
                 return {"task_id": task_id, "step_id": step_id, "done": existing}
+            self._require_step_can_be_marked_done(task_id, step_id, clean_note)
             now = utc_now()
             record = {
                 "at": now,
@@ -1705,11 +1733,13 @@ class Board:
 
     def update_machine_check(self, attempt_id: str, index: int, action: str, *,
                              event_id: str, note: str = "") -> dict:
-        if action not in ("rerun", "accept"):
+        if action not in ("rerun", "accept", "approve"):
             raise InvalidInput("unknown check action")
         if not isinstance(note, str):
             raise InvalidInput("note must be text")
         note = note.strip()
+        if len(note) > 500:
+            raise InvalidInput("note must be at most 500 characters")
 
         def operation() -> dict:
             attempt = self.get_attempt(attempt_id)
@@ -1719,6 +1749,8 @@ class Board:
             if not 0 <= index < len(checks):
                 raise NotFound("no such check on this attempt")
             check = checks[index]
+            if action == "approve":
+                return self._approve_human_check(attempt, index, check, note)
             if check["check"] != "machine" or not check.get("run"):
                 raise InvalidInput("only machine criteria with a command can be changed")
 
@@ -1759,6 +1791,31 @@ class Board:
             return updated
 
         return self.store.run_idempotent(event_id, f"check.{action}", operation)
+
+    def _approve_human_check(self, attempt: dict, index: int, check: dict, note: str) -> dict:
+        """Record that a person judged a `human` criterion to hold. Approving again returns the first approval."""
+        if check["check"] != "human":
+            raise InvalidInput("only criteria a person judges can be approved")
+        attempt_id = attempt["attempt_id"]
+        if check["status"] != "approved":
+            conn = self.store.conn
+            now = utc_now()
+            mark = {"approved": {"by": "user", "at": now, "note": note}}
+            conn.execute(
+                "INSERT INTO settings (key, value, updated_at) VALUES (?, ?, ?)"
+                " ON CONFLICT (key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
+                (f"check:{attempt_id}:{index}", json.dumps(mark, sort_keys=True), now),
+            )
+            text = check["text"]
+            body = f'Approved "{text}"'
+            if note:
+                body += f"\n\n{note}"
+            conn.execute(
+                "INSERT INTO comments (task_id, author, author_kind, body, created_at) VALUES (?, ?, ?, ?, ?)",
+                (attempt["task_id"], "user", "user", body, now),
+            )
+            self._touch_task(attempt["task_id"])
+        return intents.check_info(self.store.conn, attempt_id, attempt["step_id"], attempt["state"])[index]
 
     def quota_mark(self, attempt_id: str) -> dict | None:
         """What the account had left right after this attempt ended ({"unreadable": True} if it could not be read)."""

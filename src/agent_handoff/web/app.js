@@ -1782,7 +1782,7 @@ function acceptanceLine(item, check) {
   const status = check?.status || (item.check === 'human' ? 'human' : item.run ? 'waiting' : 'unchecked');
   const labels = {
     passed: '✓ Passed', failed: '× Failed', pending: '… Checking', waiting: '… Runs after the attempt succeeds',
-    accepted: '✓ Accepted', skipped: 'Skipped after result acceptance',
+    accepted: '✓ Accepted', skipped: 'Skipped after result acceptance', approved: '✓ Approved by a person',
     human: 'A person judges this', unchecked: 'Not checked by the program',
   };
   let detail = labels[status] || '';

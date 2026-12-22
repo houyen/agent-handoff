@@ -337,7 +337,7 @@ def _add_board_parser(groups: argparse._SubParsersAction) -> None:
     step_move.add_argument("--step", required=True)
     step_move.add_argument("--direction", required=True, choices=("up", "down"))
     _add_board_common_args(step_move, write=True)
-    step_done = step.add_parser("done", help="mark a user step done")
+    step_done = step.add_parser("done", help="mark a user step done, or (with --note) a step nobody was sent")
     step_done.add_argument("--task", required=True)
     step_done.add_argument("--step", required=True)
     step_done.add_argument("--note", default="")
@@ -431,7 +431,9 @@ def _add_board_parser(groups: argparse._SubParsersAction) -> None:
     rerun = check.add_parser("rerun", help="queue a machine check to run again")
     accept = check.add_parser("accept", help="accept a failed machine check")
     accept.add_argument("--note", default="")
-    for command in (rerun, accept):
+    approve = check.add_parser("approve", help="record that a person approved a human criterion")
+    approve.add_argument("--note", default="")
+    for command in (rerun, accept, approve):
         command.add_argument("--attempt", required=True)
         command.add_argument("--index", type=int, required=True, help="zero-based criterion index")
         _add_board_common_args(command)

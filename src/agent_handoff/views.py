@@ -230,7 +230,12 @@ def derive_status(conn: sqlite3.Connection, task_id: str, board: Board | None = 
             continue
         latest = intents.latest_step_attempt(conn, step["step_id"])
         if latest is None:
-            step_states.append("waiting")
+            # A step nobody was sent counts as done once someone marked it done by hand, like a user step.
+            if _step_done(conn, step["step_id"]) is not None:
+                done_steps += 1
+                step_states.append("done")
+            else:
+                step_states.append("waiting")
             continue
         state = latest["state"]
         if state == "failed" and intents.result_acceptance(conn, latest["attempt_id"]):

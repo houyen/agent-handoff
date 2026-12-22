@@ -476,10 +476,10 @@ def update_check(
 ) -> dict:
     if isinstance(index, bool) or not isinstance(index, int) or index < 0:
         raise InvalidInput("--index must be a non-negative integer")
-    if action not in ("rerun", "accept"):
+    if action not in ("rerun", "accept", "approve"):
         raise InvalidInput("unknown check action")
     path = f"/api/attempts/{quote(attempt_id, safe='')}/checks/{index}/{action}"
-    body = {"note": note} if action == "accept" else {}
+    body = {"note": note} if action in ("accept", "approve") else {}
     # The same command may act on a later check result after another run.
     event = f"board-check-{action}-{uuid4().hex}" if event_id is None else event_id
     return _post(url, home, f"check-{action}", path, body, event_id=event)
