@@ -268,6 +268,29 @@ def _median_p90(values: list[int]) -> dict:
     return {"median": statistics.median(ordered), "p90": ordered[math.ceil(0.9 * len(ordered)) - 1]}
 
 
+def _stalls(rows: list[dict]) -> dict:
+    """How often agents were flagged as stopped, and how those flags ended: a flag cleared by activity was a false
+    alarm. Idle seconds at flag time show whether the stall threshold is set right."""
+    flagged_idle: list[int] = []
+    flagged = cleared_by_activity = 0
+    cleared_by_end: Counter = Counter()
+    for row in rows:
+        if row["event"] not in ("stall_flagged", "stall_cleared"):
+            continue
+        detail = json.loads(row["detail_json"] or "{}")
+        if row["event"] == "stall_flagged":
+            flagged += 1
+            idle = detail.get("idle_seconds")
+            if isinstance(idle, (int, float)) and not isinstance(idle, bool):
+                flagged_idle.append(idle)
+        elif detail.get("reason") == "activity":
+            cleared_by_activity += 1
+        elif detail.get("reason") == "ended":
+            cleared_by_end[detail.get("final_state") or "unknown"] += 1
+    return {"flagged": flagged, "cleared_by_activity": cleared_by_activity,
+            "cleared_by_end": dict(sorted(cleared_by_end.items())), "idle_seconds_at_flag": _median_p90(flagged_idle)}
+
+
 def _user_effort(board: Board, cards: list[dict]) -> dict:
     """Summarise hand work over the cards in the window that are done now, by the status the views derive."""
     conn = board.store.conn
@@ -363,6 +386,7 @@ def usage_report(board: Board, repo_id: str | None = None, since: str | None = N
     return {
         "events": len(rows),
         "model_routing": _model_routing(rows),
+        "stalls": _stalls(rows),
         "cards": cards,
         "user_effort": _user_effort(board, cards),
         "successful_post_requests": len(posts),

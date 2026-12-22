@@ -777,6 +777,10 @@ def attempt_view(conn: sqlite3.Connection, attempt_id: str) -> dict:
     worktree = worktree_info(conn, attempt_id, row["state"])
     stalled = stall_info(conn, attempt_id, row["state"])
     held = _setting(conn, f"held:{attempt_id}") if row["state"] == "queued" else None
+    try:  # the reading taken once the attempt ended, if any
+        quota_after = json.loads(_setting(conn, f"quota:{attempt_id}") or "null")
+    except ValueError:
+        quota_after = None
     messages = inbox_info(conn, attempt_id, row["state"])
     checks = check_info(conn, attempt_id, row["step_id"], row["state"], bool(acceptance))
     return {
@@ -786,6 +790,7 @@ def attempt_view(conn: sqlite3.Connection, attempt_id: str) -> dict:
         "state": row["state"],
         "label": "Failed, result accepted" if accepted else display.label,
         "result_accepted": accepted,
+        "quota_after": quota_after,
         "can_accept_result": current_failure and accepted is None,
         "primary_action": display.primary_action,
         "can_resend": display.can_resend,

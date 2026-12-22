@@ -39,6 +39,8 @@ ACCEPTANCE_CHECKS = ("machine", "human")
 CHECK_NOTE_PREFIX = "check:"
 CHECK_DEFAULT_SECONDS = 600  # a full suite on a busy machine took 357 s (22/12)
 CHECK_MAX_SECONDS = 1800
+# A failed attempt whose group reads at or below this share right after it ended probably stopped on quota.
+QUOTA_STOP_LEFT = 0.05
 _log = logging.getLogger("agent_handoff.board")
 
 
@@ -1715,9 +1717,25 @@ class Board:
         return row is not None and row["state"] in ("accepted", "running", "unknown_sent")
 
     def set_stall_state(self, attempt_id: str, mark: dict | None, *, observed: bool = False) -> bool:
+        """Save or drop the stall mark. A mark that becomes flagged logs `stall_flagged`; dropping a flagged mark logs
+        `stall_cleared` (reason `activity` while the attempt is still active, else `ended` with its final state)."""
         with self.store.transaction() as conn:
             if observed and not self._is_observable(attempt_id):
                 return False
+            previous = self.stall_state(attempt_id)
+            was_flagged = bool(previous and previous.get("flagged"))
+            if mark is not None and mark.get("flagged") and not was_flagged:
+                self._stall_usage("stall_flagged", attempt_id, {
+                    "idle_seconds": _stall_idle_seconds(mark), "host_state": mark.get("host_state"),
+                    "stage": mark.get("stage")})
+            elif mark is None and was_flagged:
+                detail = {"idle_seconds": _stall_idle_seconds(previous)}
+                row = conn.execute("SELECT state FROM attempts WHERE attempt_id = ?", (attempt_id,)).fetchone()
+                if row is not None and row["state"] in ACTIVE_STATES:
+                    detail["reason"] = "activity"
+                else:
+                    detail.update(reason="ended", final_state=row["state"] if row is not None else None)
+                self._stall_usage("stall_cleared", attempt_id, detail)
             if mark is None:
                 conn.execute("DELETE FROM settings WHERE key = ?", (f"stall:{attempt_id}",))
             else:
@@ -1727,6 +1745,13 @@ class Board:
                     (f"stall:{attempt_id}", json.dumps(mark, sort_keys=True), utc_now()),
                 )
             return True
+
+    def _stall_usage(self, event: str, attempt_id: str, detail: dict) -> None:
+        row = self.store.conn.execute(
+            "SELECT i.task_id, i.step_id FROM attempts a JOIN dispatch_intents i ON i.intent_key = a.intent_key"
+            " WHERE a.attempt_id = ?", (attempt_id,)).fetchone()
+        if row is not None:
+            self._usage(event, row["task_id"], step_id=row["step_id"], attempt_id=attempt_id, detail=detail)
 
     def stall_attempt_ids(self) -> list[str]:
         return [r["key"][len("stall:"):] for r in self.store.conn.execute(
@@ -1964,12 +1989,58 @@ class Board:
         return json.loads(row["value"]) if row else None
 
     def set_quota_mark(self, attempt_id: str, reading: dict) -> None:
+        """Keep the reading taken after the attempt ended.
+
+        When the attempt failed with no recognised cause and the reading shows its group at or below QUOTA_STOP_LEFT,
+        it probably stopped on quota: `model_quota_limit` is logged (source `reading_after`) and `likely_cause` is
+        added to the reading (the attempt view shows it as `quota_after`; the event log is never rewritten). The attempt's state and the profile are left alone: a
+        block needs the agent's own words."""
         with self.store.transaction() as conn:
+            tag = self._quota_stop_tag(attempt_id, reading)
+            if tag is not None:
+                reading = {**reading, "likely_cause": "quota"}
+                _event, view, window = tag
+                self._usage("model_quota_limit", view["task_id"], step_id=view["step_id"], attempt_id=attempt_id,
+                            outcome="failed", detail={"source": "reading_after", "window": window})
+                self._touch_task(view["task_id"])
             conn.execute(
                 "INSERT INTO settings (key, value, updated_at) VALUES (?, ?, ?)"
                 " ON CONFLICT (key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
                 (f"quota:{attempt_id}", json.dumps(reading, sort_keys=True), utc_now()),
             )
+
+    def _quota_stop_tag(self, attempt_id: str, reading: object) -> tuple[dict, dict, str] | None:
+        """(failure event, attempt, window) when a reading after a failure points at quota as the likely cause."""
+        if not isinstance(reading, dict) or reading.get("unreadable"):
+            return None
+        window = next((w for w in ("five_hour", "weekly")
+                       if isinstance(reading.get(w), (int, float)) and not isinstance(reading.get(w), bool)
+                       and reading[w] <= QUOTA_STOP_LEFT), None)
+        if window is None:
+            return None
+        conn = self.store.conn
+        row = conn.execute(
+            "SELECT a.state, i.task_id, i.step_id FROM attempts a JOIN dispatch_intents i ON i.intent_key = a.intent_key"
+            " WHERE a.attempt_id = ?", (attempt_id,)).fetchone()
+        if row is None or row["state"] != "failed":
+            return None
+        last = conn.execute(
+            "SELECT seq, evidence_json FROM attempt_events WHERE attempt_id = ? AND to_state = 'failed'"
+            " ORDER BY seq DESC LIMIT 1", (attempt_id,)).fetchone()
+        if last is None:
+            return None
+        try:
+            evidence = json.loads(last["evidence_json"])
+        except (TypeError, ValueError):
+            return None
+        # A recognised cause (a quota or sign-in line, or a send that never reached the host) explains it already.
+        if not isinstance(evidence, dict) or evidence.get("cause") or evidence.get("delivered") == "no":
+            return None
+        if conn.execute("SELECT 1 FROM usage_events WHERE event = 'model_quota_limit' AND attempt_id = ? LIMIT 1",
+                        (attempt_id,)).fetchone() is not None:
+            return None
+        return ({"seq": last["seq"], "evidence": evidence},
+                {"task_id": row["task_id"], "step_id": row["step_id"]}, window)
 
     def dispatch_pending(self) -> bool:
         """True when there is something a dispatch pass could act on: a queued attempt, or an intent that waits for an
@@ -2005,3 +2076,12 @@ def _doc_inside(checkout: Path, relpath: str) -> Path | None:
 
 def _hash_token(raw: str) -> str:
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()
+
+
+def _stall_idle_seconds(mark: dict) -> int | None:
+    """Idle time as of the mark's last check (last_seen - first_idle), like the attempt view shows it."""
+    try:
+        idle = datetime.fromisoformat(mark["last_seen"]) - datetime.fromisoformat(mark["first_idle"])
+    except (KeyError, TypeError, ValueError):
+        return None
+    return max(0, int(idle.total_seconds()))
