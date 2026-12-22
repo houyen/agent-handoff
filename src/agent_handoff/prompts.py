@@ -11,9 +11,29 @@ import shlex
 from pathlib import Path
 
 from .board import Board
+from .worktree_manager import cache_report
 
 PRIOR_DECISIONS_MAX_ITEMS = 10
 PRIOR_DECISIONS_MAX_CHARS = 4000
+
+
+def _format_caches(report: dict | None) -> list[str]:
+    """One line naming the caches cloned into the attempt's copy, and one line per cache that is not there."""
+    if not report:
+        return []
+    lines: list[str] = []
+    provided = [str(item.get("path")) for item in report["provided"] if isinstance(item, dict) and item.get("path")]
+    if provided:
+        lines.append(
+            "Caches provided in this copy (cloned from the main checkout; changes stay in this copy): "
+            + ", ".join(provided) + "."
+        )
+    for item in report["skipped"]:
+        if isinstance(item, dict) and item.get("path"):
+            lines.append(
+                f"Cache {item['path']} is not in this copy; tests that need it will skip or fail for that reason."
+            )
+    return lines
 
 
 def _format_prior_decisions(prior_decisions: list[dict]) -> list[str]:
@@ -92,6 +112,7 @@ class ContextPrompt:
                 if note["status"] in ("stale", "missing"):
                     lines.append(f"  WARNING: the document is {note['status']} since it was verified; re-check before relying on it.")
             lines.append("")
+        lines += _format_caches(cache_report(self._board.store.conn, view["attempt_id"]))
         prior_lines = _format_prior_decisions(context.get("prior_decisions") or [])
         if prior_lines:
             lines += prior_lines

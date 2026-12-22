@@ -16,7 +16,12 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import re
+import shutil
+import subprocess
+import sys
+import time
 from pathlib import Path
 
 from . import adapters
@@ -49,6 +54,8 @@ LEFT_OUT_NOTE_PREFIX = "left out of the diff"
 OVERSIZE_LEFT_OUT_PREFIX = f"{LEFT_OUT_NOTE_PREFIX} (kept in the working copy):"
 GENERATED_LEFT_OUT_PREFIX = f"{LEFT_OUT_NOTE_PREFIX} (generated):"
 LEFT_OUT_NOTE_NAMES = 5
+CACHE_CLONE_TIMEOUT_S = 600.0
+CACHES_SETTING_PREFIX = "caches:"
 
 
 class WorktreeChanged(BoardError):
@@ -122,6 +129,117 @@ def _is_empty_copy(row: dict | None, view: dict) -> bool:
         and not _has_left_out_note(row)
         and view["state"] == "succeeded"
     )
+
+
+def cache_report(conn, attempt_id: str) -> dict | None:
+    """The caches cloned into the attempt's copy and the ones skipped, or None when no cache was declared.
+
+    Shape: {"provided": [{"path", "seconds"}], "skipped": [{"path", "reason"}]}."""
+    row = conn.execute(
+        "SELECT value FROM settings WHERE key = ?", (f"{CACHES_SETTING_PREFIX}{attempt_id}",)
+    ).fetchone()
+    if row is None:
+        return None
+    try:
+        report = json.loads(row["value"])
+    except ValueError:
+        return None
+    if not isinstance(report, dict):
+        return None
+    return {"provided": list(report.get("provided") or []), "skipped": list(report.get("skipped") or [])}
+
+
+def _clone_argv(source: Path, dest: Path, platform: str | None = None) -> list[str] | None:
+    """A copy-on-write clone of directory `source` to the new path `dest`, never a link; None if unsupported."""
+    platform = sys.platform if platform is None else platform
+    if platform == "darwin":
+        return ["cp", "-c", "-R", str(source), str(dest)]  # APFS clonefile
+    if platform.startswith("linux"):
+        return ["cp", "-R", "--reflink=auto", str(source), str(dest)]
+    return None
+
+
+def _inside(path: Path, root: Path) -> bool:
+    try:
+        return path.resolve().is_relative_to(root.resolve())
+    except OSError:
+        return False
+
+
+def _discard_partial(dest: Path) -> None:
+    """Remove what a failed clone left at `dest` (a path inside the copy that did not exist before the clone)."""
+    try:
+        if dest.is_symlink() or dest.is_file():
+            dest.unlink()
+        elif dest.is_dir():
+            shutil.rmtree(dest, ignore_errors=True)
+    except OSError:
+        pass
+
+
+def _clone_cache(main: Path, copy: Path, rel_path: str) -> dict:
+    """Clone one declared cache directory from the main checkout into the same path in the copy.
+
+    Returns {"path", "seconds"} on success, or {"path", "reason"} when the cache is skipped. Never raises for an
+    expected failure: a skipped cache must not fail the copy."""
+    source = main / rel_path
+    dest = copy / rel_path
+    if source.is_symlink():
+        return {"path": rel_path, "reason": "it is a symlink in the main checkout"}
+    if not source.is_dir():
+        return {"path": rel_path, "reason": "it is missing in the main checkout"}
+    if not _inside(source, main):
+        return {"path": rel_path, "reason": "it resolves outside the main checkout"}
+    try:
+        if not copy_rules.is_git_ignored(main, rel_path):
+            return {"path": rel_path, "reason": "it is not ignored by Git in the main checkout"}
+        if not copy_rules.is_git_ignored(copy, rel_path):
+            return {"path": rel_path, "reason": "it is not ignored by Git in this copy"}
+    except copy_rules.CopyRulesError as error:
+        return {"path": rel_path, "reason": f"git check-ignore failed: {str(error)[:160]}"}
+    if dest.is_symlink() or dest.exists():
+        if dest.is_dir() and not dest.is_symlink() and _inside(dest, copy):
+            return {"path": rel_path, "seconds": 0.0}  # already there, from an earlier try at this copy
+        return {"path": rel_path, "reason": "another file is in the way in this copy"}
+    try:
+        dest.parent.mkdir(parents=True, exist_ok=True)
+    except OSError as error:
+        return {"path": rel_path, "reason": f"cannot create its parent folder: {error.strerror or error}"}
+    if not _inside(dest.parent, copy):
+        return {"path": rel_path, "reason": "its parent folder resolves outside this copy"}
+    # Clone under a temporary name and rename it into place, so a board killed mid-clone never leaves a folder at
+    # `dest` that a later try would take for a complete cache. A leftover from such a kill is cleared first.
+    staging = dest.parent / f".{dest.name}.cloning"
+    _discard_partial(staging)
+    argv = _clone_argv(source, staging)
+    if argv is None:
+        return {"path": rel_path, "reason": f"no copy-on-write clone on this platform ({sys.platform})"}
+    started = time.monotonic()
+    try:
+        completed = subprocess.run(
+            argv, stdin=subprocess.DEVNULL, capture_output=True, text=True,
+            timeout=CACHE_CLONE_TIMEOUT_S, check=False,
+        )
+    except subprocess.TimeoutExpired:
+        _discard_partial(staging)
+        return {"path": rel_path, "reason": f"the clone took longer than {CACHE_CLONE_TIMEOUT_S:g} s"}
+    except OSError as error:
+        _discard_partial(staging)
+        return {"path": rel_path, "reason": f"the clone could not start: {error.strerror or error}"}
+    seconds = round(time.monotonic() - started, 3)
+    if completed.returncode != 0:
+        _discard_partial(staging)
+        detail = (completed.stderr or completed.stdout or "").strip()[:160] or f"exit {completed.returncode}"
+        return {"path": rel_path, "reason": f"the clone failed: {detail}"}
+    if staging.is_symlink() or not staging.is_dir():
+        _discard_partial(staging)
+        return {"path": rel_path, "reason": "the clone did not produce a directory"}
+    try:
+        os.rename(staging, dest)
+    except OSError as error:
+        _discard_partial(staging)
+        return {"path": rel_path, "reason": f"the clone could not be moved into place: {error.strerror or error}"}
+    return {"path": rel_path, "seconds": float(seconds)}
 
 
 def _save_captured(txn, attempt_id: str, tree: str, artifact_id: str | None, note: str | None) -> dict:
@@ -432,6 +550,7 @@ class WorktreeManager:
         else:
             start = head
             worktree = host.create(name, resolved_repo, start)
+        caches = self._clone_caches(attempt_id, Path(resolved_repo), Path(worktree["path"]))
         with self._board.store.transaction() as txn:
             row = store.register(
                 txn, attempt_id, name, worktree["path"], worktree.get("branch"), resolved_repo, start, base,
@@ -441,7 +560,36 @@ class WorktreeManager:
                     "INSERT INTO settings (key, value, updated_at) VALUES (?, ?, ?) ON CONFLICT (key) DO NOTHING",
                     (f"diff_base:{attempt_id}", diff_base, utc_now()),
                 )
+            if caches is not None:
+                txn.execute(
+                    "INSERT INTO settings (key, value, updated_at) VALUES (?, ?, ?)"
+                    " ON CONFLICT (key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
+                    (f"{CACHES_SETTING_PREFIX}{attempt_id}", json.dumps(caches), utc_now()),
+                )
             return row
+
+    def _clone_caches(self, attempt_id: str, main: Path, copy: Path) -> dict | None:
+        """Clone the repo's declared caches into a new copy. None when the repo declares no cache.
+
+        A malformed copy-rules.json declares nothing here (capture notes it). Each cache's clone time is kept in
+        the returned report, which `prepare` stores with the copy."""
+        try:
+            rules = copy_rules.load_copy_rules(self._board.store.home)
+        except copy_rules.CopyRulesError:
+            return None
+        repo_id = self._repo_id_for_attempt(attempt_id, str(main))
+        entry = rules.for_repo(repo_id) if repo_id else None
+        if entry is None or not entry.caches:
+            return None
+        provided: list[dict] = []
+        skipped: list[dict] = []
+        for cache in entry.caches:
+            if not copy.is_dir():
+                result = {"path": cache.path, "reason": "the copy's folder is not on this machine"}
+            else:
+                result = _clone_cache(main, copy, cache.path)
+            (provided if "seconds" in result else skipped).append(result)
+        return {"provided": provided, "skipped": skipped}
 
     def captured_diff_base(self, opened: dict) -> str | None:
         """Only the board's capture of this exact version can supply a fallback base."""
