@@ -1612,7 +1612,8 @@ function renderArtifact(artifact, cardData) {
 function renderVerdictAcceptance(artifact, base, actions) {
   if (artifact.accepted) {
     const at = artifact.accepted.at;
-    actions.append(h('span', { className: 'meta' }, 'Accepted by you · ',
+    const label = artifact.accepted_label ?? 'Accepted by you';
+    actions.append(h('span', { className: 'meta' }, `${label} · `,
       h('time', { dateTime: at, title: at, text: relativeTime(at, Date.now()) || at })));
     return null;
   }

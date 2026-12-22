@@ -317,6 +317,39 @@ assert.equal(calls[0][2].note, 'Reviewed light and dark');
 assert.ok(calls[0][2].event_id);
 """)
 
+    def test_verdict_acceptance_displays_labels_as_text_with_the_existing_time(self):
+        self.run_node(
+            extract("// Relative time", "// End relative time")
+            + extract("function renderVerdictAcceptance", "const acceptingVerdicts"), r"""
+const at = '2026-12-01T00:00:00Z';
+Date.now = () => Date.parse('2026-12-01T00:05:00Z');
+const labels = [
+  'Accepted by you',
+  'Accepted by the coordinator',
+  'Superseded by A-9 v3',
+  "Accepted by coordinator on your behalf: 'ok to ship'",
+  'Accepted (source not recorded)',
+  "Accepted by coordinator on your behalf: '<script>alert(1)</script>'",
+];
+for (const label of [...labels, undefined]) {
+  const artifact = { accepted: { at } };
+  if (label !== undefined) artifact.accepted_label = label;
+  const actions = h('div');
+  renderVerdictAcceptance(artifact, '', actions);
+
+  const [meta] = actions.children;
+  const [labelText, time] = meta.children;
+  const expected = label ?? 'Accepted by you';
+  assert.ok(labelText instanceof Text, expected);
+  assert.equal(labelText.textContent, expected + ' · ');
+  assert.equal(meta.textContent, expected + ' · 5 min ago');
+  assert.equal(time.tagName, 'time');
+  assert.equal(time.attrs.dateTime, at);
+  assert.equal(time.attrs.title, at);
+  assert.equal(time.textContent, '5 min ago');
+}
+""")
+
     def test_toolbar_and_card_markup_offer_the_requested_controls(self):
         markup = (WEB / "index.html").read_text(encoding="utf-8")
         self.assertIn('aria-controls="quick-send">Quick send</button>', markup)
