@@ -847,6 +847,110 @@ print(receipt.ref["pid"])
         self.assertEqual(runs[0]["argv"][0], str(self.bin_dir / "agy3"))
         self.assertEqual(json.loads(runs[0]["stdin"]), {"event": "user", "message": {"content": "implement feature"}})
 
+    def test_cut_prompt_on_stalled_reader_raises_ambiguous_send_and_tracks_process(self):
+        never_reads = self.tmp / "never_reads.py"
+        never_reads.write_text(
+            f"#!{sys.executable}\nimport time\ntime.sleep(5)\n",
+            encoding="utf-8",
+        )
+        never_reads.chmod(0o755)
+
+        transport = self._make_transport(python_executable=str(never_reads), start_timeout_s=0.10)
+
+        def cleanup_pending() -> None:
+            for proc in list(transport._pending_runners):
+                if proc.poll() is None:
+                    proc.kill()
+                try:
+                    proc.wait(timeout=2.0)
+                except subprocess.TimeoutExpired:
+                    pass
+            transport._reap_runners()
+
+        self.addCleanup(cleanup_pending)
+
+        big_prompt = "x" * 262_144
+        with self.assertRaises(AmbiguousSend) as raised:
+            transport.send("claude-headless", big_prompt, "req-cut-stall")
+
+        self.assertEqual(raised.exception.request_id, "req-cut-stall")
+        self.assertIn("prompt cut short", raised.exception.detail)
+        self.assertIsNotNone(raised.exception.ref)
+        self.assertEqual(raised.exception.ref["request_key"], "req-cut-stall")
+        self.assertEqual(len(transport._pending_runners), 1)
+        self.assertIsNone(transport._pending_runners[0].poll())
+        self.assertEqual(transport.reconcile("claude-headless", "req-cut-stall").presence, Presence.UNKNOWN)
+
+    def test_cut_prompt_on_broken_pipe_raises_ambiguous_send(self):
+        early_close = self.tmp / "early_close.py"
+        early_close.write_text(
+            f"#!{sys.executable}\nimport sys\nsys.stdin.close()\n",
+            encoding="utf-8",
+        )
+        early_close.chmod(0o755)
+
+        transport = self._make_transport(python_executable=str(early_close), start_timeout_s=1.0)
+        big_prompt = "y" * 262_144
+        with self.assertRaises(AmbiguousSend) as raised:
+            transport.send("claude-headless", big_prompt, "req-cut-pipe")
+
+        self.assertEqual(raised.exception.request_id, "req-cut-pipe")
+        self.assertIn("prompt cut short", raised.exception.detail)
+        self.assertEqual(raised.exception.ref["request_key"], "req-cut-pipe")
+        self.assertEqual(transport._pending_runners, [])
+
+    def test_stop_does_not_signal_when_pid_started_at_is_empty(self):
+        proc = subprocess.Popen(
+            [sys.executable, "-c", "import time; time.sleep(30)"],
+            start_new_session=True,
+        )
+        self.addCleanup(lambda: (proc.kill(), proc.wait(timeout=2.0)) if proc.poll() is None else None)
+
+        state_dir = self.home / "subprocess"
+        state_dir.mkdir(parents=True, exist_ok=True)
+        for req_key, empty_val in (("req-empty-none", None), ("req-empty-str", "")):
+            rec_path = state_dir / f"{req_key}.json"
+            rec_path.write_text(json.dumps({
+                "request_key": req_key,
+                "state": "running",
+                "pid": proc.pid,
+                "pid_started_at": empty_val,
+                "pgid": proc.pid,
+            }), encoding="utf-8")
+            transport = self._make_transport(state_dir=state_dir)
+            ref = {"request_key": req_key, "pid": proc.pid, "pgid": proc.pid, "pid_started_at": empty_val}
+            # Unsure identity is not a stop: the caller must not record the session as released.
+            with patch("os.killpg") as killpg, patch("os.kill") as kill, self.assertRaises(TransportError) as raised:
+                transport.stop(ref)
+            killpg.assert_not_called()
+            kill.assert_not_called()
+            self.assertEqual(raised.exception.code, "stop_unsure")
+            self.assertIn("unsure_identity", str(raised.exception))
+            self.assertIsNotNone(pid_start_time(proc.pid))
+
+    def test_stop_does_not_signal_when_pgid_differs_from_pid(self):
+        # Child without start_new_session shares our process group so os.getpgid(child.pid) != child.pid.
+        child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"])
+        self.addCleanup(lambda: (child.kill(), child.wait(timeout=2.0)) if child.poll() is None else None)
+        self.assertNotEqual(os.getpgid(child.pid), child.pid)
+
+        transport = self._make_transport(pid_probe=lambda _pid: "tok-alive")
+        with patch("os.killpg") as killpg, patch("os.kill") as kill, self.assertRaises(TransportError) as raised:
+            transport.stop({"pid": child.pid, "pgid": child.pid, "pid_started_at": "tok-alive"})
+        killpg.assert_not_called()
+        kill.assert_not_called()
+        self.assertEqual(raised.exception.code, "stop_unsure")
+        self.assertIn("pgid_mismatch", str(raised.exception))
+        self.assertIsNotNone(pid_start_time(child.pid))
+
+        # Also check when ref/record carries a mismatched pgid even if getpgid returns pid.
+        with patch("os.getpgid", return_value=child.pid), patch("os.killpg") as killpg, patch("os.kill") as kill, \
+                self.assertRaises(TransportError) as raised2:
+            transport.stop({"pid": child.pid, "pgid": child.pid + 1, "pid_started_at": "tok-alive"})
+        killpg.assert_not_called()
+        kill.assert_not_called()
+        self.assertEqual(raised2.exception.code, "stop_unsure")
+
 
 if __name__ == "__main__":
     unittest.main()

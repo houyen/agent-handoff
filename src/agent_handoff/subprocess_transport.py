@@ -85,48 +85,53 @@ def _read_log_lines(log_path: str | Path | None, *, max_bytes: int = LOG_READ_MA
     return lines[-limit:] if limit > 0 else lines
 
 
-def _write_stdin_bounded(stream, payload: bytes, deadline: float, monotonic: Callable[[], float]) -> None:
-    """Write `payload` to a pipe stream without blocking past `deadline`, then close it."""
+def _write_stdin_bounded(stream, payload: bytes, deadline: float, monotonic: Callable[[], float]) -> int:
+    """Write `payload` to a pipe stream without blocking past `deadline`, then close it.
+
+    Returns the number of bytes written.
+    """
+    sent = 0
     try:
-        if not payload:
-            return
+        if not payload or stream is None:
+            return 0
         fd = stream.fileno()
         try:
             os.set_blocking(fd, False)
         except OSError:
-            stream.write(payload)
+            written = stream.write(payload)
             stream.flush()
-            return
+            return len(payload) if written is None else int(written)
         view = memoryview(payload)
-        sent = 0
         sel = selectors.DefaultSelector()
         try:
             sel.register(fd, selectors.EVENT_WRITE)
             while sent < len(payload):
                 remaining = deadline - monotonic()
                 if remaining <= 0:
-                    return
+                    return sent
                 events = sel.select(timeout=remaining)
                 if not events:
-                    return
+                    return sent
                 try:
                     written = os.write(fd, view[sent:])
                 except BlockingIOError:
                     continue
                 except (BrokenPipeError, OSError):
-                    return
+                    return sent
                 if written <= 0:
-                    return
+                    return sent
                 sent += written
+            return sent
         finally:
             sel.close()
     except (BrokenPipeError, OSError):
-        return
+        return sent
     finally:
-        try:
-            stream.close()
-        except OSError:
-            pass
+        if stream is not None:
+            try:
+                stream.close()
+            except OSError:
+                pass
 
 
 class SubprocessTransport(ProfileRoutingMixin):
@@ -483,15 +488,29 @@ class SubprocessTransport(ProfileRoutingMixin):
             raise TransportError(f"failed to start subprocess runner: {error}", code="spawn_failed") from error
 
         try:
-            _write_stdin_bounded(proc.stdin, self._encode_prompt(profile, text), deadline, self._monotonic)
+            payload = self._encode_prompt(profile, text)
+            written = _write_stdin_bounded(proc.stdin, payload, deadline, self._monotonic)
             remaining = deadline - self._monotonic()
-            if remaining > 0:
+            wait_limit = remaining if written == len(payload) else min(remaining, 0.1)
+            if wait_limit > 0:
                 try:
-                    proc.wait(timeout=remaining)
+                    proc.wait(timeout=wait_limit)
                 except subprocess.TimeoutExpired:
                     self._pending_runners.append(proc)
             elif proc.poll() is None:
                 self._pending_runners.append(proc)
+
+            if written < len(payload):
+                latest = read_record(record_path) or initial_record
+                msg = f"prompt cut short: wrote {written} of {len(payload)} bytes"
+                tail = format_tail(_read_log_lines(latest.get("log_path")))
+                detail = f"{msg}; {tail}" if tail else msg
+                raise AmbiguousSend(
+                    f"{msg}; reconcile before retrying",
+                    request_id=request_id,
+                    ref=self._ref_from_record(latest),
+                    detail=detail,
+                )
 
             started = self._wait_for_started(record_path, request_id, deadline)
         finally:
@@ -626,23 +645,53 @@ class SubprocessTransport(ProfileRoutingMixin):
 
     # ---- stop ----------------------------------------------------------------------------
 
-    def stop(self, ref: dict) -> None:
+    def _can_signal_process_group(self, pid: int, expected: str | None, pgid: int | None) -> tuple[bool, str | None]:
+        """Confirm `pid` is the recorded process and leads its own process group before signalling."""
+        if not isinstance(expected, str) or not expected.strip():
+            return False, "unsure_identity"
+        if not is_same_process_alive(pid, expected, self._pid_probe):
+            return False, "not_alive"
+        if pgid is not None and int(pgid) != pid:
+            return False, "pgid_mismatch"
+        try:
+            actual_pgid = os.getpgid(pid)
+        except ProcessLookupError:
+            return False, "not_alive"
+        except PermissionError as error:
+            raise TransportError(f"cannot inspect subprocess group for {pid}: {error}", code="stop_failed") from error
+        if actual_pgid != pid:
+            return False, "pgid_mismatch"
+        return True, None
+
+    def stop(self, ref: dict) -> dict:
         """Stop a running subprocess by sending SIGTERM to its process group, then SIGKILL after a grace period."""
         self._reap_runners()
         record = self._load_record_for(None, ref)
         pid = (record.get("pid") if record is not None else None) or ref.get("pid")
-        expected = (record.get("pid_started_at") if record is not None else None) or ref.get("pid_started_at")
-        pgid = (record.get("pgid") if record is not None else None) or ref.get("pgid") or pid
+        expected = record.get("pid_started_at") if record is not None else ref.get("pid_started_at")
+        pgid = record.get("pgid") if record is not None else None
+        if pgid is None:
+            pgid = ref.get("pgid")
+        if pgid is None:
+            pgid = pid
         if not isinstance(pid, int) or pid <= 0:
             raise TransportError("no subprocess reference to stop", code="invalid_request")
-        if not is_same_process_alive(pid, expected, self._pid_probe):
-            return
+
+        ok, reason = self._can_signal_process_group(pid, expected, pgid)
+        if not ok:
+            if reason != "not_alive":
+                # Never signal a process the board cannot prove it started, and never report it as stopped either:
+                # the caller would record the session as released while the process may still run.
+                raise TransportError(f"cannot prove pid {pid} is the board's process ({reason}); not stopped",
+                                     code="stop_unsure")
+            return {"signalled": False, "reason": reason}
+
         try:
-            os.killpg(int(pgid), signal.SIGTERM)
+            os.killpg(pid, signal.SIGTERM)
         except ProcessLookupError:
-            return
+            return {"signalled": False, "reason": "not_alive"}
         except PermissionError as error:
-            raise TransportError(f"cannot signal subprocess group {pgid}: {error}", code="stop_failed") from error
+            raise TransportError(f"cannot signal subprocess group {pid}: {error}", code="stop_failed") from error
 
         deadline = self._monotonic() + self._stop_grace_s
         while is_same_process_alive(pid, expected, self._pid_probe):
@@ -651,16 +700,21 @@ class SubprocessTransport(ProfileRoutingMixin):
                 break
             self._sleep(min(self._poll_interval_s, remaining))
 
-        if is_same_process_alive(pid, expected, self._pid_probe):
-            try:
-                os.killpg(int(pgid), signal.SIGKILL)
-            except ProcessLookupError:
-                return
-            except PermissionError as error:
-                raise TransportError(f"cannot kill subprocess group {pgid}: {error}", code="stop_failed") from error
-            kill_deadline = self._monotonic() + min(1.0, max(0.2, self._stop_grace_s))
-            while is_same_process_alive(pid, expected, self._pid_probe):
-                remaining = kill_deadline - self._monotonic()
-                if remaining <= 0:
-                    break
-                self._sleep(min(self._poll_interval_s, remaining))
+        ok, _ = self._can_signal_process_group(pid, expected, pgid)
+        if not ok:
+            return {"signalled": True, "signal": "SIGTERM"}
+
+        try:
+            os.killpg(pid, signal.SIGKILL)
+        except ProcessLookupError:
+            return {"signalled": True, "signal": "SIGTERM"}
+        except PermissionError as error:
+            raise TransportError(f"cannot kill subprocess group {pid}: {error}", code="stop_failed") from error
+
+        kill_deadline = self._monotonic() + min(1.0, max(0.2, self._stop_grace_s))
+        while is_same_process_alive(pid, expected, self._pid_probe):
+            remaining = kill_deadline - self._monotonic()
+            if remaining <= 0:
+                break
+            self._sleep(min(self._poll_interval_s, remaining))
+        return {"signalled": True, "signal": "SIGKILL"}
