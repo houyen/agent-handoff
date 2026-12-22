@@ -432,6 +432,17 @@ def _profile_pause(
         params,
     ).fetchone()
     failure = ended["attempt_id"] if ended and ended["state"] == "failed" and ended["attempt_id"] != ack else None
+    if failure is not None:
+        event = conn.execute(
+            "SELECT evidence_json FROM attempt_events WHERE attempt_id = ? ORDER BY seq DESC LIMIT 1",
+            (failure,),
+        ).fetchone()
+        try:
+            evidence = json.loads(event["evidence_json"]) if event is not None else None
+        except ValueError:
+            evidence = None  # unreadable evidence proves nothing: keep the pause
+        if isinstance(evidence, dict) and evidence.get("delivered") == "no":
+            failure = None
     return profile, pause or (Hold("previous_failed") if failure is not None else None), failure
 
 

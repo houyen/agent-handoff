@@ -2,6 +2,7 @@ import threading
 from concurrent.futures import ThreadPoolExecutor
 from datetime import date, datetime, timedelta, timezone
 
+import support  # noqa: F401  (first: puts this checkout's src on the import path)
 from test_board_actions import ServiceCase
 
 from agent_handoff import cli
@@ -407,3 +408,55 @@ class QuotaHoldTest(ServiceCase):
         newer = self.result("POST", f"/api/attempts/{second}/accept-result", {"event_id": "accept-second"})
         self.assertEqual(newer["profile_unblocked"], "codex-main")
         self.assertEqual(set(self.registry.get("codex-main").blocks), {"other-model"})
+
+    def test_undelivered_failure_does_not_pause_profile_or_hold_next_attempt(self):
+        first, second = self.queue("codex-main", "codex-main")
+        self.assertEqual(self.run_dispatch(), [first])
+        self.seed.complete_attempt(
+            first, "failed",
+            {"code": "orca_unavailable", "reason": "Start the Orca app first.", "delivered": "no"},
+        )
+        self.assertEqual(self.seed.get_attempt(first)["state"], "failed")
+        self.assertEqual(self.run_dispatch(), [second])
+        self.assertIsNone(self.held(second))
+        self.assertEqual(self.registry.get("codex-main").blocks, {})
+
+    def test_delivered_or_missing_delivery_evidence_still_pauses_profile(self):
+        variants = (
+            ("missing-delivered", {"reason": "agent crashed"}),
+            ("delivered-yes", {"delivered": "yes"}),
+            ("delivered-unknown", {"delivered": "unknown"}),
+        )
+        for name, evidence in variants:
+            with self.subTest(name=name):
+                self.profile(name)
+                first, second = self.queue(name, name)
+                self.assertEqual(self.run_dispatch(), [first])
+                self.seed.complete_attempt(first, "failed", evidence)
+                self.assertEqual(self.run_dispatch(), [])
+                self.assertEqual(self.held(second), {"reason": "previous_failed", "until": None})
+                self.assertEqual(self.registry.get(name).blocks.get("*", {}).get("cause"), "failed")
+
+    def test_unreadable_failure_evidence_pauses_the_profile_instead_of_crashing(self):
+        first, second = self.queue("codex-main", "codex-main")
+        self.assertEqual(self.run_dispatch(), [first])
+        self.seed.complete_attempt(first, "failed", {"delivered": "no"})
+        self.seed.store.conn.execute(
+            "UPDATE attempt_events SET evidence_json = '{not json' WHERE attempt_id = ? AND to_state = 'failed'",
+            (first,),
+        )
+        self.assertEqual(self.run_dispatch(), [])
+        self.assertEqual(self.held(second), {"reason": "previous_failed", "until": None})
+
+    def test_profile_without_hold_for_quota_is_unaffected_by_delivery_evidence(self):
+        for suffix, evidence in (("no", {"delivered": "no"}), ("yes", {"delivered": "yes"}), ("none", {})):
+            name = f"plain-{suffix}"
+            with self.subTest(name=name):
+                self.profile(name, hold_for_quota=False)
+                first, = self.queue(name)
+                self.assertEqual(self.run_dispatch(), [first])
+                self.seed.complete_attempt(first, "failed", evidence)
+                second, = self.queue(name)
+                self.assertEqual(self.run_dispatch(), [second])
+                self.assertIsNone(self.held(second))
+                self.assertEqual(self.registry.get(name).blocks, {})
