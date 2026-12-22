@@ -8,6 +8,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
+import support  # noqa: F401  (first: puts this checkout's src on the import path)
 from agent_handoff.store import Store
 
 

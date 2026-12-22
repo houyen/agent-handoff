@@ -1,5 +1,6 @@
 from datetime import date
 
+import support  # noqa: F401  (first: puts this checkout's src on the import path)
 import test_dispatch_recovery as base
 from orchestration_fake import FakeOrchestration
 

@@ -1,5 +1,6 @@
 import json
 
+import support  # noqa: F401  (first: puts this checkout's src on the import path)
 from test_board_actions import ServiceCase
 
 from agent_handoff.service import PREVIEW_MAX_BYTES

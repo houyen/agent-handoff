@@ -18,6 +18,7 @@ SRC_DIR = REPO_ROOT / "src"
 if str(SRC_DIR) not in sys.path:
     sys.path.insert(0, str(SRC_DIR))
 
+import support  # noqa: F401  (first: puts this checkout's src on the import path)
 from agent_handoff.copy_guard import _CONTENT as SECRET_CONTENT_RE
 
 ALLOWED_PREFIXES = ("src/", "tests/", "roles/")

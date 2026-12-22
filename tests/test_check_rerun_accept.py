@@ -3,6 +3,7 @@ import subprocess
 import sys
 from unittest.mock import patch
 
+import support  # noqa: F401  (first: puts this checkout's src on the import path)
 from agent_handoff import attempt_worktrees, board_signin
 from agent_handoff.dispatch import Dispatcher
 from support import SRC

@@ -4,6 +4,7 @@ import shutil
 import subprocess
 import unittest
 
+import support  # noqa: F401  (first: puts this checkout's src on the import path)
 from test_kanban_round2_ui import DOM, extract
 
 PRELUDE = r"""

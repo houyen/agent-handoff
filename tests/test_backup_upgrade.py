@@ -8,6 +8,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
+import support  # noqa: F401  (first: puts this checkout's src on the import path)
 from agent_handoff import store as store_mod
 from agent_handoff.backup import create_backup, restore_backup
 from agent_handoff.board import Board

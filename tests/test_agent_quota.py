@@ -8,6 +8,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest.mock import patch
 
+import support  # noqa: F401  (first: puts this checkout's src on the import path)
 from agent_handoff.agent_quota import (
     ModelCatalog,
     QuotaReader,

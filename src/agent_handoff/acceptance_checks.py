@@ -57,7 +57,9 @@ def run_check(argv: list, cwd: Path | str | None, timeout_s: float) -> dict:
     started = time.monotonic()
     if cwd is None or not Path(cwd).is_dir():
         return {"exit": 126, "seconds": 0.0, "timed_out": False, "tail": "there is no working copy to run this in"}
-    env = {k: v for k, v in os.environ.items() if not k.startswith("AGENT_HANDOFF_")}
+    # The service's own import path must not leak in: a check with it imports the board's code, not the copy's.
+    env = {k: v for k, v in os.environ.items()
+           if not k.startswith("AGENT_HANDOFF_") and k not in ("PYTHONPATH", "PYTHONHOME")}
     try:
         process = subprocess.Popen(argv, cwd=cwd, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                                    stderr=subprocess.STDOUT, start_new_session=True)

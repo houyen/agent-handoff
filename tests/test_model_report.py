@@ -4,6 +4,7 @@ import subprocess
 import sys
 from pathlib import Path
 
+import support  # noqa: F401  (first: puts this checkout's src on the import path)
 import test_dispatch_recovery as base
 from test_model_routing import RoutingBase
 

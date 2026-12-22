@@ -16,6 +16,7 @@ from time import sleep
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
+import support  # noqa: F401  (first: puts this checkout's src on the import path)
 from agent_handoff import attempt_worktrees
 from agent_handoff.board import Board
 from agent_handoff.dispatch import Dispatcher

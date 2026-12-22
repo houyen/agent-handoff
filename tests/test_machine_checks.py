@@ -4,6 +4,7 @@ import subprocess
 import sys
 from pathlib import Path
 
+import support  # noqa: F401  (first: puts this checkout's src on the import path)
 import test_dispatch_recovery as base
 
 from agent_handoff import views
@@ -24,6 +25,31 @@ class CheckRunnerTest(base.DispatchBase):
         got = run_check([PY, "-c", "print('all good')"], self.repo, 30)
         self.assertEqual((got["exit"], got["timed_out"]), (0, False))
         self.assertIn("all good", got["tail"])
+
+    def test_the_default_check_time_fits_a_full_suite_on_a_busy_machine(self):
+        # The suite took 357 s with several agents running (22/12); 300 s timed out checks that had passed.
+        from agent_handoff.board import CHECK_DEFAULT_SECONDS, CHECK_MAX_SECONDS
+        self.assertEqual(CHECK_DEFAULT_SECONDS, 600)
+        self.assertLessEqual(CHECK_DEFAULT_SECONDS, CHECK_MAX_SECONDS)
+
+    def test_a_check_does_not_inherit_the_services_python_import_path(self):
+        # The service runs with PYTHONPATH pointing at its own checkout. A check that ran with it imported the board's
+        # code instead of the code in the working copy it was testing (AT-491, AT-494).
+        script = "import os, sys; print('PP=' + os.environ.get('PYTHONPATH', '-')); print('PH=' + os.environ.get('PYTHONHOME', '-'))"
+        old = {key: os.environ.get(key) for key in ("PYTHONPATH", "PYTHONHOME")}
+        os.environ["PYTHONPATH"] = "/somewhere/else/src"
+        os.environ["PYTHONHOME"] = "/somewhere/else"
+        try:
+            got = run_check([PY, "-c", script], self.repo, 30)
+        finally:
+            for key, value in old.items():
+                if value is None:
+                    os.environ.pop(key, None)
+                else:
+                    os.environ[key] = value
+        self.assertEqual(got["exit"], 0, got["tail"])
+        self.assertIn("PP=-", got["tail"])
+        self.assertIn("PH=-", got["tail"])
 
     def test_a_failing_command_reports_its_exit_and_the_end_of_its_error_output(self):
         got = run_check([PY, "-c", "import sys; print('x' * 900, file=sys.stderr); print('the reason', file=sys.stderr); sys.exit(3)"], self.repo, 30)
