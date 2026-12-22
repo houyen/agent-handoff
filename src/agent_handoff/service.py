@@ -58,6 +58,7 @@ MAX_BODY_BYTES = 1024 * 1024
 PREVIEW_MAX_ROWS = 200
 PREVIEW_MAX_BYTES = 2 * 1024 * 1024
 TEXT_BINARY_SNIFF_BYTES = 8192
+SESSIONS_CACHE_SECONDS = 4.0
 PREVIEW_NOT_ALLOWED_MSG = (
     "only CSV and text artifacts (plan, research_note, verdict, doc_update, diff, "
     "or .md/.markdown/.txt/.diff/.patch/.json/.log/.yaml/.yml) have an inline preview"
@@ -128,6 +129,8 @@ class AgentHandoffService:
         self._quota_reader = quota_reader
         self._codex_quota_reader = codex_quota_reader
         self._sessions_provider = sessions_provider or (lambda: {"available": False, "note": "no host connected", "sessions": []})
+        self._sessions_cache_lock = threading.Lock()
+        self._sessions_cache: tuple[dict, float] | None = None
         self.lock = threading.RLock()  # request connection
         self.host_lock = threading.Lock()  # session/worktree effects, including their keep flags
         self._dispatch_pass_lock = threading.Lock()  # one dispatcher may fetch quota between claims
@@ -428,9 +431,19 @@ class AgentHandoffService:
         lanes = JsonMap(self._agent_registry.path.parent / "lanes.json")
         return set(lanes._load().values())
 
+    def _cached_sessions(self) -> dict:
+        with self._sessions_cache_lock:
+            if self._sessions_cache is not None:
+                data, fetched_at = self._sessions_cache
+                if time.monotonic() - fetched_at < SESSIONS_CACHE_SECONDS:
+                    return data
+            data = self._sessions_provider()
+            self._sessions_cache = (data, time.monotonic())
+            return data
+
     def _get_sessions(self, who, _query, _body):
         who.require_user()
-        data = self._sessions_provider()
+        data = self._cached_sessions()
         with self.lock:
             sessions = list_sessions(self.board, data.get("sessions") or [], hide=self._board_started_terminals())
         return {"available": data.get("available", False), "note": data.get("note", ""), "sessions": sessions}
@@ -459,7 +472,10 @@ class AgentHandoffService:
         if row is None:
             raise NotFound(f"no such session: {handle!r}")
         with self._repo_lock, self._operation_board() as board:
-            return create_card_from_session(board, row, body.get("title"), event_id=body.get("event_id"))
+            card = create_card_from_session(board, row, body.get("title"), event_id=body.get("event_id"))
+        with self._sessions_cache_lock:
+            self._sessions_cache = None
+        return card
 
     def _get_task(self, who, _query, _body, task_id):
         who.require_task(task_id)

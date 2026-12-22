@@ -1,4 +1,5 @@
 from pathlib import Path
+from unittest.mock import Mock, patch
 
 from support import TempDirTestCase, make_git_repo
 from test_board_actions import ServiceCase
@@ -82,6 +83,53 @@ class SessionApiTest(ServiceCase):
         super().setUp()
         self.rows = [row("term_1", path=str(self.repo_a)), row("term_2", title="Other", path=str(self.repo_b), agent="codex")]
         self.service._sessions_provider = lambda: {"available": True, "note": "", "sessions": self.rows}
+
+    def test_list_reuses_provider_result_until_four_seconds_have_elapsed(self):
+        provider = Mock(side_effect=[
+            {"available": True, "sessions": self.rows[:1]},
+            {"available": True, "sessions": self.rows[1:]},
+        ])
+        self.service._sessions_provider = provider
+        with patch("agent_handoff.service.time.monotonic", return_value=100.0) as clock:
+            first = self.result("GET", "/api/sessions")
+            clock.return_value = 103.9
+            self.assertEqual(self.result("GET", "/api/sessions"), first)
+            provider.assert_called_once_with()
+
+            clock.return_value = 104.0
+            refreshed = self.result("GET", "/api/sessions")
+            self.assertEqual([s["handle"] for s in refreshed["sessions"]], ["term_2"])
+            self.assertEqual(provider.call_count, 2)
+
+    def test_card_creation_fetches_fresh_sessions_and_invalidates_list_cache(self):
+        provider = Mock(side_effect=[
+            {"available": True, "sessions": self.rows[:1]},
+            {"available": True, "sessions": self.rows[1:]},
+            {"available": True, "sessions": self.rows},
+        ])
+        self.service._sessions_provider = provider
+        with patch("agent_handoff.service.time.monotonic", return_value=100.0):
+            self.result("GET", "/api/sessions")
+            card = self.result("POST", "/api/sessions/card", {"handle": "term_2", "event_id": "e1"})
+            self.assertTrue(card["created"])
+            self.assertEqual(provider.call_count, 2)
+
+            listed = {s["handle"]: s for s in self.result("GET", "/api/sessions")["sessions"]}
+            self.assertEqual(listed["term_2"]["task_id"], card["task_id"])
+            self.assertEqual(provider.call_count, 3)
+
+    def test_list_retries_after_provider_exception(self):
+        provider = Mock(side_effect=[
+            RuntimeError("provider failed"),
+            {"available": True, "sessions": self.rows},
+        ])
+        self.service._sessions_provider = provider
+        with patch("agent_handoff.service.time.monotonic", return_value=100.0):
+            self.assertEqual(self.error_code("GET", "/api/sessions", status=500), "internal_error")
+            recovered = self.result("GET", "/api/sessions")
+            self.assertEqual([s["handle"] for s in recovered["sessions"]], ["term_1", "term_2"])
+            self.assertEqual(self.result("GET", "/api/sessions"), recovered)
+            self.assertEqual(provider.call_count, 2)
 
     def test_the_list_shows_every_session_and_which_have_cards(self):
         got = self.result("GET", "/api/sessions")
