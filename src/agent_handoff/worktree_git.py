@@ -175,6 +175,14 @@ def diff_between(worktree, base_commit, tree, max_bytes=5_000_000) -> bytes:
         return patch.read()
 
 
+def changed_paths(worktree, base_commit, tree) -> list[str]:
+    """Return sorted repo-relative POSIX paths added, modified, or deleted between `base_commit` and `tree`."""
+    base = _resolve(worktree, base_commit, "commit")
+    target = _resolve(worktree, tree, "tree")
+    raw = _git(worktree, "diff-tree", "-r", "--name-only", "-z", "--no-commit-id", "--no-renames", base, target)
+    return sorted(_path_names(raw))
+
+
 def oversize_paths(worktree, base_commit, tree, max_file_bytes: int) -> list[tuple[str, int]]:
     """Return sorted `(path, size)` for blobs new or changed in `tree` vs `base_commit` larger than `max_file_bytes`."""
     base = _resolve(worktree, base_commit, "commit")

@@ -11,7 +11,7 @@ import sys
 from datetime import date, datetime, timezone
 from pathlib import Path
 
-from . import orca_cli
+from . import copy_rules, orca_cli
 from .agent_quota import resolve_quota_command
 from .agents import AgentRegistry, quota_command_of, shared_pool_accounts
 from .errors import InvalidInput, TransportError
@@ -171,6 +171,23 @@ def check_agents(home: Path | str) -> dict:
     return _check("agents", "warn", "; ".join(parts))
 
 
+def check_copy_rules(home: Path | str) -> dict:
+    report = copy_rules.validate_copy_rules(home)
+    if not report["exists"] and report["ok"]:
+        return _check("copy_rules", "ok", f"no {copy_rules.FILE_NAME} yet (0 repos)")
+    if not report["ok"]:
+        details = "; ".join(problem["detail"] for problem in report["problems"])
+        return _check("copy_rules", "fail", details)
+    repos = report["repos"]
+    gen_count = sum(r["generated_count"] for r in repos)
+    cache_count = sum(r["cache_count"] for r in repos)
+    summary = f"{len(repos)} repo(s), {gen_count} generated rule(s), {cache_count} cache(s)"
+    if report["warnings"]:
+        warn_details = "; ".join(warning["detail"] for warning in report["warnings"])
+        return _check("copy_rules", "warn", f"{summary}; {warn_details}")
+    return _check("copy_rules", "ok", summary)
+
+
 def run_doctor(home: Path | str) -> dict:
     """Run all read-only diagnostics without creating or migrating any files."""
     checks = [
@@ -180,5 +197,6 @@ def run_doctor(home: Path | str) -> dict:
         check_database(home),
         check_orca(),
         check_agents(home),
+        check_copy_rules(home),
     ]
     return {"checks": checks}

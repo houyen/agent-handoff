@@ -58,7 +58,7 @@ class DoctorTests(TempDirTestCase):
         payload = json.loads(completed.stdout)
         self.assertTrue(payload["ok"])
         checks = {c["name"]: c for c in payload["result"]["checks"]}
-        self.assertEqual(set(checks), {"python", "git", "data_folder", "database", "orca", "agents"})
+        self.assertEqual(set(checks), {"python", "git", "data_folder", "database", "orca", "agents", "copy_rules"})
         for name, check in checks.items():
             self.assertEqual(check["status"], "ok", f"{name}: {check}")
         self.assertIn(str(SCHEMA_VERSION), checks["database"]["detail"])
@@ -188,7 +188,7 @@ class DoctorTests(TempDirTestCase):
         payload = json.loads(completed.stdout)
         self.assertTrue(payload["ok"])
         checks = {c["name"]: c for c in payload["result"]["checks"]}
-        self.assertEqual(set(checks), {"python", "git", "data_folder", "database", "orca", "agents"})
+        self.assertEqual(set(checks), {"python", "git", "data_folder", "database", "orca", "agents", "copy_rules"})
         self.assertEqual(checks["agents"]["status"], "warn")
         self.assertIn("agy-missing", checks["agents"]["detail"])
         self.assertIn("no-such-quota-cmd", checks["agents"]["detail"])

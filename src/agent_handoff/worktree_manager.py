@@ -21,6 +21,7 @@ from pathlib import Path
 
 from . import adapters
 from . import attempt_worktrees as store
+from . import copy_rules
 from . import intents
 from .board import Board
 from .errors import BoardError, InvalidInput, NotFound, TransportError
@@ -29,7 +30,7 @@ from .store import utc_now
 from typing import Callable, NamedTuple, Protocol, runtime_checkable
 
 from .worktree_git import (
-    branch_commit,
+    branch_commit, changed_paths,
     DiffApplyError, GitError, PatchTooLarge, apply_diffs_and_commit, commit_exists, commit_tree, delete_branch,
     diff_between, diff_snapshot_parent,
     head_commit, oversize_paths, snapshot_tree, tree_without, untracked_summary,
@@ -45,6 +46,8 @@ DEFAULT_MAX_PATCH_BYTES = 5_000_000
 DEFAULT_MAX_FILE_BYTES = 1_000_000
 LEFT_OUT_LIMIT = 50
 LEFT_OUT_NOTE_PREFIX = "left out of the diff"
+OVERSIZE_LEFT_OUT_PREFIX = f"{LEFT_OUT_NOTE_PREFIX} (kept in the working copy):"
+GENERATED_LEFT_OUT_PREFIX = f"{LEFT_OUT_NOTE_PREFIX} (generated):"
 LEFT_OUT_NOTE_NAMES = 5
 
 
@@ -97,11 +100,18 @@ def _left_out_note(oversize: list[tuple[str, int]]) -> str:
     shown = [f"{path} ({size / 1_000_000:.1f} MB)" for path, size in oversize[:LEFT_OUT_NOTE_NAMES]]
     if len(oversize) > LEFT_OUT_NOTE_NAMES:
         shown.append(f"and {len(oversize) - LEFT_OUT_NOTE_NAMES} more")
-    return f"{LEFT_OUT_NOTE_PREFIX} (kept in the working copy): {', '.join(shown)}"
+    return f"{OVERSIZE_LEFT_OUT_PREFIX} {', '.join(shown)}"
+
+
+def _generated_left_out_note(paths: list[str]) -> str:
+    shown = list(paths[:LEFT_OUT_NOTE_NAMES])
+    if len(paths) > LEFT_OUT_NOTE_NAMES:
+        shown.append(f"and {len(paths) - LEFT_OUT_NOTE_NAMES} more")
+    return f"{GENERATED_LEFT_OUT_PREFIX} {', '.join(shown)}"
 
 
 def _has_left_out_note(row: dict) -> bool:
-    return (row.get("note") or "").startswith(LEFT_OUT_NOTE_PREFIX)
+    return (row.get("note") or "").startswith(OVERSIZE_LEFT_OUT_PREFIX)
 
 
 def _is_empty_copy(row: dict | None, view: dict) -> bool:
@@ -500,6 +510,15 @@ class WorktreeManager:
 
     # ---- save ---------------------------------------------------------------------------------
 
+    def _repo_id_for_attempt(self, attempt_id: str, repo_path: str) -> str | None:
+        conn = self._board.store.conn
+        checkout = conn.execute("SELECT repo_id FROM checkouts WHERE path = ?", (repo_path,)).fetchone()
+        if checkout is not None:
+            return checkout["repo_id"]
+        task_id = intents.attempt_view(conn, attempt_id)["task_id"]
+        task = conn.execute("SELECT repo_id FROM tasks WHERE task_id = ?", (task_id,)).fetchone()
+        return task["repo_id"] if task is not None else None
+
     def capture(self, attempt_id: str) -> dict:
         """Save the worktree's state (tree sha) and its patch against the base commit as a `diff` artifact."""
         conn = self._board.store.conn
@@ -512,16 +531,37 @@ class WorktreeManager:
             tree = snapshot_tree(row["path"])
             if row["state"] == "captured" and row["tree_sha"] == tree:
                 return row  # nothing new
-            note: str | None = None
+            capture_tree = tree
+            extra_notes: list[str] = []
             try:
-                patch = diff_between(row["path"], row["base_commit"], tree, self._max_patch_bytes)
+                rules = copy_rules.load_copy_rules(self._board.store.home)
+            except copy_rules.CopyRulesError as error:
+                extra_notes.append(
+                    f"{copy_rules.FILE_NAME} is malformed (captured without filtering): {str(error)[:160]}"
+                )
+            else:
+                repo_id = self._repo_id_for_attempt(attempt_id, row["repo_path"])
+                repo_rules = rules.for_repo(repo_id) if repo_id else None
+                if repo_rules and repo_rules.generated:
+                    generated = [
+                        path for path in changed_paths(row["path"], row["base_commit"], tree)
+                        if repo_rules.matches_generated(path)
+                    ]
+                    if generated:
+                        capture_tree = tree_without(row["path"], row["base_commit"], tree, generated)
+                        extra_notes.append(_generated_left_out_note(generated))
+            oversize_note: str | None = None
+            try:
+                patch = diff_between(row["path"], row["base_commit"], capture_tree, self._max_patch_bytes)
             except PatchTooLarge:
-                oversize = oversize_paths(row["path"], row["base_commit"], tree, self._max_file_bytes)
+                oversize = oversize_paths(row["path"], row["base_commit"], capture_tree, self._max_file_bytes)
                 if not oversize:
                     raise
-                reduced = tree_without(row["path"], row["base_commit"], tree, [path for path, _ in oversize])
+                reduced = tree_without(row["path"], row["base_commit"], capture_tree, [path for path, _ in oversize])
                 patch = diff_between(row["path"], row["base_commit"], reduced, self._max_patch_bytes)
-                note = _left_out_note(oversize)
+                oversize_note = _left_out_note(oversize)
+            note_parts = ([oversize_note] if oversize_note else []) + extra_notes
+            note: str | None = "; ".join(note_parts) if note_parts else None
         except PatchTooLarge:
             return self._attention(attempt_id, f"the changes are larger than {self._max_patch_bytes // 1_000_000} MB")
         except GitError as error:

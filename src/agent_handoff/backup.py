@@ -23,7 +23,7 @@ import subprocess
 import uuid
 from pathlib import Path
 
-from . import repos
+from . import copy_rules, repos
 from .blobs import verify_blob
 from .board import Board
 from .errors import ArtifactMissing, BoardError, ChecksumMismatch
@@ -39,7 +39,8 @@ FATAL_AT_RESTORE = frozenset(
 )
 INCOMPLETE = frozenset(
     {"missing_blob", "checksum_mismatch", "git_object_missing", "repo_identity_conflict", "bundle_invalid",
-     "bundle_failed", "repo_unmapped", "mapping_path_missing", "mapping_not_a_git_repo"}
+     "bundle_failed", "repo_unmapped", "mapping_path_missing", "mapping_not_a_git_repo",
+     "missing_copy_rules", "copy_rules_checksum_mismatch"}
 )
 
 
@@ -151,6 +152,13 @@ def create_backup(board: Board, dest: Path | str, git_bundles: bool = False) -> 
                     warnings.append(_problem("unpushed_commits", repo["repo_id"]))
         repo_entries.append(entry)
 
+    copy_rules_sha256: str | None = None
+    rules_src = board.store.home / copy_rules.FILE_NAME
+    if rules_src.is_file():
+        rules_dest = target / copy_rules.FILE_NAME
+        shutil.copyfile(rules_src, rules_dest)
+        copy_rules_sha256 = _sha256_file(rules_dest)
+
     manifest = {
         "format": FORMAT,
         "created_at": utc_now(),
@@ -164,6 +172,8 @@ def create_backup(board: Board, dest: Path | str, git_bundles: bool = False) -> 
         "limits": ["only each repo's HEAD commit is checked at restore, not every object a card refers to"],
         "not_included": ["credentials", "absolute paths", "terminal handles and session bindings", "capability tokens"],
     }
+    if copy_rules_sha256 is not None:
+        manifest["copy_rules_sha256"] = copy_rules_sha256
     (target / MANIFEST).write_text(json.dumps(manifest, indent=1, sort_keys=True) + "\n", encoding="utf-8")
     return manifest
 
@@ -219,6 +229,14 @@ def verify_backup(src: Path | str) -> dict:
         elif _sha256_file(path) != item["sha256"]:
             problems.append(_problem("checksum_mismatch", item["sha256"]))
 
+    expected_rules_sha = manifest.get("copy_rules_sha256")
+    if expected_rules_sha is not None:
+        rules_file = root / copy_rules.FILE_NAME
+        if not rules_file.is_file():
+            problems.append(_problem("missing_copy_rules", copy_rules.FILE_NAME))
+        elif _sha256_file(rules_file) != expected_rules_sha:
+            problems.append(_problem("copy_rules_checksum_mismatch", copy_rules.FILE_NAME))
+
     for entry in manifest.get("repos", []):
         if entry.get("bundle"):
             bundle = root / entry["bundle"]
@@ -270,7 +288,18 @@ def _restore_into(root: Path, home: Path, manifest: dict, report: dict, mappings
             out = home / "blobs" / item["sha256"][:2] / item["sha256"]
             out.parent.mkdir(parents=True, exist_ok=True)
             shutil.copyfile(source, out)
-    problems = [p for p in report["problems"] if p["code"] in ("missing_blob", "checksum_mismatch", "bundle_invalid", "bundle_failed")]
+    expected_rules_sha = manifest.get("copy_rules_sha256")
+    if expected_rules_sha is not None:
+        rules_src = root / copy_rules.FILE_NAME
+        if rules_src.is_file() and _sha256_file(rules_src) == expected_rules_sha:
+            shutil.copyfile(rules_src, home / copy_rules.FILE_NAME)
+    problems = [
+        p for p in report["problems"]
+        if p["code"] in (
+            "missing_blob", "checksum_mismatch", "bundle_invalid", "bundle_failed",
+            "missing_copy_rules", "copy_rules_checksum_mismatch",
+        )
+    ]
 
     store = Store(home)  # runs any pending migration on the restored copy
     try:

@@ -169,6 +169,17 @@ def build_parser() -> argparse.ArgumentParser:
     remove_worktree.add_argument("--attempt", required=True)
     worktree.add_parser("sweep")
 
+    repo = groups.add_parser("repo", help="per-repo configuration kept on the board side").add_subparsers(
+        dest="repo_group", required=True
+    )
+    copy_rules_cmd = repo.add_parser("copy-rules", help="show or validate copy-rules.json").add_subparsers(
+        dest="action", required=True
+    )
+    show_rules = copy_rules_cmd.add_parser("show", help="print copy-rules.json (all repos or one repo)")
+    show_rules.add_argument("--repo", help="repo id or path inside a repo")
+    check_rules = copy_rules_cmd.add_parser("check", help="validate copy-rules.json and cache ignore rules")
+    check_rules.add_argument("--repo", help="repo id or path inside a repo")
+
     serve = groups.add_parser("serve")
     serve.add_argument("--port", type=int, default=8765, help="0 picks a free port")
     serve.add_argument("--no-dispatch", action="store_true", help="only record intents; never send")
@@ -555,6 +566,33 @@ def _run_board(args: argparse.Namespace) -> dict | bytes:
     raise BoardError(f"unknown command: board {args.board_group}")
 
 
+def _run_repo(args: argparse.Namespace) -> dict:
+    from . import copy_rules
+
+    if args.repo_group == "copy-rules":
+        if args.action == "show":
+            rules = copy_rules.load_copy_rules(args.home)
+            path = str(copy_rules.rules_path(args.home))
+            if args.repo:
+                repo_id, _ = copy_rules.resolve_repo_arg(args.home, args.repo)
+                entry = rules.for_repo(repo_id)
+                return {
+                    "path": path,
+                    "exists": rules.exists,
+                    "version": rules.version,
+                    "repo_id": repo_id,
+                    "rules": entry.to_json() if entry is not None else None,
+                }
+            return {"path": path, "exists": rules.exists, **rules.to_json()}
+        if args.action == "check":
+            if args.repo:
+                repo_id, checkout = copy_rules.resolve_repo_arg(args.home, args.repo)
+                extra = {repo_id: checkout} if checkout is not None else None
+                return copy_rules.validate_copy_rules(args.home, checkouts=extra, repo_id=repo_id)
+            return copy_rules.validate_copy_rules(args.home)
+    raise BoardError(f"unknown command: repo {args.repo_group}")
+
+
 def _run_agent(args: argparse.Namespace) -> dict:
     from datetime import date
 
@@ -848,6 +886,8 @@ def _run_args(args: argparse.Namespace) -> dict | bytes:
         return run_demo(port=args.port)
     if args.group == "agent":
         return _run_agent(args)
+    if args.group == "repo":
+        return _run_repo(args)
     if args.group == "remote":
         from . import remote_client
 
@@ -1027,6 +1067,10 @@ def main(argv: list[str] | None = None) -> int:
         return 0
     if args.group == "doctor":
         ok = not any(c.get("status") == "fail" for c in result["checks"])
+        print(json.dumps({"ok": ok, "result": result}, sort_keys=True))
+        return 0 if ok else 1
+    if args.group == "repo" and args.repo_group == "copy-rules" and args.action == "check":
+        ok = bool(result.get("ok"))
         print(json.dumps({"ok": ok, "result": result}, sort_keys=True))
         return 0 if ok else 1
     if args.group == "board" and args.board_group in ("wait", "quota"):
