@@ -1,6 +1,7 @@
 import unittest
 from datetime import datetime, timezone
 
+import support  # noqa: F401  (first: puts this checkout's src on the import path)
 from agent_handoff.agent_quota import ModelCatalog, parse_usage
 from agent_handoff.model_router import NoModelAvailable, RouterConfig, choose_model
 from test_agent_quota import MODELS, USAGE
@@ -90,6 +91,47 @@ class ChooseModelTest(unittest.TestCase):
     def test_the_reserve_applies_to_the_five_hour_window_too(self):
         low_five = parse_usage(USAGE.replace("0.9899", "0.03"))
         self.assertEqual(pick("verifier", snapshot=low_five).model, "claude-opus-5-5-high")
+
+    def test_missing_catalog_models_with_explicit_tier_explains_account_does_not_offer_them(self):
+        partial = ModelCatalog.parse("other-model-high\tOther Model (High)")
+        with self.assertRaises(NoModelAvailable) as raised:
+            choose_model(CONFIG, role="recorder", tier="strong", snapshot=SNAPSHOT, catalog=partial,
+                         blocked=set(), now=NOW, allow_unknown=False)
+        message = str(raised.exception)
+        self.assertIn("does not offer any strong model", message)
+        self.assertIn("gemini-4-neon-high, claude-opus-5-5-high", message)
+        self.assertIn("check model_tiers for this profile", message)
+
+    def test_missing_catalog_models_with_fallback_explains_account_does_not_offer_them(self):
+        partial = ModelCatalog.parse("other-model-high\tOther Model (High)")
+        with self.assertRaises(NoModelAvailable) as raised:
+            choose_model(CONFIG, role="verifier", tier=None, snapshot=SNAPSHOT, catalog=partial,
+                         blocked=set(), now=NOW, allow_unknown=False)
+        message = str(raised.exception)
+        self.assertIn("does not offer any strong model", message)
+        for model in ("gemini-4-neon-high", "claude-opus-5-5-high", "claude-sonnet-5-5-low",
+                      "gemini-4-hydrogen-low", "gemini-3.8-flash-medium", "gpt-oss-120b-medium"):
+            self.assertIn(model, message)
+        self.assertIn("check model_tiers for this profile", message)
+
+    def test_catalog_with_one_offered_model_out_of_quota_keeps_quota_message(self):
+        one_offered = ModelCatalog.parse("claude-sonnet-5-5-low\tClaude Sonnet 5.5 (Low)")
+        spent = parse_usage(USAGE.replace("0.4828", "0.02"))
+        with self.assertRaises(NoModelAvailable) as fallback_err:
+            choose_model(CONFIG, role="verifier", tier=None, snapshot=spent, catalog=one_offered,
+                         blocked=set(), now=NOW, allow_unknown=False)
+        self.assertEqual(str(fallback_err.exception), "no strong model has quota left (lower tiers are exhausted too)")
+        with self.assertRaises(NoModelAvailable) as explicit_err:
+            choose_model(CONFIG, role="recorder", tier="balanced", snapshot=spent, catalog=one_offered,
+                         blocked=set(), now=NOW, allow_unknown=False)
+        self.assertEqual(str(explicit_err.exception), "no balanced model has quota left")
+
+    def test_unreadable_catalog_keeps_quota_message(self):
+        for unreadable in (ModelCatalog({}), None):
+            with self.assertRaises(NoModelAvailable) as raised:
+                choose_model(CONFIG, role="recorder", tier="strong", snapshot=SNAPSHOT, catalog=unreadable,
+                             blocked=set(), now=NOW, allow_unknown=False)
+            self.assertEqual(str(raised.exception), "no strong model has quota left")
 
 
 if __name__ == "__main__":

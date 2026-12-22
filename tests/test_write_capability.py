@@ -5,7 +5,9 @@ import sqlite3
 import subprocess
 import sys
 from pathlib import Path
+from unittest.mock import patch
 
+import support  # noqa: F401  (first: puts this checkout's src on the import path)
 import test_dispatch_recovery as base
 from test_board_actions import ServiceCase
 
@@ -120,6 +122,18 @@ class WriteCapabilityTest(WriteCase):
         conn = sqlite3.connect(out / "board.sqlite3")
         keys = [r[0] for r in conn.execute("SELECT key FROM settings")]
         self.assertFalse([k for k in keys if "secret" in k or k == "capsecret"])
+
+    def test_issue_capability_redraws_when_token_starts_with_dash(self):
+        with patch("agent_handoff.board.secrets.token_urlsafe", side_effect=["-dash-first", "safe-second"]) as mock_draw:
+            token = self.seed.issue_capability(self.task, "read", label="x")
+        self.assertEqual(token, "safe-second")
+        self.assertEqual(mock_draw.call_count, 2)
+
+    def test_write_capability_rehashes_when_token_starts_with_dash(self):
+        with patch("agent_handoff.board.base64.urlsafe_b64encode", side_effect=[b"-dash-first=", b"safe-second="]) as mock_b64:
+            token = self.seed.write_capability(self.task, self.attempt, "implementer")
+        self.assertEqual(token, "safe-second")
+        self.assertEqual(mock_b64.call_count, 2)
 
 
 class RemoteClientTest(WriteCase):

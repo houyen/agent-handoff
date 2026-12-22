@@ -47,7 +47,7 @@ def _pct(value: float) -> str:
     return f"{round(value * 100)}%"
 
 
-def _try_tier(config: RouterConfig, tier: str, snapshot: QuotaSnapshot | None, catalog: ModelCatalog,
+def _try_tier(config: RouterConfig, tier: str, snapshot: QuotaSnapshot | None, catalog: ModelCatalog | None,
               blocked: set, now: datetime, *, allow_unknown: bool, rejected: dict[str, set[str]] | None) -> tuple | None:
     for rank in config.tiers.get(tier, []):
         scored = []
@@ -56,7 +56,7 @@ def _try_tier(config: RouterConfig, tier: str, snapshot: QuotaSnapshot | None, c
                 if rejected is not None:
                     rejected.setdefault("blocked_models", set()).add(model)
                 continue
-            group = snapshot.group_of(catalog, model) if snapshot is not None else None
+            group = snapshot.group_of(catalog, model) if snapshot is not None and catalog is not None else None
             if group is None:
                 if rejected is not None:
                     rejected.setdefault("unknown_group_models", set()).add(model)
@@ -83,7 +83,7 @@ def _try_tier(config: RouterConfig, tier: str, snapshot: QuotaSnapshot | None, c
 
 
 def choose_model(config: RouterConfig, role: str | None, tier: str | None, snapshot: QuotaSnapshot | None,
-                 catalog: ModelCatalog, blocked: set, now: datetime, *, allow_unknown: bool = True,
+                 catalog: ModelCatalog | None, blocked: set, now: datetime, *, allow_unknown: bool = True,
                  rejected: dict[str, set[str]] | None = None) -> Choice:
     """The model to start. `tier` is the user's explicit choice (never downgraded); None means Auto, which follows
     the role and may step down a tier when the wanted one has nothing available."""
@@ -96,15 +96,27 @@ def choose_model(config: RouterConfig, role: str | None, tier: str | None, snaps
         if wanted is None:
             raise NoModelAvailable("this agent lists no models to choose from")
     order = [wanted] if explicit else [t for t in TIER_ORDER[TIER_ORDER.index(wanted):] if t in config.tiers]
+    reasons = rejected if rejected is not None else {}
     for use_unknown in ((False, True) if allow_unknown else (False,)):
         for step, name in enumerate(order):
-            found = _try_tier(config, name, snapshot, catalog, blocked, now, allow_unknown=use_unknown, rejected=rejected)
+            found = _try_tier(config, name, snapshot, catalog, blocked, now, allow_unknown=use_unknown, rejected=reasons)
             if found:
                 model, group, note, headroom, weekly, five = found
                 if step:
                     note = f"{wanted} tier unavailable, downgraded to {name}: {note}"
                 return Choice(model, name, group, f"{model}: {note}", downgraded=bool(step), headroom=headroom,
                               weekly=weekly, five_hour=five)
+    tried = list(dict.fromkeys(m for t in order for rank in config.tiers.get(t, []) for m in rank))
+    if (
+        catalog
+        and not reasons.get("blocked_models")
+        and not reasons.get("below_reserve_models")
+        and reasons.get("unknown_group_models")
+        and all(catalog.display_name(m) is None for m in tried)
+    ):
+        raise NoModelAvailable(
+            f"this account does not offer any {wanted} model ({', '.join(tried)}); check model_tiers for this profile"
+        )
     raise NoModelAvailable(
         f"no {wanted} model has quota left" + ("" if explicit else " (lower tiers are exhausted too)")
     )

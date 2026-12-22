@@ -35,7 +35,7 @@ ARTIFACT_KINDS = ("plan", "research_note", "data_file", "diff", "verdict", "doc_
 DEFAULT_DISPATCH_INPUT_KINDS = ("plan", "research_note", "data_file")
 ACCEPTANCE_CHECKS = ("machine", "human")
 CHECK_NOTE_PREFIX = "check:"
-CHECK_DEFAULT_SECONDS = 300
+CHECK_DEFAULT_SECONDS = 600  # a full suite on a busy machine took 357 s (22/12)
 CHECK_MAX_SECONDS = 1800
 _log = logging.getLogger("agent_handoff.board")
 
@@ -1308,6 +1308,8 @@ class Board:
         if scope not in ("read", "comment"):
             raise InvalidInput("scope must be 'read' or 'comment'")
         raw = secrets.token_urlsafe(24)
+        while raw.startswith("-"):
+            raw = secrets.token_urlsafe(24)
         expires = (datetime.now(timezone.utc) + timedelta(seconds=ttl_seconds)).isoformat(timespec="seconds")
         with self.store.transaction() as conn:
             self._require_task(task_id)
@@ -1333,6 +1335,9 @@ class Board:
                 secret = row["value"]
             digest = hmac.new(bytes.fromhex(secret), f"write:{task_id}:{attempt_id}".encode(), hashlib.sha256).digest()
             raw = base64.urlsafe_b64encode(digest).decode("ascii").rstrip("=")
+            while raw.startswith("-"):
+                digest = hmac.new(bytes.fromhex(secret), digest, hashlib.sha256).digest()
+                raw = base64.urlsafe_b64encode(digest).decode("ascii").rstrip("=")
             expires = (datetime.now(timezone.utc) + timedelta(seconds=ttl_seconds)).isoformat(timespec="seconds")
             conn.execute(
                 "INSERT INTO capabilities (token_hash, task_id, attempt_id, scope, label, created_at, expires_at)"
