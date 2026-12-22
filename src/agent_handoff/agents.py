@@ -68,7 +68,7 @@ class AgentProfile:
     model_tiers: dict = field(default_factory=dict)
     role_tiers: dict = field(default_factory=dict)
     reserve_weekly: float = 0.10
-    reserve_five_hour: float = 0.10
+    reserve_five_hour: float = 0.25  # P10 calibration 22/12: covers a p90 attempt (about 23 points)
     # Command that reads this account's quota, a single word. Default: `agy`, or the first word of launch_command.
     quota_command: str | None = None
     # Profiles that share a pool are interchangeable accounts of one agent: a send to "pool:<name>" runs on the

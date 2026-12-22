@@ -46,7 +46,7 @@ class CliTest(TempDirTestCase):
     def test_agent_reserve_flags_and_replacement(self):
         add = ("agent", "add", "--name", "reserve-test", "--orca-agent", "codex", "--model", "gpt")
         default = self.ok(*add)
-        self.assertEqual((default["reserve_five_hour"], default["reserve_weekly"]), (.10, .10))
+        self.assertEqual((default["reserve_five_hour"], default["reserve_weekly"]), (.25, .10))
         configured = self.ok(*add, "--replace", "--reserve-five-hour", "20", "--reserve-weekly", "99")
         self.assertEqual((configured["reserve_five_hour"], configured["reserve_weekly"]), (.20, .99))
         replaced = self.ok(*add, "--replace", "--reserve-weekly", "0")

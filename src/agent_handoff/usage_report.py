@@ -259,6 +259,26 @@ def _model_routing(rows: list[dict]) -> dict:
             "quota_limits_without_route": len(limited_attempts - routes_by_attempt.keys())}
 
 
+def _median_p90(values: list[int]) -> dict:
+    if not values:
+        return {"median": None, "p90": None}
+    ordered = sorted(values)
+    return {"median": statistics.median(ordered), "p90": ordered[math.ceil(0.9 * len(ordered)) - 1]}
+
+
+def _user_effort(board: Board, cards: list[dict]) -> dict:
+    """Summarise hand work over the cards in the window that are done now, by the status the views derive."""
+    conn = board.store.conn
+    done = [card for card in cards if views.derive_status(conn, card["task_id"], board)["status"] == "done"]
+    user_ui = [card["user_ui_actions"] for card in done]
+    return {
+        "done_cards": len(done),
+        "user_ui_actions": _median_p90(user_ui),
+        "coordinator_actions": _median_p90([card["coordinator_actions"] for card in done]),
+        "share_without_user_ui_actions": round(user_ui.count(0) / len(done), 3) if done else None,
+    }
+
+
 def usage_report(board: Board, repo_id: str | None = None, since: str | None = None,
                  *, session_observations: dict | None = None) -> dict:
     sql, args = "SELECT * FROM usage_events WHERE 1=1", []
@@ -276,7 +296,8 @@ def usage_report(board: Board, repo_id: str | None = None, since: str | None = N
     posts = [r for r in rows if r["event"] == "action"]
     hand = [r for r in posts if r["actor"] in HAND_ACTORS]
     hand_sequences = {r["seq"] for r in hand}
-    per_card: dict[str, dict] = defaultdict(lambda: {"hand_actions": 0, "first": None, "last": None})
+    per_card: dict[str, dict] = defaultdict(
+        lambda: {"hand_actions": 0, "user_ui_actions": 0, "coordinator_actions": 0, "first": None, "last": None})
     for row in rows:
         task = row["task_id"]
         if not task:
@@ -286,11 +307,17 @@ def usage_report(board: Board, repo_id: str | None = None, since: str | None = N
         card["last"] = row["ts"]
         if row["seq"] in hand_sequences:
             card["hand_actions"] += 1
+            if row["actor"] == "user" and row["surface"] == "ui":
+                card["user_ui_actions"] += 1
+            elif row["actor"] == "coordinator":
+                card["coordinator_actions"] += 1
     cards = []
     for task, card in sorted(per_card.items()):
         span = round((_time(card["last"]) - _time(card["first"])).total_seconds() / 60, 1)
         cards.append({"task_id": task, "hand_actions": card["hand_actions"], "minutes_open": span,
-                      "human_post_requests": card["hand_actions"], "observed_span_minutes": span})
+                      "human_post_requests": card["hand_actions"], "observed_span_minutes": span,
+                      "user_ui_actions": card["user_ui_actions"],
+                      "coordinator_actions": card["coordinator_actions"]})
 
     actions = Counter(r["outcome"] for r in hand if r["outcome"])
     errors = Counter(r["outcome"] for r in rows if r["event"] == "api_error" and r["outcome"])
@@ -335,6 +362,7 @@ def usage_report(board: Board, repo_id: str | None = None, since: str | None = N
         "events": len(rows),
         "model_routing": _model_routing(rows),
         "cards": cards,
+        "user_effort": _user_effort(board, cards),
         "successful_post_requests": len(posts),
         "human_post_requests": len(hand),
         "business_events": dict(sorted(Counter(r["event"] for r in rows if r["event"] in BUSINESS_EVENTS).items())),

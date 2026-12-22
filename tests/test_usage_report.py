@@ -90,6 +90,90 @@ class UsageReportTest(unittest.TestCase):
         self.assertEqual(report["post_requests_missing_repo"], 1)
 
 
+class UserEffortReportTest(unittest.TestCase):
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.repo = Path(self._tmp.name) / "repo"
+        self.repo.mkdir()
+        self.board = Board(Path(self._tmp.name) / "board")
+        self.addCleanup(self.board.close)
+        self.conn = self.board.store.conn
+
+    def card(self, done: str | None) -> str:
+        task_id = self.board.create_task(self.repo, "Card")["task_id"]
+        step_id = self.board.add_step(task_id, "decide", "user")["step_id"]
+        if done == "step":
+            self.board.complete_user_step(task_id, step_id)
+        elif done == "closed":
+            self.board.close_task(task_id, "closed by hand")
+        return task_id
+
+    def add(self, ts, task, actor, surface, event="action", outcome="send"):
+        self.conn.execute(
+            "INSERT INTO usage_events (ts, event, actor, surface, repo_id, task_id, outcome, detail_json)"
+            " VALUES (?, ?, ?, ?, 'r1', ?, ?, '{}')", (ts, event, actor, surface, task, outcome))
+
+    def posts(self, task, actor, surface, count, ts="2026-12-01T10:00:00+00:00"):
+        for _ in range(count):
+            self.add(ts, task, actor, surface)
+
+    def test_cards_split_hand_actions_into_user_ui_and_coordinator(self):
+        task = self.card(done=None)
+        self.posts(task, "user", "ui", 3)
+        self.posts(task, "user", "cli", 1)
+        self.posts(task, "coordinator", "cli", 2)
+        self.posts(task, "agent", "api", 1)
+        self.add("2026-12-01T10:00:00+00:00", task, "user", "ui", event="step_done", outcome=None)
+        card = {c["task_id"]: c for c in usage_report(self.board)["cards"]}[task]
+        self.assertEqual(card["user_ui_actions"], 3)  # a user POST from the CLI and a logged business event do not count
+        self.assertEqual(card["coordinator_actions"], 2)
+        self.assertEqual(card["hand_actions"], 6)  # unchanged: every user or coordinator POST
+        self.assertEqual(card["human_post_requests"], 6)
+        self.assertIn("minutes_open", card)
+        self.assertIn("observed_span_minutes", card)
+
+    def test_user_effort_summarises_only_cards_done_at_report_time(self):
+        by_step = self.card(done="step")
+        closed = self.card(done="closed")
+        third = self.card(done="step")
+        open_card = self.card(done=None)
+        self.posts(by_step, "user", "ui", 3)
+        self.posts(by_step, "coordinator", "cli", 2)
+        self.posts(closed, "coordinator", "api", 1)
+        self.posts(third, "user", "ui", 1)
+        self.posts(third, "coordinator", "cli", 4)
+        self.posts(open_card, "user", "ui", 5)
+        effort = usage_report(self.board)["user_effort"]
+        self.assertEqual(effort, {
+            "done_cards": 3,
+            "user_ui_actions": {"median": 1, "p90": 3},
+            "coordinator_actions": {"median": 2, "p90": 4},
+            "share_without_user_ui_actions": 0.333,
+        })
+
+    def test_user_effort_counts_only_cards_seen_in_the_window(self):
+        old = self.card(done="closed")
+        recent = self.card(done="closed")
+        # Board-made events for both cards carry the current time; move the old card's out of the window.
+        self.conn.execute("UPDATE usage_events SET ts = '2020-01-01T00:00:00+00:00' WHERE task_id = ?", (old,))
+        self.posts(old, "user", "ui", 7, ts="2020-01-01T00:00:00+00:00")
+        self.posts(recent, "user", "ui", 2)
+        effort = usage_report(self.board, since="2026-01-01")["user_effort"]
+        self.assertEqual(effort["done_cards"], 1)
+        self.assertEqual(effort["user_ui_actions"], {"median": 2, "p90": 2})
+        self.assertEqual(effort["share_without_user_ui_actions"], 0.0)
+
+    def test_user_effort_with_no_done_card_has_no_numbers(self):
+        self.posts(self.card(done=None), "user", "ui", 2)
+        self.assertEqual(usage_report(self.board)["user_effort"], {
+            "done_cards": 0,
+            "user_ui_actions": {"median": None, "p90": None},
+            "coordinator_actions": {"median": None, "p90": None},
+            "share_without_user_ui_actions": None,
+        })
+
+
 class StaleSessionsReportTest(unittest.TestCase):
     def setUp(self):
         self._tmp = tempfile.TemporaryDirectory()

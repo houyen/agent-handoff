@@ -80,6 +80,7 @@ class QuotaHoldTest(ServiceCase):
         self.assertEqual(self.run_dispatch(), [])
 
     def test_quota_low_at_the_floor_throttles_until_reset_and_does_not_block_other_profiles(self):
+        self.profile(reserve_five_hour=.1)  # below the 20 % hold floor, so the floor decides
         self.profile("other", hold_for_quota=False)
         first, second = self.queue("codex-main", "other")
         reset = self.now + timedelta(minutes=2)

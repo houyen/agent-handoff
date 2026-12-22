@@ -27,7 +27,7 @@ class RouterConfig:
     tiers: dict  # {tier: [[model id, ...], ...]} each inner list is one rank of equals
     role_tiers: dict = field(default_factory=dict)  # {role: tier}
     reserve_weekly: float = 0.10  # a group with less than this fraction left in either window is not used
-    reserve_five_hour: float = 0.10
+    reserve_five_hour: float = 0.25  # P10 calibration 22/12: covers a p90 attempt (about 23 points)
 
 
 @dataclass(frozen=True)

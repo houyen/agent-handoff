@@ -210,6 +210,16 @@ class AgentRegistryTest(TempDirTestCase):
             AgentRegistry(bad_path).list()
 
 
+class ReserveDefaultsTest(TempDirTestCase):
+    def test_a_new_profile_keeps_a_quarter_of_the_five_hour_window_and_a_tenth_of_the_week(self):
+        # P10 calibration (22/12): a p90 Gemini attempt spends 22.7 points of the 5-hour window, a median Claude-group
+        # attempt 21.4; weekly sends at 7-10 % finished, and 5 % would have run the Claude group out.
+        from agent_handoff.model_router import RouterConfig
+        profile = AgentProfile(name="p", agent_cli="antigravity")
+        self.assertEqual((profile.reserve_weekly, profile.reserve_five_hour), (0.10, 0.25))
+        self.assertEqual((RouterConfig(tiers={}).reserve_weekly, RouterConfig(tiers={}).reserve_five_hour), (0.10, 0.25))
+
+
 class AgentCliTest(TempDirTestCase):
     def run_cli(self, *args: str) -> subprocess.CompletedProcess:
         return subprocess.run(
