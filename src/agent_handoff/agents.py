@@ -31,6 +31,9 @@ _NAME = re.compile(r"^[a-z0-9][a-z0-9_-]{0,39}$")
 ROLES = ("planner", "researcher", "implementer", "verifier", "recorder")
 _MODEL_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.:-]{0,79}$")
 _WORD = re.compile(r"^[A-Za-z0-9_./=:@,+-]+$")
+# launch_args become argv without a shell, so a narrow tool pattern like Bash(git *) fits in one entry. Still no
+# quoting, expansion or operator characters, and no leading/trailing space, in case an entry is ever shown in a shell.
+_LAUNCH_ARG = re.compile(r"^[A-Za-z0-9_./=:@,+()*-](?:[A-Za-z0-9_./=:@,+()* -]{0,198}[A-Za-z0-9_./=:@,+()*-])?$")
 _COMMAND = re.compile(r"^[A-Za-z0-9_./=:@,+-]+( [A-Za-z0-9_./=:@,+-]+){0,7}$")
 
 
@@ -46,7 +49,7 @@ class AgentProfile:
     # launch=terminal: command that starts the agent in a new terminal when none exists yet. Optional: without
     # it the board only reuses a terminal that is already there.
     launch_command: str | None = None
-    # host=subprocess: extra CLI words; each must match _WORD, at most 12. The board never adds permission flags itself.
+    # host=subprocess: extra CLI words; each must match _LAUNCH_ARG, at most 12. The board never adds permission flags itself.
     launch_args: list[str] = field(default_factory=list)
     account: str | None = None  # free-text label of the login behind this profile (never a secret)
     enabled: bool = True
@@ -88,8 +91,9 @@ class AgentProfile:
                 raise InvalidInput("launch_args only applies to a subprocess-host profile")
             if len(self.launch_args) > MAX_LAUNCH_ARGS:
                 raise InvalidInput(f"launch_args may contain at most {MAX_LAUNCH_ARGS} words")
-            if any(not isinstance(arg, str) or not _WORD.match(arg) for arg in self.launch_args):
-                raise InvalidInput("launch_args entries must be plain words, paths, flags or KEY=VALUE")
+            if any(not isinstance(arg, str) or not _LAUNCH_ARG.match(arg) for arg in self.launch_args):
+                raise InvalidInput("launch_args entries must be plain words, paths, flags, KEY=VALUE or a tool pattern "
+                                   "like Bash(git *), without shell characters")
         if not isinstance(self.hold_for_quota, bool):
             raise InvalidInput("hold_for_quota must be a boolean")
         if self.hold_for_quota and self.agent_cli != "codex":

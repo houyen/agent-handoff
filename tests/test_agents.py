@@ -160,7 +160,7 @@ class AgentRegistryTest(TempDirTestCase):
             AgentProfile(name="bad-hold", agent_cli="claude", host="subprocess", model="m1", hold_for_quota=True),
             AgentProfile(name="orca-args", agent_cli="codex", host="orca", model="m1", launch_args=["--foo"]),
             AgentProfile(name="too-many", agent_cli="codex", host="subprocess", model="m1", launch_args=[*twelve, "--extra"]),
-            AgentProfile(name="bad-word-space", agent_cli="codex", host="subprocess", model="m1", launch_args=["--a b"]),
+            AgentProfile(name="bad-word-edge", agent_cli="codex", host="subprocess", model="m1", launch_args=[" --a"]),
             AgentProfile(name="bad-word-semi", agent_cli="codex", host="subprocess", model="m1", launch_args=["foo;rm"]),
             AgentProfile(name="bad-word-empty", agent_cli="codex", host="subprocess", model="m1", launch_args=[""]),
             AgentProfile(name="bad-type", agent_cli="codex", host="subprocess", model="m1", launch_args="--foo"),  # type: ignore[arg-type]
@@ -169,6 +169,19 @@ class AgentRegistryTest(TempDirTestCase):
             with self.subTest(name=profile.name):
                 with self.assertRaises(InvalidInput):
                     self.registry.add(profile)
+
+    def test_launch_args_allow_narrow_tool_permissions_but_no_shell_characters(self):
+        # launch_args become argv directly (no shell), so a narrow permission pattern must fit in one word.
+        good = ["--allowedTools=Bash(git *)", "--allowedTools", "Bash(git diff:*),Read", "--model=x"]
+        self.registry.add(AgentProfile(name="narrow", agent_cli="claude", host="subprocess", model="m1",
+                                       launch_args=good))
+        self.assertEqual(AgentRegistry(self.path).get("narrow").launch_args, good)
+        for index, arg in enumerate(["a|b", "a&b", "$(x)", "`x`", "a'b", 'a"b', "a<b", "a>b", "a\\b",
+                                     "a\nb", "a\tb", "trailing ", "x" * 201, "a!b", "~/x", "a#b"]):
+            with self.subTest(arg=arg):
+                with self.assertRaises(InvalidInput):
+                    self.registry.add(AgentProfile(name=f"shell-{index}", agent_cli="claude", host="subprocess",
+                                                   model="m1", launch_args=[arg]))
 
     def test_pool_cannot_mix_hosts_on_add_or_load(self):
         self.registry.add(AgentProfile(name="orca-a", agent_cli="codex", host="orca", model="m1", pool="shared"))
