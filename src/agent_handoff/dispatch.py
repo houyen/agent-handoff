@@ -680,9 +680,10 @@ class Dispatcher:
             cause = self.board.session_hold(view["attempt_id"])
             # The card is done here, so "unfinished card" is left from before session cleanup looked again.
             return f"session still open ({cause})" if cause and cause != "unfinished card" else "session still open"
+        empty = self.worktrees is not None and self.worktrees.is_empty_copy(view)
         # F12: the coordinator and the verifier still read and test in the copy after its own step is done, so it
-        # stays until the card is done or this attempt's result was accepted.
-        if not view["result_accepted"] and not self._card_done(view):
+        # stays until the card is done or this attempt's result was accepted. An empty copy has no changes to read.
+        if not view["result_accepted"] and not self._card_done(view) and not empty:
             return "unfinished card"
         if view["result_accepted"] and session and hasattr(transport, "release"):
             return None if mark == "released" else "session still open"

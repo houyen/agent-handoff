@@ -104,6 +104,16 @@ def _has_left_out_note(row: dict) -> bool:
     return (row.get("note") or "").startswith(LEFT_OUT_NOTE_PREFIX)
 
 
+def _is_empty_copy(row: dict | None, view: dict) -> bool:
+    return (
+        row is not None
+        and row["state"] == "captured"
+        and row["diff_artifact_id"] is None
+        and not _has_left_out_note(row)
+        and view["state"] == "succeeded"
+    )
+
+
 def _save_captured(txn, attempt_id: str, tree: str, artifact_id: str | None, note: str | None) -> dict:
     row = store.mark_captured(txn, attempt_id, tree, artifact_id)
     if row["note"] != note:
@@ -716,6 +726,10 @@ class WorktreeManager:
                     on_hold(view, f"removal failed ({getattr(error, 'code', 'git_error')})")
         return removed
 
+    def is_empty_copy(self, view: dict) -> bool:
+        """True when the attempt succeeded and its saved copy has no changes to keep."""
+        return _is_empty_copy(store.get(self._board.store.conn, view["attempt_id"]), view)
+
     def _sweep_hold(self, row: dict, view: dict, untouched: bool) -> str | None:
         """Why the board's own records keep this working copy, or None when they let it go."""
         from . import views  # local: views imports the board
@@ -726,6 +740,8 @@ class WorktreeManager:
             return "files too large to save"
         if self._board.keep_open_requested(view["attempt_id"]):
             return "user keep-open"
+        if _is_empty_copy(row, view):
+            return None
         conn = self._board.store.conn
         if view["result_accepted"] or views.derive_status(conn, view["task_id"], self._board)["status"] == "done":
             return None
