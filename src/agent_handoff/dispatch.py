@@ -30,7 +30,8 @@ from .session_cleanup import OPEN_MARKS, SessionCleanup
 from .store import utc_now
 from .worktree_manager import WorktreeManager, parse_isolated
 from .lifecycle import Action, Opener, SessionFacts, decide
-from .orca_worker_transport import NO_LONGER_WANTED
+from .agents import quota_command_of
+from .orca_worker_transport import NO_LONGER_WANTED, QUOTA_BUSY
 from .transport import AGENT_KINDS, AmbiguousSend, Presence, Receipt, ReconcileResult, SessionTransport, Tri
 
 PromptBuilder = Callable[[dict], str]
@@ -238,6 +239,10 @@ class Dispatcher:
                 return None
 
             hints["still_wanted"] = still_wanted
+            # Attempts already running spend from the same reading this send will see: name them, with what one
+            # attempt is expected to spend, so the transport counts them before starting another (F24).
+            hints["in_flight"] = self._in_flight(attempt_id)
+            hints["spend_estimates"] = self.board.spend_estimates()
         send_started = time.monotonic()
         transport_timings = {}
         routing_events = []
@@ -267,6 +272,11 @@ class Dispatcher:
         except TransportError as error:
             if error.code == NO_LONGER_WANTED:
                 return self._not_wanted(attempt_id, refused.get("check"), error)
+            if error.code == QUOTA_BUSY:
+                return self.board.wait_for_quota(
+                    attempt_id, {"code": error.code, "reason": error.message, "delivered": "no"},
+                    list((hints or {}).get("quota_busy_on") or []),
+                )
             return self._fail(attempt_id, error.code, error.message)
 
         to_state = _state_for(receipt)
@@ -276,6 +286,24 @@ class Dispatcher:
         if to_state == "failed":
             evidence["delivered"] = "no"
         return self.board.transition_attempt(attempt_id, to_state, evidence, expected_state="claimed")
+
+    def _in_flight(self, attempt_id: str) -> list[dict]:
+        """One entry per other attempt in flight on a quota group: its account (the profile's quota command, which
+        profiles of one account share), its group and its id. Attempts without a group are left out."""
+        entries = []
+        accounts: dict[str, str | None] = {}
+        for other, choice in self.board.in_flight_choices(exclude=attempt_id):
+            group, name = choice.get("group"), choice.get("profile")
+            if not group or not name:
+                continue
+            if name not in accounts:
+                try:
+                    accounts[name] = quota_command_of(self.board.agent_registry.get(name))
+                except BoardError:
+                    accounts[name] = None  # the profile was removed meanwhile
+            if accounts[name]:
+                entries.append({"account": accounts[name], "group": group, "attempt_id": other})
+        return entries
 
     def _attempt_diff_paths(self, attempt_id: str) -> tuple[list[Path], str | None]:
         """Verified pinned diffs in input order and their shared captured base, if any."""
@@ -364,6 +392,9 @@ class Dispatcher:
                     moved.append(self.board.transition_attempt(view["attempt_id"], "running", evidence))
             except InvalidTransition:
                 continue  # the agent reported through the CLI first; its record stands
+        # An attempt waiting for room on a quota group tries again on the next dispatch pass, at the latest now,
+        # even when none of the attempts it waited on has ended (their spend may have been less than expected).
+        self.board.release_quota_waits()
         return moved
 
     def watch_stalls(self) -> list[dict]:

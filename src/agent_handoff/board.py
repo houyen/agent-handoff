@@ -13,6 +13,7 @@ from pathlib import Path
 
 from . import apply_diff, attempt_worktrees, intents, repos, views
 from .agents import AgentRegistry
+from .model_router import estimate_spend
 from .roles import RoleBriefs
 from .attempts import ACTIVE_STATES, InvalidTransition
 from .blobs import list_blob_hashes, store_blob, verify_blob
@@ -1930,6 +1931,32 @@ class Board:
             )
             self._touch_task(attempt["task_id"])
         return intents.check_info(self.store.conn, attempt_id, attempt["step_id"], attempt["state"])[index]
+
+    def in_flight_choices(self, exclude: str | None = None) -> list[tuple[str, dict]]:
+        """(attempt id, model choice) of the claimed, accepted and running attempts whose model the board chose."""
+        return intents.in_flight_choices(self.store.conn, exclude)
+
+    def spend_estimates(self) -> dict[str, dict[str, float]]:
+        """What one attempt spends of each quota group's windows, from finished attempts' readings before and after."""
+        return estimate_spend(intents.spend_samples(self.store.conn))
+
+    def wait_for_quota(self, attempt_id: str, evidence: dict, waiting_on: list[str]) -> dict:
+        """Put a claimed attempt that sent nothing back in the queue until attempts it waits on end (F24)."""
+        with self.store.transaction() as conn:
+            row = conn.execute("SELECT state FROM attempts WHERE attempt_id = ?", (attempt_id,)).fetchone()
+            if row is None:
+                raise NotFound(f"attempt {attempt_id} not found")
+            if row["state"] != "claimed":
+                return intents.attempt_view(conn, attempt_id)  # a concurrent outcome is authoritative
+            intents.wait_for_quota(conn, attempt_id, evidence, waiting_on)
+            view = intents.attempt_view(conn, attempt_id)
+        self._usage("attempt_state", view["task_id"], step_id=view["step_id"], attempt_id=attempt_id,
+                    outcome="queued", detail={"reason": intents.QUOTA_BUSY})
+        return view
+
+    def release_quota_waits(self) -> int:
+        with self.store.transaction() as conn:
+            return intents.release_quota_waits(conn)
 
     def quota_mark(self, attempt_id: str) -> dict | None:
         """What the account had left right after this attempt ended ({"unreadable": True} if it could not be read)."""

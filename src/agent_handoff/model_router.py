@@ -8,6 +8,7 @@ sits in which tier is data in the agent profile, not code.
 
 from __future__ import annotations
 
+import statistics
 from dataclasses import dataclass, field
 from datetime import datetime
 
@@ -18,8 +19,57 @@ TIER_ORDER = ("strong", "balanced", "fast")
 DEFAULT_TIER = "balanced"
 
 
+# What one attempt is expected to spend of its group's windows when the board has too few finished attempts to tell.
+DEFAULT_SPEND = {"weekly": 0.03, "five_hour": 0.10}
+SPEND_SAMPLES = 50  # the newest finished attempts of a group that the estimate reads
+SPEND_MIN_SAMPLES = 5  # fewer than this and the default stands
+SPEND_OUTLIER = 0.9  # a larger drop is a misread window (AT-331), not one attempt's work
+
+
 class NoModelAvailable(BoardError):
     code = "no_model_available"
+
+
+class QuotaBusy(NoModelAvailable):
+    """Every model short of room is short only because of attempts still running on its group: wait, do not fail."""
+
+    code = "quota_busy"
+
+
+@dataclass(frozen=True)
+class GroupLoad:
+    """Attempts still running on one quota group of this account, and what each is expected to spend."""
+
+    count: int
+    weekly: float
+    five_hour: float
+
+
+def estimate_spend(samples) -> dict[str, dict[str, float]]:
+    """{group: {"weekly": f, "five_hour": f}}: the median drop per attempt over the group's newest finished attempts.
+
+    `samples` is oldest first: (group, reading before, reading after). Only the newest SPEND_SAMPLES of a group are
+    read. A negative drop (the window reset in between) and a drop above SPEND_OUTLIER are ignored. A window with
+    fewer than SPEND_MIN_SAMPLES usable drops keeps its default."""
+    by_group: dict[str, list[tuple[dict, dict]]] = {}
+    for group, before, after in samples:
+        if group and isinstance(before, dict) and isinstance(after, dict):
+            by_group.setdefault(group, []).append((before, after))
+    estimates = {}
+    for group, pairs in by_group.items():
+        estimate = dict(DEFAULT_SPEND)
+        for window in DEFAULT_SPEND:
+            drops = [before[window] - after[window] for before, after in pairs[-SPEND_SAMPLES:]
+                     if _number(before.get(window)) and _number(after.get(window))]
+            drops = [drop for drop in drops if 0 <= drop <= SPEND_OUTLIER]
+            if len(drops) >= SPEND_MIN_SAMPLES:
+                estimate[window] = statistics.median(drops)
+        estimates[group] = estimate
+    return estimates
+
+
+def _number(value) -> bool:
+    return isinstance(value, (int, float)) and not isinstance(value, bool)
 
 
 @dataclass(frozen=True)
@@ -48,7 +98,8 @@ def _pct(value: float) -> str:
 
 
 def _try_tier(config: RouterConfig, tier: str, snapshot: QuotaSnapshot | None, catalog: ModelCatalog | None,
-              blocked: set, now: datetime, *, allow_unknown: bool, rejected: dict[str, set[str]] | None) -> tuple | None:
+              blocked: set, now: datetime, *, allow_unknown: bool, rejected: dict[str, set[str]] | None,
+              load: dict[str, GroupLoad] | None = None) -> tuple | None:
     for rank in config.tiers.get(tier, []):
         scored = []
         for index, model in enumerate(rank):
@@ -73,8 +124,20 @@ def _try_tier(config: RouterConfig, tier: str, snapshot: QuotaSnapshot | None, c
                 if rejected is not None:
                     rejected.setdefault("below_reserve_models", set()).add(model)
                 continue
-            headroom = min(weekly, five)
-            note = f"{group.name} has {_pct(headroom)} left (week {_pct(weekly)}, 5h {_pct(five)})"
+            raw = min(weekly, five)
+            note = f"{group.name} has {_pct(raw)} left (week {_pct(weekly)}, 5h {_pct(five)})"
+            running = (load or {}).get(group.name)
+            headroom = raw
+            if running is not None and running.count > 0:
+                # Attempts still running here will spend from the same reading: count them before starting another.
+                weekly_after = weekly - running.count * running.weekly
+                five_after = five - running.count * running.five_hour
+                if weekly_after < config.reserve_weekly or five_after < config.reserve_five_hour:
+                    if rejected is not None:
+                        rejected.setdefault("in_flight_models", set()).add(model)
+                    continue
+                headroom = min(weekly_after, five_after)
+                note = f"{note}; {running.count} running here, {_pct(headroom)} left after them"
             scored.append((headroom, -index, model, group.name, note, headroom, weekly, five))
         if scored:
             best = max(scored)
@@ -84,9 +147,12 @@ def _try_tier(config: RouterConfig, tier: str, snapshot: QuotaSnapshot | None, c
 
 def choose_model(config: RouterConfig, role: str | None, tier: str | None, snapshot: QuotaSnapshot | None,
                  catalog: ModelCatalog | None, blocked: set, now: datetime, *, allow_unknown: bool = True,
-                 rejected: dict[str, set[str]] | None = None) -> Choice:
+                 rejected: dict[str, set[str]] | None = None, load: dict[str, GroupLoad] | None = None) -> Choice:
     """The model to start. `tier` is the user's explicit choice (never downgraded); None means Auto, which follows
-    the role and may step down a tier when the wanted one has nothing available."""
+    the role and may step down a tier when the wanted one has nothing available.
+
+    `load` names, per quota group, the attempts still running on this account: their expected spend is taken off the
+    reading first. When nothing is left and some model was refused only because of them, QuotaBusy says to wait."""
     explicit = tier is not None
     wanted = tier or config.role_tiers.get(role or "", DEFAULT_TIER)
     if wanted not in config.tiers:
@@ -99,13 +165,16 @@ def choose_model(config: RouterConfig, role: str | None, tier: str | None, snaps
     reasons = rejected if rejected is not None else {}
     for use_unknown in ((False, True) if allow_unknown else (False,)):
         for step, name in enumerate(order):
-            found = _try_tier(config, name, snapshot, catalog, blocked, now, allow_unknown=use_unknown, rejected=reasons)
+            found = _try_tier(config, name, snapshot, catalog, blocked, now, allow_unknown=use_unknown, rejected=reasons,
+                              load=load)
             if found:
                 model, group, note, headroom, weekly, five = found
                 if step:
                     note = f"{wanted} tier unavailable, downgraded to {name}: {note}"
                 return Choice(model, name, group, f"{model}: {note}", downgraded=bool(step), headroom=headroom,
                               weekly=weekly, five_hour=five)
+    if reasons.get("in_flight_models"):
+        raise QuotaBusy(f"every {wanted} model with room is waiting on attempts still running on its quota group")
     tried = list(dict.fromkeys(m for t in order for rank in config.tiers.get(t, []) for m in rank))
     if (
         catalog

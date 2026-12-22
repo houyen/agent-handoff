@@ -238,7 +238,8 @@ def _model_routing(rows: list[dict]) -> dict:
         elif row["event"] == "model_route_account":
             account_outcomes[row["outcome"]] += 1
             detail = json.loads(row["detail_json"])
-            for reason in ("blocked_models", "unknown_group_models", "below_reserve_models", "paused_quota_groups"):
+            for reason in ("blocked_models", "unknown_group_models", "below_reserve_models", "in_flight_models",
+                           "paused_quota_groups"):
                 rejections[reason] += detail.get(reason, 0)
         elif row["event"] == "model_quota_limit" and row["attempt_id"]:
             limited_attempts.add(row["attempt_id"])
@@ -256,6 +257,7 @@ def _model_routing(rows: list[dict]) -> dict:
     return {"decisions": dict(sorted(decisions.items())), "account_outcomes": dict(sorted(account_outcomes.items())),
             "candidate_rejections": dict(sorted(rejections.items())), "selected_models": models,
             "attempts_hitting_quota": len(limited_attempts),
+            "quota_busy_waits": decisions.get("quota_busy", 0),  # sends put back to wait for attempts still running
             "quota_limits_without_route": len(limited_attempts - routes_by_attempt.keys())}
 
 

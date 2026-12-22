@@ -28,7 +28,7 @@ from datetime import datetime, timezone
 
 from .agent_quota import ModelCatalog, QuotaReader, window_left
 from .agents import AgentProfile, AgentRegistry, is_pool_ref, pick_listed_model, quota_command_of, reset_time
-from .model_router import NoModelAvailable, RouterConfig, choose_model
+from .model_router import DEFAULT_SPEND, GroupLoad, NoModelAvailable, QuotaBusy, RouterConfig, choose_model
 from .errors import BoardError, TransportError
 from .orca_cli import OrcaCli
 from .stop_cause import classify_stop, format_tail
@@ -84,6 +84,31 @@ RUN_INDEX_LIMIT = 5000  # newest Runs remembered by request; the host keeps all 
 
 # TransportError code: the board no longer wants this attempt sent (see `require_still_wanted`). Nothing was sent.
 NO_LONGER_WANTED = "no_longer_wanted"
+# TransportError code: a model has room on the reading, but not after the attempts still running on its group.
+# Nothing was sent; the dispatcher puts the attempt back to wait. The ids it waits on are in hints["quota_busy_on"].
+QUOTA_BUSY = "quota_busy"
+
+
+def _group_load(command: str | None, hints: dict | None) -> dict[str, GroupLoad]:
+    """Per quota group, the attempts the dispatcher says are still running on this account, with their expected
+    spend (`hints["in_flight"]`, `hints["spend_estimates"]`). Empty for an account that has no quota command."""
+    if not command or not hints:
+        return {}
+    counts: dict[str, int] = {}
+    for entry in hints.get("in_flight") or ():
+        if entry.get("account") == command and entry.get("group"):
+            counts[entry["group"]] = counts.get(entry["group"], 0) + 1
+    estimates = hints.get("spend_estimates") or {}
+    load = {}
+    for group, count in counts.items():
+        spend = {**DEFAULT_SPEND, **(estimates.get(group) or {})}
+        load[group] = GroupLoad(count, float(spend["weekly"]), float(spend["five_hour"]))
+    return load
+
+
+def _in_flight_ids(command: str | None, hints: dict | None) -> list[str]:
+    return [entry["attempt_id"] for entry in (hints or {}).get("in_flight") or ()
+            if command and entry.get("account") == command and entry.get("attempt_id")]
 
 
 def require_still_wanted(hints: dict | None) -> None:
@@ -163,9 +188,14 @@ class ProfileRoutingMixin:
             if timings is not None:
                 timings["model_routing"] = int((time.monotonic() - routing_started) * 1000)
 
-    def _route(self, profile: AgentProfile, active: dict, role: str | None, tier: str, *, fresh: bool = False, routing_events=None):
-        """Choose from the account's quota groups and skip groups paused by the runtime."""
+    def _route(self, profile: AgentProfile, active: dict, role: str | None, tier: str, *, fresh: bool = False,
+               routing_events=None, hints: dict | None = None):
+        """Choose from the account's quota groups and skip groups paused by the runtime.
+
+        Attempts still running on this account (`hints["in_flight"]`) count against the reading of their group. When
+        only they stand in the way, raise QUOTA_BUSY and add their ids to `hints["quota_busy_on"]`."""
         command = quota_command_of(profile)
+        load = _group_load(command, hints)
         if command:
             if fresh:
                 snapshot, quota_stale = self._quota.read_for_send(command)
@@ -197,11 +227,16 @@ class ProfileRoutingMixin:
         try:
             choice = choose_model(config, role=role, tier=None if tier == "auto" else tier, snapshot=snapshot,
                                   catalog=catalog, blocked=blocked, now=self._clock(), allow_unknown=command is None,
-                                  rejected=rejected)
+                                  rejected=rejected, load=load)
             if quota_stale:
                 choice = replace(choice, quota_stale=True)
             outcome = "eligible"
             return choice
+        except QuotaBusy as error:
+            outcome = error.code
+            if hints is not None:
+                hints.setdefault("quota_busy_on", []).extend(_in_flight_ids(command, hints))
+            raise TransportError(str(error), code=QUOTA_BUSY) from error
         except NoModelAvailable as error:
             outcome = error.code
             raise TransportError(str(error), code="no_model_available") from error
@@ -209,6 +244,8 @@ class ProfileRoutingMixin:
             if routing_events is not None:
                 detail = {"provider": profile.agent_cli, "quota_read": snapshot is not None,
                           "paused_quota_groups": len(paused_groups)}
+                if hints is not None and "in_flight" in hints:
+                    detail["in_flight"] = len(_in_flight_ids(command, hints))
                 if quota_stale:
                     detail["quota_stale"] = True
                 detail.update({reason: len(models) for reason, models in rejected.items()})
@@ -252,7 +289,7 @@ class ProfileRoutingMixin:
             return pick_listed_model(profile, active)
         options = hints or {}
         choice = self._route(profile, active, options.get("role"), options.get("tier") or "auto", fresh=fresh,
-                             routing_events=options.get("routing_events"))
+                             routing_events=options.get("routing_events"), hints=hints)
         if hints is not None:
             hints["choice"] = self._choice_record(profile, choice)
         return choice.model
@@ -277,7 +314,7 @@ class ProfileRoutingMixin:
 
         def route(profile, active, events):
             try:
-                return self._route(profile, active, role, tier, fresh=fresh, routing_events=events), None
+                return self._route(profile, active, role, tier, fresh=fresh, routing_events=events, hints=hints), None
             except TransportError as error:
                 return None, error.code
 
@@ -312,6 +349,9 @@ class ProfileRoutingMixin:
             if error_codes and all(code == "quota_unreadable" for code in error_codes):
                 raise TransportError(f"quota could not be read for any account in pool {pool!r}",
                                      code="quota_unreadable")
+            if QUOTA_BUSY in error_codes:
+                raise TransportError(f"every account in pool {pool!r} with room is waiting on attempts still running",
+                                     code=QUOTA_BUSY)
             raise TransportError(f"no account in pool {pool!r} has a model available for this task",
                                  code="no_model_available")
         best = max(ranked, key=lambda r: r[:5])

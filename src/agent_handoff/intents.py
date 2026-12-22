@@ -8,7 +8,7 @@ from __future__ import annotations
 import hashlib
 import json
 import sqlite3
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from . import attempt_worktrees
@@ -370,6 +370,7 @@ def transition(conn: sqlite3.Connection, attempt_id: str, to_state: str, evidenc
         raise InvalidTransition(f"attempt {attempt_id} changed concurrently")
     if current == "queued":
         _delete_setting(conn, f"held:{attempt_id}")
+        _delete_setting(conn, f"quota_busy:{attempt_id}")
     _log(conn, attempt_id, current, to_state, evidence)
 
 
@@ -465,6 +466,105 @@ def _queue_hold(conn: sqlite3.Connection, profile: AgentProfile, now: datetime) 
     return None
 
 
+# An attempt put back because attempts still running on its quota group would leave too little room (F24). It is
+# not claimed again until one of the attempts it waits on ends, or a collect pass releases every such wait.
+QUOTA_BUSY = "quota_busy"
+IN_FLIGHT_STATES = ("claimed", "accepted", "running")
+
+
+def wait_for_quota(conn: sqlite3.Connection, attempt_id: str, evidence: dict, waiting_on: list[str]) -> None:
+    """Put a claimed attempt that sent nothing back in the queue, held until room may have come back."""
+    transition(conn, attempt_id, "queued", evidence)
+    _save_setting(conn, f"quota_busy:{attempt_id}", json.dumps({"waiting_on": sorted(set(waiting_on))}))
+    _save_setting(conn, f"held:{attempt_id}", json.dumps(Hold(QUOTA_BUSY).view()))
+
+
+def _quota_busy(conn: sqlite3.Connection, attempt_id: str) -> bool:
+    """True while every attempt this one waits on still runs. The wait ends (and is forgotten) when one of them ends."""
+    saved = _setting(conn, f"quota_busy:{attempt_id}")
+    if saved is None:
+        return False
+    try:
+        waiting_on = sorted(set(json.loads(saved).get("waiting_on") or []))
+    except (ValueError, AttributeError, TypeError):
+        waiting_on = []
+    if not waiting_on:
+        return True  # nothing named to wait on: the next collect pass releases it
+    marks = ", ".join("?" for _ in waiting_on)
+    running = conn.execute(
+        f"SELECT COUNT(*) FROM attempts WHERE attempt_id IN ({marks})"
+        " AND state IN ('claimed', 'accepted', 'running', 'unknown_sent')",
+        waiting_on,
+    ).fetchone()[0]
+    if running == len(waiting_on):
+        return True
+    _delete_setting(conn, f"quota_busy:{attempt_id}")
+    return False
+
+
+QUOTA_BUSY_RETRY_SECONDS = 120  # a wait no attempt has ended yet is retried this long after it began, not each pass
+
+
+def release_quota_waits(conn: sqlite3.Connection, now: datetime | None = None) -> int:
+    """Let attempts that have waited at least QUOTA_BUSY_RETRY_SECONDS try again, even if what they wait on still
+    runs (its spend may have been less than expected). Retrying on every 15 s collect pass would re-read the quota
+    and log two events each time."""
+    prefix = "quota_busy:"
+    cutoff = ((now or datetime.now(timezone.utc)) - timedelta(seconds=QUOTA_BUSY_RETRY_SECONDS)).isoformat(
+        timespec="seconds")
+    return conn.execute(
+        "DELETE FROM settings WHERE substr(key, 1, ?) = ? AND updated_at <= ?", (len(prefix), prefix, cutoff)
+    ).rowcount
+
+
+def in_flight_choices(conn: sqlite3.Connection, exclude: str | None = None) -> list[tuple[str, dict]]:
+    """(attempt id, model choice) of every attempt in flight whose model the board chose, oldest first."""
+    rows = conn.execute(
+        "SELECT a.attempt_id, json_extract(e.evidence_json, '$.model_choice') AS choice"
+        " FROM attempts a JOIN attempt_events e ON e.attempt_id = a.attempt_id"
+        f" WHERE a.state IN ({', '.join('?' for _ in IN_FLIGHT_STATES)})"
+        " AND json_extract(e.evidence_json, '$.model_choice') IS NOT NULL ORDER BY a.seq, e.seq",
+        IN_FLIGHT_STATES,
+    ).fetchall()
+    found: dict[str, dict] = {}
+    for row in rows:
+        if row["attempt_id"] == exclude or row["attempt_id"] in found:
+            continue  # the first recorded choice is the attempt's choice, as in the attempt view
+        try:
+            choice = json.loads(row["choice"])
+        except (TypeError, ValueError):
+            continue
+        if isinstance(choice, dict):
+            found[row["attempt_id"]] = choice
+    return list(found.items())
+
+
+def spend_samples(conn: sqlite3.Connection) -> list[tuple[str, dict, dict]]:
+    """(group, reading before, reading after) of finished attempts that have both readings, oldest first."""
+    rows = conn.execute(
+        "SELECT a.attempt_id, json_extract(e.evidence_json, '$.model_choice') AS choice, s.value AS after"
+        " FROM attempts a JOIN attempt_events e ON e.attempt_id = a.attempt_id"
+        " JOIN settings s ON s.key = 'quota:' || a.attempt_id"
+        " WHERE a.state IN ('succeeded', 'failed', 'cancelled')"
+        " AND json_extract(e.evidence_json, '$.model_choice.quota_before') IS NOT NULL ORDER BY a.seq, e.seq"
+    ).fetchall()
+    samples, seen = [], set()
+    for row in rows:
+        if row["attempt_id"] in seen:
+            continue
+        seen.add(row["attempt_id"])
+        try:
+            choice, after = json.loads(row["choice"]), json.loads(row["after"])
+        except (TypeError, ValueError):
+            continue
+        if not isinstance(choice, dict) or not isinstance(after, dict) or after.get("unreadable"):
+            continue
+        if after.get("group") is not None and after.get("group") != choice.get("group"):
+            continue  # the reading after is of another group: the two cannot be compared
+        samples.append((choice.get("group"), choice.get("quota_before"), after))
+    return samples
+
+
 def _queued_attempts(conn: sqlite3.Connection):
     return conn.execute(
         "SELECT a.attempt_id, json_extract(i.input_json, '$.target.adapter') AS adapter,"
@@ -549,6 +649,9 @@ def claim_next(
     decisions: dict[str, Hold | None] = {}
     for row in _queued_attempts(conn):
         attempt_id = row["attempt_id"]
+        if _quota_busy(conn, attempt_id):
+            _save_setting(conn, f"held:{attempt_id}", json.dumps(Hold(QUOTA_BUSY).view()))
+            continue
         held = None
         if has_capability(row["adapter"], "profiles"):
             name = row["session_ref"].partition("@")[0]
