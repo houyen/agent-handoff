@@ -34,7 +34,7 @@ from typing import Callable
 from .agent_quota import QuotaReader, resolve_quota_command
 from .agents import AgentProfile, AgentRegistry, SUBPROCESS_CLIS, is_pool_ref, pick_listed_model, quota_command_of
 from .errors import TransportError
-from .orca_worker_transport import KIND_BY_AGENT_CLI, ProfileRoutingMixin, split_ref
+from .orca_worker_transport import KIND_BY_AGENT_CLI, ProfileRoutingMixin, require_still_wanted, split_ref
 from .stop_cause import classify_stop, format_tail
 from .subprocess_runner import is_same_process_alive, pid_start_time, read_record, write_record_atomic
 from .transport import (
@@ -443,6 +443,7 @@ class SubprocessTransport(ProfileRoutingMixin):
         cwd = self._resolve_cwd(worktree)
         argv = self._build_argv(exe, profile, model, cwd=cwd)
         log_path = self._log_path(request_key)
+        require_still_wanted(hints)  # routing may have read quota for a long time; no record, no process yet
 
         initial_record = {
             "request_key": request_key,

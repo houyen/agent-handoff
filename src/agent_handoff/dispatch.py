@@ -30,6 +30,7 @@ from .session_cleanup import OPEN_MARKS, SessionCleanup
 from .store import utc_now
 from .worktree_manager import WorktreeManager, parse_isolated
 from .lifecycle import Action, Opener, SessionFacts, decide
+from .orca_worker_transport import NO_LONGER_WANTED
 from .transport import AGENT_KINDS, AmbiguousSend, Presence, Receipt, ReconcileResult, SessionTransport, Tri
 
 PromptBuilder = Callable[[dict], str]
@@ -220,8 +221,23 @@ class Dispatcher:
         # The step's role and the tier chosen on the card, for a transport that picks the model itself. It writes
         # its choice and the reason back into `hints`.
         hints = None
+        refused: dict = {}
         if getattr(transport, "accepts_hints", False):
             hints = {"role": self.board.attempt_step_role(attempt_id), "tier": target.get("tier")}
+
+            def still_wanted() -> str | None:
+                """None while the board still wants this attempt sent, else a short reason. A fresh read each call,
+                so a decision saved while the transport routes or prepares a terminal is seen; no lock is held."""
+                state = self.board.get_attempt(attempt_id)["state"]
+                if state != "claimed":
+                    return f"attempt is {state}"
+                fresh = self.board.check_attempt_inputs(attempt_id)
+                if not fresh["ok"]:
+                    refused["check"] = fresh
+                    return fresh["reason"]
+                return None
+
+            hints["still_wanted"] = still_wanted
         send_started = time.monotonic()
         transport_timings = {}
         routing_events = []
@@ -249,6 +265,8 @@ class Dispatcher:
                 evidence["terminal_tail"] = error.detail
             return self.board.transition_attempt(attempt_id, "unknown_sent", evidence, expected_state="claimed")
         except TransportError as error:
+            if error.code == NO_LONGER_WANTED:
+                return self._not_wanted(attempt_id, refused.get("check"), error)
             return self._fail(attempt_id, error.code, error.message)
 
         to_state = _state_for(receipt)
@@ -276,6 +294,16 @@ class Dispatcher:
         if not paths:
             raise TransportError("no diff artifacts among the attempt's inputs", code="no_diff_inputs")
         return paths, bases.pop() if len(bases) == 1 else None
+
+    def _not_wanted(self, attempt_id: str, check: dict | None, error: TransportError) -> dict:
+        """The transport stopped before waking anyone because the board no longer wants this attempt.
+        End it the way a failed pre-send input check does; nothing was sent."""
+        current = self.board.get_attempt(attempt_id)
+        if current["state"] != "claimed":
+            return current  # a concurrent outcome is authoritative
+        if check is not None:
+            return self.board.reject_attempt_inputs(attempt_id, check)
+        return self._fail(attempt_id, error.code, error.message)
 
     def _fail(self, attempt_id: str, code: str, reason: str) -> dict:
         return self.board.transition_attempt(
@@ -426,23 +454,31 @@ class Dispatcher:
                 continue
             attempt_id = view["attempt_id"]
             existing = self.board.inbox_state(attempt_id) or {}
-            replied_ids = list(existing.get("replied_ids") or [])
-            replied_set = set(replied_ids)
-            pending = [
-                msg for msg in incoming
-                if isinstance(msg, dict) and msg.get("message_id") and msg["message_id"] not in replied_set
-            ]
             previous_ids = {m.get("message_id") for m in (existing.get("messages") or []) if isinstance(m, dict)}
-            if pending or replied_ids:
-                new_state = {"messages": pending, "replied_ids": replied_ids}
-                if new_state != existing:
-                    if not self.board.set_inbox_state(attempt_id, new_state, observed=True):
-                        continue
-            elif existing:
-                self.board.set_inbox_state(attempt_id, None, observed=True)
+            pending = self._store_inbox(attempt_id, incoming, existing)
+            if pending is None:
+                continue
             if any(m["message_id"] not in previous_ids for m in pending):
                 surfaced.append(view)
         return surfaced
+
+    def _store_inbox(self, attempt_id: str, incoming: list, existing: dict) -> list[dict] | None:
+        """Save what the host reports as still pending for one attempt. Returns the pending messages, or None
+        when the attempt can no longer be observed."""
+        replied_ids = list(existing.get("replied_ids") or [])
+        replied_set = set(replied_ids)
+        pending = [
+            msg for msg in incoming
+            if isinstance(msg, dict) and msg.get("message_id") and msg["message_id"] not in replied_set
+        ]
+        if pending or replied_ids:
+            new_state = {"messages": pending, "replied_ids": replied_ids}
+            if new_state != existing:
+                if not self.board.set_inbox_state(attempt_id, new_state, observed=True):
+                    return None
+        elif existing:
+            self.board.set_inbox_state(attempt_id, None, observed=True)
+        return pending
 
     def reply_to_attempt(
         self, attempt_id: str, message_id: str, body: str, event_id: str | None = None
@@ -486,6 +522,19 @@ class Dispatcher:
         reply_fn = getattr(transport, "reply_message", None)
         if reply_fn is None or not ref:
             raise InvalidInput("this attempt's transport does not support mailbox replies")
+
+        # The cached inbox is only as fresh as the last poll: the question may have been answered on the host since.
+        poll = getattr(transport, "pending_messages", None)
+        if poll is not None and ref.get("run_id"):
+            try:
+                incoming = poll(ref)
+            except TransportError:
+                incoming = None  # cannot tell: reply as before
+            if incoming is not None and not any(
+                isinstance(m, dict) and m.get("message_id") == message_id for m in incoming
+            ):
+                self._store_inbox(attempt_id, incoming, state)
+                raise AlreadyReplied("this message was already answered on the host")
 
         reply_fn(
             ref,

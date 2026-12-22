@@ -338,7 +338,11 @@ class AttemptReplyRouteTest(ServiceCase):
         self.replied_calls: list[dict] = []
 
         def pending_messages(_ref):
-            return []
+            # The host keeps the seeded question pending until the board answers it: the reply re-reads the host.
+            if any(call["message_id"] == "msg_q1" for call in self.replied_calls):
+                return []
+            return [{"message_id": "msg_q1", "type": "question", "subject": "Clarify", "body": "Which file?",
+                     "thread_id": "thr_1", "created_at": "2026-12-01T10:00:00Z"}]
 
         def reply_message(ref, message_id, body, *, message_type="question", subject="", thread_id=None):
             self.replied_calls.append({

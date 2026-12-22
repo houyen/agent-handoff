@@ -82,6 +82,23 @@ POOL_READERS = 4  # accounts of a pool whose quota is read at the same time
 RUN_INDEX_LIMIT = 5000  # newest Runs remembered by request; the host keeps all of them and cannot delete any
 
 
+# TransportError code: the board no longer wants this attempt sent (see `require_still_wanted`). Nothing was sent.
+NO_LONGER_WANTED = "no_longer_wanted"
+
+
+def require_still_wanted(hints: dict | None) -> None:
+    """Ask the dispatcher, through `hints["still_wanted"]`, whether the attempt is still wanted right now.
+
+    Call it after the slow parts of a send (routing, preparing a terminal) and before waking an agent. A reason
+    back raises a plain TransportError: nothing has been sent, so the attempt can end cleanly, never as unknown."""
+    check = hints.get("still_wanted") if hints is not None else None
+    if check is None:
+        return
+    reason = check()
+    if reason:
+        raise TransportError(f"the board no longer wants this attempt sent: {reason}", code=NO_LONGER_WANTED)
+
+
 def split_ref(session_ref: str) -> tuple[str, str]:
     name, _, worktree = session_ref.partition("@")
     return name, worktree or "current"
@@ -511,10 +528,12 @@ class OrcaWorkerTransport(ProfileRoutingMixin):
 
         timings = hints.get("timings_ms") if hints is not None else None
         profile, model = self._route_for_send(name, pooled, None if pooled else profile, None if pooled else active, hints)
+        require_still_wanted(hints)  # routing may have read quota for a long time: no terminal for an unwanted send
         terminal = None
         if profile.launch == "terminal":
             lane, lane_key = self._lane(profile, model, worktree)
             terminal = self._ready_terminal(lane, worktree, lane_key)
+            require_still_wanted(hints)  # a terminal may take a minute to settle
 
         run_id = self._orchestration.create_run(run_objective(self._key(request_id)))
         worker_started = time.monotonic()

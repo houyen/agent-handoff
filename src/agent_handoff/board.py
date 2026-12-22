@@ -1195,6 +1195,8 @@ class Board:
             if latest is not None:
                 return {"ok": False, "kind": "stale", "code": "stale_input",
                         "reason": f"decision {revision} was superseded by {latest}"}
+        if self._step_already_answered(attempt_id, view["step_id"]):
+            return {"ok": False, "kind": "stale", "code": "stale_input", "reason": "step already has a result"}
         for ref in view["resolved_inputs"]:
             row = self.store.conn.execute(
                 "SELECT sha256 FROM artifact_versions WHERE artifact_id = ? AND version = ?",
@@ -1209,6 +1211,27 @@ class Board:
             except ChecksumMismatch:
                 return {"ok": False, "kind": "blocked", "code": "input_corrupt", "reason": "artifact content changed"}
         return {"ok": True}
+
+    def _step_already_answered(self, attempt_id: str, step_id: str) -> bool:
+        """True when the step is voided or marked done, or another attempt on it succeeded while this one waited.
+
+        A success recorded before this attempt's intent was created does not count: the coordinator sent the step
+        again on purpose after reading that result. (Only the latest attempt can have its failed result accepted,
+        so an accepted failure cannot happen while this one waits.) The attempt never counts against itself."""
+        conn = self.store.conn
+        step = conn.execute("SELECT voided_at FROM steps WHERE step_id = ?", (step_id,)).fetchone()
+        if step is None or step["voided_at"]:
+            return True
+        if conn.execute("SELECT 1 FROM settings WHERE key = ?", (f"step_done:{step_id}",)).fetchone():
+            return True
+        return conn.execute(
+            "SELECT 1 FROM attempts a JOIN dispatch_intents i ON i.intent_key = a.intent_key"
+            " JOIN attempt_events e ON e.attempt_id = a.attempt_id AND e.to_state = 'succeeded'"
+            " WHERE i.step_id = ? AND a.attempt_id != ? AND a.state = 'succeeded'"
+            " AND e.created_at >= (SELECT i2.created_at FROM attempts a2"
+            " JOIN dispatch_intents i2 ON i2.intent_key = a2.intent_key WHERE a2.attempt_id = ?) LIMIT 1",
+            (step_id, attempt_id, attempt_id),
+        ).fetchone() is not None
 
     def reject_attempt_inputs(self, attempt_id: str, check: dict) -> dict:
         """Close an attempt whose inputs are no longer valid. Nothing was sent to any session."""
