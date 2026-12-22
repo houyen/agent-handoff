@@ -559,8 +559,12 @@ class AgentHandoffService:
     def _post_artifact_accept(self, who, _query, body, artifact_id, version):
         who.require_user()
         event_id = _require_event_id(body)
+        _actor, surface = self.board.usage.origin  # from the X-Agent-Handoff-Client header: ui, cli or api
         with self.lock:
-            return self.board.accept_verdict(artifact_id, int(version), note=body.get("note", ""), event_id=event_id)
+            return self.board.accept_verdict(
+                artifact_id, int(version), note=body.get("note", ""), event_id=event_id, surface=surface,
+                superseded_by=body.get("superseded_by"), user_said=body.get("user_said"),
+            )
 
     # ---- write handlers -------------------------------------------------------------------
 

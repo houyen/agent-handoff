@@ -116,6 +116,20 @@ def _read_verdicts(path: Path) -> list[str]:
     return _extract_verdicts(text)
 
 
+def accepted_label(accepted: dict | None) -> str | None:
+    """Say who accepted a verdict and on what grounds. Records from before the surface was kept do not say."""
+    if accepted is None:
+        return None
+    if "surface" not in accepted:
+        return "Accepted (source not recorded)"
+    if accepted.get("grounds") == "superseded" and accepted.get("superseded_by"):
+        artifact_id, _sep, version = str(accepted["superseded_by"]).partition(":")
+        return f"Superseded by {artifact_id} v{version}"
+    if accepted.get("grounds") == "on_behalf":
+        return f"Accepted by coordinator on your behalf: '{accepted.get('user_said', '')}'"
+    return "Accepted by the coordinator" if accepted.get("by") == "coordinator" else "Accepted by you"
+
+
 def verdict_counts(path: Path) -> tuple[int, int]:
     verdicts = _read_verdicts(path)
     return sum(verdict != "pass" for verdict in verdicts), len(verdicts)
@@ -467,6 +481,7 @@ def card_detail(board: Board, task_id: str) -> dict:
                 health = "missing"
             except ChecksumMismatch:
                 health = "corrupt"
+        accepted = board.verdict_accepted(artifact_id, version) if artifact["kind"] == "verdict" else None
         artifacts.append(
             {
                 "artifact_id": artifact["artifact_id"],
@@ -478,7 +493,8 @@ def card_detail(board: Board, task_id: str) -> dict:
                 "health": health,
                 "versions": versions,
                 "actions": _artifact_actions(artifact["name"], artifact["kind"], newest),
-                "accepted": board.verdict_accepted(artifact_id, version) if artifact["kind"] == "verdict" else None,
+                "accepted": accepted,
+                "accepted_label": accepted_label(accepted),
                 "verdict_reason": verdict_reason,
                 "verdict_reason_count": reason_count,
             }

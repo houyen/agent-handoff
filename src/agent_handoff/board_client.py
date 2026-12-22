@@ -448,11 +448,18 @@ def accept_artifact(
     note: str = "",
     *,
     event_id: str | None = None,
+    superseded_by: str | None = None,
+    user_said: str | None = None,
 ) -> dict:
     if isinstance(version, bool) or not isinstance(version, int) or version < 1:
         raise InvalidInput("--version must be a positive integer")
     path = f"/api/artifacts/{quote(artifact_id, safe='')}/versions/{version}/accept"
-    return _post(url, home, "artifact-accept", path, {"note": note}, event_id=event_id)
+    body: dict = {"note": note}
+    if superseded_by is not None:
+        body["superseded_by"] = superseded_by
+    if user_said is not None:
+        body["user_said"] = user_said
+    return _post(url, home, "artifact-accept", path, body, event_id=event_id)
 
 
 def accept_result(

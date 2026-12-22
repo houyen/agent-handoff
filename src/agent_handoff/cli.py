@@ -413,6 +413,10 @@ def _add_board_parser(groups: argparse._SubParsersAction) -> None:
     art_accept.add_argument("--artifact", required=True)
     art_accept.add_argument("--version", type=int, required=True)
     art_accept.add_argument("--note", default="")
+    art_accept.add_argument("--superseded-by", default=None, metavar="A-n:v",
+                            help="a later verdict on the same card that passed in full or was accepted")
+    art_accept.add_argument("--user-said", default=None, metavar="TEXT",
+                            help="the user's own words approving this verdict, quoted on the card")
     _add_board_common_args(art_accept, write=True)
     art_get = art.add_parser("get", help="download an artifact from the service")
     art_get.add_argument("--artifact", required=True)
@@ -536,7 +540,8 @@ def _run_board(args: argparse.Namespace) -> dict | bytes:
         )
     if args.board_group == "artifact" and args.action == "accept":
         return board_client.accept_artifact(
-            args.url, args.home, args.artifact, args.version, note=args.note, event_id=args.event_id
+            args.url, args.home, args.artifact, args.version, note=args.note, event_id=args.event_id,
+            superseded_by=args.superseded_by, user_said=args.user_said,
         )
     if args.board_group == "accept":
         return board_client.accept_result(

@@ -21,6 +21,7 @@ from .errors import (
     BoardError,
     ChecksumMismatch,
     EventConflict,
+    Forbidden,
     InputChanged,
     InvalidInput,
     NotFound,
@@ -38,6 +39,15 @@ CHECK_NOTE_PREFIX = "check:"
 CHECK_DEFAULT_SECONDS = 600  # a full suite on a busy machine took 357 s (22/12)
 CHECK_MAX_SECONDS = 1800
 _log = logging.getLogger("agent_handoff.board")
+
+
+class UserDecisionRequired(Forbidden):
+    """Only the user judges a verdict that is not a full pass; a coordinator accept needs stated grounds."""
+
+    code = "user_decision_required"
+
+
+VERDICT_ACCEPT_SURFACES = ("ui", "cli", "api")
 
 
 class UnknownCheck(BoardError):
@@ -80,6 +90,15 @@ def _validate_anchors(anchors: list[dict]) -> list[dict]:
             raise InvalidInput("each anchor must be a non-empty mapping of text to text, for example {'page': '47'}")
         clean.append(dict(sorted(anchor.items())))
     return clean
+
+
+def _parse_verdict_ref(ref: object) -> tuple[str, int]:
+    """Read `A-n:v`, the form `--superseded-by` takes."""
+    if isinstance(ref, str):
+        artifact_id, sep, version = ref.strip().partition(":")
+        if sep and artifact_id.startswith("A-") and artifact_id[2:].isdigit() and version.isdigit() and int(version) >= 1:
+            return artifact_id, int(version)
+    raise InvalidInput("superseded_by must name a verdict version as A-n:v, for example A-12:1")
 
 
 class Board:
@@ -728,10 +747,28 @@ class Board:
         ).fetchone()
         return json.loads(row["value"]) if row else None
 
-    def accept_verdict(self, artifact_id: str, version: int, note: str = "", event_id: str | None = None) -> dict:
+    def accept_verdict(
+        self, artifact_id: str, version: int, note: str = "", event_id: str | None = None, *,
+        surface: str = "ui", superseded_by: str | None = None, user_said: str | None = None,
+    ) -> dict:
+        """Record that a verdict version is accepted, with who accepted it, through which surface, and why.
+
+        Anything but the page (`cli`, or `api` for a client that does not say what it is) counts as the coordinator.
+        It may accept a verdict that is not a full pass only when a
+        later passing or accepted verdict on the same card supersedes it, or when it relays the user's words.
+        """
         if not isinstance(note, str):
             raise InvalidInput("note must be text")
         note = note.strip()
+        if surface not in VERDICT_ACCEPT_SURFACES:
+            raise InvalidInput(f"surface must be one of {', '.join(VERDICT_ACCEPT_SURFACES)}")
+        if user_said is not None and not isinstance(user_said, str):
+            raise InvalidInput("user_said must be text")
+        if not (user_said or "").strip():
+            user_said = None
+        superseding = _parse_verdict_ref(superseded_by) if superseded_by is not None else None
+        if superseding is not None and user_said is not None:
+            raise InvalidInput("give either superseded_by or user_said, not both")
 
         def operation() -> dict:
             conn = self.store.conn
@@ -746,23 +783,77 @@ class Board:
             if accepted is None:
                 opened = self.open_artifact(artifact_id, version)
                 failing, total = views.verdict_counts(Path(opened["path"]))
+                if superseding is not None:
+                    self._check_supersede(artifact["task_id"], artifact_id, version, *superseding)
+                    grounds = "superseded"
+                elif user_said is not None:
+                    grounds = "on_behalf"
+                else:
+                    grounds = "judged"
+                    if surface != "ui" and failing:  # only the page counts as the user's own click
+                        raise UserDecisionRequired(
+                            f"{artifact['name']} v{version} has {failing} of {total} criteria not pass; only the user"
+                            " judges it. Name a later passing verdict on this card (--superseded-by A-n:v) or relay"
+                            " the user's words (--user-said)"
+                        )
                 now = utc_now()
-                accepted = {"by": "user", "at": now, "note": note}
+                accepted = {
+                    "by": "user" if surface == "ui" else "coordinator", "surface": surface, "at": now,
+                    "failing": failing, "total": total, "note": note, "grounds": grounds,
+                }
+                source = ""
+                if superseding is not None:
+                    accepted["superseded_by"] = f"{superseding[0]}:{superseding[1]}"
+                    source = f"Superseded by {superseding[0]} v{superseding[1]}"
+                elif user_said is not None:
+                    accepted["user_said"] = user_said
+                    source = f"Accepted by coordinator on your behalf: '{user_said}'"
                 conn.execute(
                     "INSERT INTO settings (key, value, updated_at) VALUES (?, ?, ?)",
                     (f"verdict_accepted:{artifact_id}:{version}", json.dumps(accepted), now),
                 )
                 body = f"Accepted {artifact['name']} v{version} ({failing} of {total} criteria not pass)"
-                if note:
-                    body += f"\n\n{note}"
+                for part in (source, note):
+                    if part:
+                        body += f"\n\n{part}"
                 conn.execute(
                     "INSERT INTO comments (task_id, author, author_kind, body, created_at) VALUES (?, ?, ?, ?, ?)",
-                    (artifact["task_id"], "user", "user", body, now),
+                    (artifact["task_id"], accepted["by"], "user", body, now),
                 )
                 self._touch_task(artifact["task_id"])
             return {"artifact_id": artifact_id, "version": version, "accepted": accepted}
 
         return self.store.run_idempotent(event_id, "artifact.accept", operation)
+
+    def _check_supersede(self, task_id: str, artifact_id: str, version: int, later_id: str, later_version: int) -> None:
+        """Refuse unless `later_id`:`later_version` is a verdict on the same card, created later, that passed in full
+        or was already accepted."""
+        conn = self.store.conn
+        later = conn.execute(
+            "SELECT a.task_id, a.kind, a.seq, v.created_at FROM artifacts a JOIN artifact_versions v"
+            " ON v.artifact_id = a.artifact_id WHERE a.artifact_id = ? AND v.version = ?",
+            (later_id, later_version),
+        ).fetchone()
+        if later is None:
+            raise NotFound(f"verdict {later_id} v{later_version} not found")
+        own = conn.execute(
+            "SELECT a.seq, v.created_at FROM artifacts a JOIN artifact_versions v ON v.artifact_id = a.artifact_id"
+            " WHERE a.artifact_id = ? AND v.version = ?",
+            (artifact_id, version),
+        ).fetchone()
+        name = f"{later_id} v{later_version}"
+        if later["kind"] != "verdict" or later["task_id"] != task_id:
+            raise UserDecisionRequired(f"{name} is not a verdict on this card, so it supersedes nothing here")
+        if later_id == artifact_id:
+            is_later = later_version > version
+        else:
+            is_later = (later["created_at"], later["seq"]) > (own["created_at"], own["seq"])
+        if not is_later:
+            raise UserDecisionRequired(f"{name} is not newer than the verdict it would supersede")
+        if self.verdict_accepted(later_id, later_version) is None:
+            failing, _total = views.verdict_counts(Path(self.open_artifact(later_id, later_version)["path"]))
+            if failing:
+                raise UserDecisionRequired(f"{name} is neither a full pass nor accepted, so only the user can judge")
 
     def apply_diff_artifact(
         self, artifact_id: str, version: int, event_id: str | None = None, *, check: bool = False,
