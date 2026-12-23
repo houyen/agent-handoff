@@ -170,12 +170,38 @@ def store_message(conn: sqlite3.Connection, attempt_id: str, text: str) -> dict:
             "to_step_id": peer_id, "state": "waiting", "remaining": limit - used - 1}
 
 
+def to_deliver(conn: sqlite3.Connection) -> list[dict]:
+    """Waiting messages in the order they were written."""
+    return [dict(row) for row in conn.execute(
+        "SELECT m.*, s.position AS from_position FROM peer_messages m JOIN steps s ON s.step_id = m.from_step_id"
+        " WHERE m.state = 'waiting' ORDER BY m.seq")]
+
+
+def set_state(conn: sqlite3.Connection, message_id: int, expected: str, state: str, *,
+              to_attempt_id: str | None = None, reason: str | None = None) -> bool:
+    """Move one message on, only from the state the caller saw."""
+    cursor = conn.execute(
+        "UPDATE peer_messages SET state = ?, to_attempt_id = COALESCE(?, to_attempt_id), reason = ?, updated_at = ?"
+        " WHERE seq = ? AND state = ?",
+        (state, to_attempt_id, reason, utc_now(), message_id, expected),
+    )
+    return cursor.rowcount == 1
+
+
+def settle_interrupted(conn: sqlite3.Connection) -> int:
+    """A message still marked `sending` when no pass is running was cut off mid-call: the host may have it."""
+    return conn.execute(
+        "UPDATE peer_messages SET state = 'unknown_sent', reason = 'interrupted', updated_at = ? WHERE state = 'sending'",
+        (utc_now(),),
+    ).rowcount
+
+
 def list_messages(conn: sqlite3.Connection, task_id: str) -> list[dict]:
     return [
         {
             "message_id": row["seq"], "from_step_id": row["from_step_id"], "from_attempt_id": row["from_attempt_id"],
             "to_step_id": row["to_step_id"], "to_attempt_id": row["to_attempt_id"], "body": row["body"],
-            "state": row["state"], "created_at": row["created_at"], "updated_at": row["updated_at"],
+            "state": row["state"], "reason": row["reason"], "created_at": row["created_at"], "updated_at": row["updated_at"],
         }
         for row in conn.execute("SELECT * FROM peer_messages WHERE task_id = ? ORDER BY seq", (task_id,))
     ]

@@ -43,6 +43,7 @@ from .orca_orchestration import (
 )
 from .transport import (
     AmbiguousSend,
+    PEER_WORKER_ENDED,
     Presence,
     ReconcileResult,
     Receipt,
@@ -918,6 +919,28 @@ class OrcaWorkerTransport(ProfileRoutingMixin):
                 thread_id=thread_id,
             )
         return self._orchestration.reply(message_id, body, run_id=str(run_id) if run_id else None)
+
+    def send_peer_message(self, ref: dict, subject: str, body: str) -> None:
+        """Write to a worker that is still open. See transport.py for what each error means."""
+        dispatch_id = ref.get("dispatch_id")
+        if not dispatch_id:
+            raise TransportError("no dispatch reference to message", code="invalid_request")
+        # For an ended worker the host would open a follow-up task instead of refusing, so look first.
+        try:
+            state = self._orchestration.worker_status(dispatch_id).state
+        except TransportError as error:
+            raise TransportError("the worker's state could not be read", code="host_unavailable") from error
+        if state in FAILED_STATES | {"succeeded"}:
+            raise TransportError("the worker already ended", code=PEER_WORKER_ENDED)
+        run_id = ref.get("run_id")
+        try:
+            self._orchestration.send_message(
+                f"dispatch:{dispatch_id}", subject, body, run_id=str(run_id) if run_id else None
+            )
+        except TransportError as error:
+            if error.code in ("timeout", "bad_output"):
+                raise AmbiguousSend("the reply to a peer message was lost", request_id=dispatch_id) from error
+            raise
 
     # ---- completion ----------------------------------------------------------------------
 

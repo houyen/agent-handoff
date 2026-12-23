@@ -201,7 +201,7 @@ def build_parser() -> argparse.ArgumentParser:
             command.add_argument("--lease-seconds", type=float, default=60.0)
     remote = groups.add_parser("remote", help="report back to a running board service over HTTP (what dispatched agents use)")
     remote_groups = remote.add_subparsers(dest="remote_group", required=True)
-    for group_name, actions in (("artifact", ("add", "get")), ("attempt", ("complete",))):
+    for group_name, actions in (("artifact", ("add", "get")), ("attempt", ("complete",)), ("peer", ("send",))):
         actions_parser = remote_groups.add_parser(group_name).add_subparsers(dest="action", required=True)
         for action in actions:
             command = actions_parser.add_parser(action)
@@ -217,6 +217,9 @@ def build_parser() -> argparse.ArgumentParser:
                 command.add_argument("--version", type=int, required=True)
                 command.add_argument("--name")
                 command.add_argument("--to", required=True)
+            if (group_name, action) == ("peer", "send"):
+                command.add_argument("--attempt", required=True)
+                command.add_argument("--body", required=True, help="the message for the agent on the paired step")
             if (group_name, action) == ("attempt", "complete"):
                 command.add_argument("--attempt", required=True)
                 command.add_argument("--outcome", required=True, choices=("succeeded", "failed"))
@@ -895,6 +898,8 @@ def _run_args(args: argparse.Namespace) -> dict | bytes:
             return remote_client.add_artifact(args.url, args.token, args.attempt, args.file, args.kind, args.name)
         if (args.remote_group, args.action) == ("artifact", "get"):
             return remote_client.get_artifact(args.url, args.token, args.artifact, args.version, args.name, args.to)
+        if (args.remote_group, args.action) == ("peer", "send"):
+            return remote_client.send_peer_message(args.url, args.token, args.attempt, args.body)
         return remote_client.complete_attempt(args.url, args.token, args.attempt, args.outcome, args.note)
     if args.group == "board":
         return _run_board(args)

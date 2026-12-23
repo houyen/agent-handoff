@@ -472,6 +472,22 @@ class Board:
 
         return self.store.run_idempotent(event_id, "peer.allow_more", operation)
 
+    def peer_messages_to_deliver(self) -> list[dict]:
+        return peers.to_deliver(self.store.conn)
+
+    def mark_peer_message(self, message_id: int, expected: str, state: str, *, to_attempt_id: str | None = None,
+                          reason: str | None = None) -> bool:
+        with self.store.transaction() as conn:
+            return peers.set_state(conn, message_id, expected, state, to_attempt_id=to_attempt_id, reason=reason)
+
+    def settle_interrupted_peer_messages(self) -> int:
+        with self.store.transaction() as conn:
+            return peers.settle_interrupted(conn)
+
+    def latest_step_attempt(self, step_id: str) -> dict | None:
+        row = intents.latest_step_attempt(self.store.conn, step_id)
+        return self.get_attempt(row["attempt_id"]) if row is not None else None
+
     def peer_messages(self, task_id: str) -> list[dict]:
         self._require_task(task_id)
         return peers.list_messages(self.store.conn, task_id)

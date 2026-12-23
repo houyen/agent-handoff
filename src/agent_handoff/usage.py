@@ -21,6 +21,7 @@ EVENTS = frozenset({
     "model_route", "model_route_account", "model_quota_limit",
     "dispatch_submitted", "dispatch_timing", "attempt_state", "action", "api_error", "workspace_opened",
     "artifact_collision", "stall_flagged", "stall_cleared", "peer_message_stored",
+    "peer_message_delivery",
 })
 ACTORS = frozenset({"user", "coordinator", "agent", "system"})
 SURFACES = frozenset({"ui", "cli", "api", "system"})

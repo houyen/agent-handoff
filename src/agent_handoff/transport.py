@@ -85,6 +85,16 @@ class ReconcileResult:
     absence_is_proof: bool = False
 
 
+# Optional: a transport that can write to an agent it started also has
+#   send_peer_message(ref: dict, subject: str, body: str) -> None
+# where `ref` is the receipt's ref. It returns only when the host took the message, raises
+# TransportError(code=PEER_WORKER_ENDED) when that agent already ended (nothing was sent), AmbiguousSend when the
+# answer was lost, and any other TransportError only when the host certainly did not take it: with a code in
+# PEER_TRY_LATER the host could not be asked at all, any other code is a refusal. It never retries.
+PEER_WORKER_ENDED = "peer_worker_ended"
+PEER_TRY_LATER = frozenset({"host_unavailable", "no_sender_terminal", "spawn_failed", "orca_not_found"})
+
+
 class SessionTransport(Protocol):
     def describe(self, session_ref: str) -> TargetInfo:
         """Describe the target right now. Callers must check this immediately before `send`."""

@@ -314,6 +314,7 @@ class AgentHandoffService:
                 dispatcher.manage_sessions()
                 self._session_cleanup_after = dispatcher.session_cleanup_after
                 for operation in (dispatcher.manage_worktrees,
+                                  dispatcher.deliver_peer_messages,
                                   dispatcher.watch_stalls, dispatcher.watch_inbox,
                                   dispatcher.record_quota, dispatcher.manage_lanes):
                     if self._stopping.is_set():
@@ -392,6 +393,7 @@ class AgentHandoffService:
             ("POST", r"^/api/attempts/([^/]+)/worktree/remove$", self._post_worktree_remove),
             ("POST", r"^/api/attempts/([^/]+)/abandon$", self._post_abandon),
             ("POST", r"^/api/attempts/([^/]+)/reply$", self._post_attempt_reply),
+            ("POST", r"^/api/attempts/([^/]+)/peer-messages$", self._post_peer_message),
             ("POST", r"^/api/dispatch/run$", self._post_dispatch_run),
         ]
 
@@ -1048,6 +1050,19 @@ class AgentHandoffService:
                 attempt_id, body.get("message_id"), body.get("body"), event_id=event_id
             )
 
+    def _post_peer_message(self, who, _query, body, attempt_id):
+        """An agent writes to the agent on the other step of its pair. Only that attempt's own token may: a message
+        shown as coming from a step must have been written by the agent working on it."""
+        self._require_attempt_writer(who, attempt_id)
+        if who.is_user:
+            raise Forbidden("only the agent working on a step can message its peer; reply to the agent instead")
+        event_id = _require_event_id(body)
+        with self.lock:
+            result = self.board.add_peer_message(attempt_id, body.get("body"), event_id=event_id)
+        if self._dispatcher_factory is not None:
+            self._deferred.peer_messages = True
+        return result
+
     def _post_worktree_remove(self, who, _query, _body, attempt_id):
         who.require_user()
         if self._dispatcher_factory is None:
@@ -1115,6 +1130,17 @@ class AgentHandoffService:
 
             threading.Thread(target=dispatch, name="agent-handoff-dispatch", daemon=True).start()
 
+    def _deliver_peer_messages(self) -> None:
+        """Send a new message at once. The collect pass sends whatever this leaves waiting."""
+        try:
+            with self._host_action_board() as board:
+                self._new_dispatcher(board).deliver_peer_messages()
+        except ApiError as error:
+            if error.code != "stopping":
+                self._log(f"peer delivery failed: {error.code}")
+        except Exception as error:  # noqa: BLE001 - the message is stored; the next pass tries again
+            self._log(f"peer delivery failed: {type(error).__name__}")
+
     def _dispatch_after_response(self) -> None:
         """Start deferred dispatch after the queueing request has recorded and sent its response."""
         self._deferred.pending = True
@@ -1124,6 +1150,9 @@ class AgentHandoffService:
         if workspace is not None:
             self._deferred.workspace = None
             self._open_workspace_in_background(*workspace)
+        if getattr(self._deferred, "peer_messages", False):
+            self._deferred.peer_messages = False
+            threading.Thread(target=self._deliver_peer_messages, name="agent-handoff-peer", daemon=True).start()
         if getattr(self._deferred, "pending", False):
             self._deferred.pending = False
             self._dispatch_in_background()
@@ -1226,6 +1255,7 @@ class AgentHandoffService:
                             started = time.monotonic()
                             service._deferred.pending = False
                             service._deferred.workspace = None
+                            service._deferred.peer_messages = False
                             with service.board.usage.acting(actor, surface):
                                 result = handler(who, parse_qs(parsed.query), body, *match.groups())
                                 if method == "POST" and (

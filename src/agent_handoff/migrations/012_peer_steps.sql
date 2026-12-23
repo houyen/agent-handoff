@@ -11,6 +11,7 @@ CREATE TABLE peer_messages (
     body            TEXT NOT NULL,
     state           TEXT NOT NULL DEFAULT 'waiting'
                     CHECK (state IN ('waiting', 'sending', 'sent', 'unknown_sent', 'undeliverable')),
+    reason          TEXT,  -- a code that says why it was not (or may not have been) delivered
     created_at      TEXT NOT NULL,
     updated_at      TEXT NOT NULL
 );

@@ -12,6 +12,7 @@ import json
 import os
 import urllib.error
 import urllib.request
+import uuid
 from pathlib import Path
 
 from .errors import BoardError
@@ -78,6 +79,13 @@ def get_artifact(url: str | None, token: str | None, artifact: str, version: int
     target = folder / (Path(name).name if name else f"{artifact}-v{version}.bin")  # a name never leaves the folder
     target.write_bytes(raw)
     return {"artifact_id": artifact, "version": version, "path": str(target), "size_bytes": len(raw)}
+
+
+def send_peer_message(url: str | None, token: str | None, attempt: str, body: str) -> dict:
+    base, secret = _settings(url, token)
+    # A new id for each call: writing the same words twice is two messages.
+    return _result(_call("POST", base, secret, f"/api/attempts/{attempt}/peer-messages",
+                         {"body": body, "event_id": f"remote-peer-{uuid.uuid4().hex}"})[0])
 
 
 def complete_attempt(url: str | None, token: str | None, attempt: str, outcome: str, note: str | None) -> dict:
