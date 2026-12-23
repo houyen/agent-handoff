@@ -11,7 +11,7 @@ import secrets
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-from . import apply_diff, attempt_worktrees, intents, repos, views
+from . import apply_diff, attempt_worktrees, intents, peers, repos, views
 from .agents import AgentRegistry
 from .model_router import estimate_spend
 from .roles import RoleBriefs
@@ -338,6 +338,8 @@ class Board:
                 raise InvalidInput(f"step {step_id} is voided")
             if (role is not None or items is not None) and self._step_has_history(step_id):
                 raise InvalidInput(f"step {step_id} was already used: only its title can change")
+            if role in peers.EXCLUDED_ROLES and step["peer_group"] is not None:
+                raise InvalidInput(f"step {step_id} works as a peer: unpair it before giving it role {role!r}")
             conn.execute(
                 "UPDATE steps SET title = ?, role = ?, acceptance_json = ? WHERE step_id = ?",
                 (
@@ -377,6 +379,9 @@ class Board:
                 )
                 mode = "voided"
             else:
+                if step["peer_group"] is not None:  # a deleted step leaves nobody paired with nothing
+                    conn.execute("UPDATE steps SET peer_group = NULL WHERE task_id = ? AND peer_group = ?",
+                                 (task_id, step["peer_group"]))
                 conn.execute("DELETE FROM steps WHERE step_id = ?", (step_id,))
                 # Two phases: positions are UNIQUE, so shift through negative numbers.
                 conn.execute(
@@ -422,6 +427,55 @@ class Board:
 
         return self.store.run_idempotent(event_id, "step.move", operation)
 
+    # ---- peer steps ----------------------------------------------------------------------
+
+    def pair_steps(self, task_id: str, step_id: str, other_id: str, event_id: str | None = None) -> dict:
+        """Let two unsent steps of one card message each other while they work."""
+
+        def operation() -> dict:
+            self._require_task(task_id)
+            intents.require_open_task(self.store.conn, task_id)
+            result = peers.pair(self.store.conn, task_id, step_id, other_id)
+            self._touch_task(task_id)
+            return result
+
+        return self.store.run_idempotent(event_id, "peer.pair", operation)
+
+    def unpair_step(self, task_id: str, step_id: str, event_id: str | None = None) -> dict:
+        def operation() -> dict:
+            self._require_task(task_id)
+            result = peers.unpair(self.store.conn, task_id, step_id)
+            self._touch_task(task_id)
+            return result
+
+        return self.store.run_idempotent(event_id, "peer.unpair", operation)
+
+    def add_peer_message(self, attempt_id: str, body: str, event_id: str | None = None) -> dict:
+        """Store a message for the peer of this attempt's step. Nothing is sent here."""
+        text = peers.clean_body(body)
+
+        def operation() -> dict:
+            result = peers.store_message(self.store.conn, attempt_id, text)
+            # Sizes only: the usage log never holds message text.
+            self._usage("peer_message_stored", result["task_id"], step_id=result["from_step_id"],
+                        attempt_id=attempt_id, detail={"chars": len(text), "remaining": result["remaining"]})
+            return result
+
+        return self.store.run_idempotent(event_id, "peer.message", operation)
+
+    def allow_more_peer_messages(self, task_id: str, step_id: str, extra: int, event_id: str | None = None) -> dict:
+        """The user's answer to a step that used all its messages."""
+
+        def operation() -> dict:
+            self._require_task(task_id)
+            return peers.allow_more(self.store.conn, task_id, step_id, extra)
+
+        return self.store.run_idempotent(event_id, "peer.allow_more", operation)
+
+    def peer_messages(self, task_id: str) -> list[dict]:
+        self._require_task(task_id)
+        return peers.list_messages(self.store.conn, task_id)
+
     def bind_session(self, task_id: str, adapter: str, session_ref: str) -> dict:
         """Link a task to a session. Repeating the same binding returns the same row."""
         if not adapter.strip() or not session_ref.strip():
@@ -452,6 +506,7 @@ class Board:
                 "max_loops": r["max_loops"],
                 "voided_at": r["voided_at"],
                 "void_reason": r["void_reason"],
+                "peer_step_id": peers.peer_of(conn, r["step_id"]) if r["peer_group"] is not None else None,
             }
             for r in conn.execute("SELECT * FROM steps WHERE task_id = ? ORDER BY position", (task_id,))
         ]
@@ -1074,6 +1129,7 @@ class Board:
 
         def operation() -> dict:
             self._require_task(task_id)
+            peers.require_no_wait_on_peer(self.store.conn, step_id, producer_intent)
             created = intents.create_intent(
                 self.store.conn,
                 task_id=task_id,
@@ -1121,6 +1177,7 @@ class Board:
             self._require_task(task_id)
             self._check_view(task_id, expected_revision, viewed_artifacts)
             conn = self.store.conn
+            peers.require_no_wait_on_peer(conn, step_id, producer_intent)
             decision = intents.record_decision(conn, task_id, decision_text, created_by, step_id=step_id)
             self._touch_task(task_id)
             created = intents.create_intent(

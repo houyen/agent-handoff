@@ -20,7 +20,7 @@ EVENTS = frozenset({
     "task_created", "task_renamed", "step_added", "step_updated", "step_removed", "step_moved", "step_done",
     "model_route", "model_route_account", "model_quota_limit",
     "dispatch_submitted", "dispatch_timing", "attempt_state", "action", "api_error", "workspace_opened",
-    "artifact_collision", "stall_flagged", "stall_cleared",
+    "artifact_collision", "stall_flagged", "stall_cleared", "peer_message_stored",
 })
 ACTORS = frozenset({"user", "coordinator", "agent", "system"})
 SURFACES = frozenset({"ui", "cli", "api", "system"})
