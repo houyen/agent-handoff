@@ -462,6 +462,7 @@ def card_detail(board: Board, task_id: str) -> dict:
             "intent": intents.intent_view(conn, latest["intent_key"]) if latest else None,
             "done": _step_done(conn, step["step_id"]),
             "edit": capabilities[step["step_id"]],
+            "peer_messages": peers.usage(conn, step["step_id"]) if step["peer_step_id"] else None,
         })
 
     artifacts = []

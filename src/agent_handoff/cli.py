@@ -357,6 +357,16 @@ def _add_board_parser(groups: argparse._SubParsersAction) -> None:
     step_done.add_argument("--note", default="")
     _add_board_common_args(step_done, write=True)
 
+    step_peer = step.add_parser("peer", help="let two never-sent steps message each other while they run")
+    step_peer.add_argument("--task", required=True)
+    step_peer.add_argument("--step", required=True)
+    peer_choice = step_peer.add_mutually_exclusive_group(required=True)
+    peer_choice.add_argument("--with", dest="other", metavar="STEP", help="the other step")
+    peer_choice.add_argument("--clear", action="store_true", help="undo the pair")
+    peer_choice.add_argument("--allow-more", type=int, metavar="N", help="let the step send N more messages")
+    peer_choice.add_argument("--messages", action="store_true", help="list the messages of the card")
+    _add_board_common_args(step_peer, write=True)
+
     send = board_groups.add_parser("send", help="record a decision and dispatch a step over HTTP")
     send.add_argument("--task", required=True)
     send.add_argument("--step", required=True)
@@ -516,6 +526,13 @@ def _run_board(args: argparse.Namespace) -> dict | bytes:
             return board_client.remove_step(args.url, args.home, args.task, args.step, args.reason, event_id=args.event_id)
         if args.action == "move":
             return board_client.move_step(args.url, args.home, args.task, args.step, args.direction, event_id=args.event_id)
+        if args.action == "peer":
+            if args.messages:
+                return board_client.peer_messages(args.url, args.home, args.task)
+            if args.allow_more is not None:
+                return board_client.allow_peer_messages(
+                    args.url, args.home, args.task, args.step, args.allow_more, event_id=args.event_id)
+            return board_client.peer_step(args.url, args.home, args.task, args.step, args.other, event_id=args.event_id)
         return board_client.done_step(args.url, args.home, args.task, args.step, note=args.note, event_id=args.event_id)
     if args.board_group == "send":
         if args.no_inputs and args.input:

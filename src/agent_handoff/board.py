@@ -1478,6 +1478,7 @@ class Board:
             "decision": decision,
             "prior_decisions": prior_decisions,
             "inputs": view["resolved_inputs"],
+            "peer": peers.prompt_context(conn, view["step_id"]),
         }
 
     def _check_view(self, task_id: str, expected_revision: int | None, viewed: list[dict] | None) -> None:

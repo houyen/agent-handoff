@@ -192,6 +192,24 @@ def move_step(
                  event_id=event_id or f"board-step-move-{uuid4().hex[:16]}")
 
 
+def peer_step(url: str | None, home: Path | str, task_id: str, step_id: str, other: str | None, *,
+              event_id: str | None = None) -> dict:
+    # Pairing, undoing and pairing again are three real changes, so an unset event id is random.
+    return _post(url, home, "step-peer", _step_path(task_id, step_id, "peer"), {"with": other},
+                 event_id=event_id or f"board-step-peer-{uuid4().hex[:16]}")
+
+
+def allow_peer_messages(url: str | None, home: Path | str, task_id: str, step_id: str, extra: int, *,
+                        event_id: str | None = None) -> dict:
+    # Allowing 2 more twice means 4 more, so an unset event id is random.
+    return _post(url, home, "step-peer-allow", _step_path(task_id, step_id, "peer-allow"), {"extra": extra},
+                 event_id=event_id or f"board-step-peer-allow-{uuid4().hex[:16]}")
+
+
+def peer_messages(url: str | None, home: Path | str, task_id: str) -> dict:
+    return _get(url, home, f"/api/tasks/{quote(task_id, safe='')}/peer-messages")
+
+
 def rename_card(url: str | None, home: Path | str, task_id: str, title: str, *, event_id: str | None = None) -> dict:
     return _post(url, home, "card-rename", f"/api/tasks/{quote(task_id, safe='')}/rename", {"title": title}, event_id=event_id)
 

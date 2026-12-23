@@ -367,6 +367,9 @@ class AgentHandoffService:
             ("POST", r"^/api/tasks/([^/]+)/steps/([^/]+)/update$", self._post_step_update),
             ("POST", r"^/api/tasks/([^/]+)/steps/([^/]+)/remove$", self._post_step_remove),
             ("POST", r"^/api/tasks/([^/]+)/steps/([^/]+)/move$", self._post_step_move),
+            ("POST", r"^/api/tasks/([^/]+)/steps/([^/]+)/peer$", self._post_step_peer),
+            ("POST", r"^/api/tasks/([^/]+)/steps/([^/]+)/peer-allow$", self._post_step_peer_allow),
+            ("GET", r"^/api/tasks/([^/]+)/peer-messages$", self._get_peer_messages),
             ("POST", r"^/api/tasks/([^/]+)/rename$", self._post_task_rename),
             ("POST", r"^/api/tasks/([^/]+)/close$", self._post_task_close),
             ("POST", r"^/api/tasks/([^/]+)/reopen$", self._post_task_reopen),
@@ -706,6 +709,32 @@ class AgentHandoffService:
         with self.lock:
             result = self.board.move_step(task_id, step_id, direction, event_id=event_id)
             return {**result, "task_revision": self.board.get_task(task_id)["revision"]}
+
+    def _post_step_peer(self, who, _query, body, task_id, step_id):
+        """Pair the step with another one, or with `with: null` undo it."""
+        who.require_user()
+        event_id = _require_event_id(body)
+        other = body.get("with")
+        if "with" not in body or not (other is None or isinstance(other, str)):
+            raise InvalidInput("with must be a step id, or null to undo the pair")
+        with self.lock:
+            if other is None:
+                result = self.board.unpair_step(task_id, step_id, event_id=event_id)
+            else:
+                result = self.board.pair_steps(task_id, step_id, other, event_id=event_id)
+            return {**result, "task_revision": self.board.get_task(task_id)["revision"]}
+
+    def _post_step_peer_allow(self, who, _query, body, task_id, step_id):
+        who.require_user()
+        event_id = _require_event_id(body)
+        with self.lock:
+            return self.board.allow_more_peer_messages(task_id, step_id, body.get("extra"), event_id=event_id)
+
+    def _get_peer_messages(self, who, _query, _body, task_id):
+        who.require_user()
+        with self.lock:
+            self.board.get_task(task_id)
+            return {"messages": self.board.peer_messages(task_id)}
 
     def _post_task_rename(self, who, _query, body, task_id):
         who.require_user()

@@ -67,6 +67,16 @@ def peer_of(conn: sqlite3.Connection, step_id: str) -> str | None:
     return row["step_id"] if row else None
 
 
+def prompt_context(conn: sqlite3.Connection, step_id: str) -> dict | None:
+    """What the prompt of a paired step says about the other one."""
+    peer_id = peer_of(conn, step_id)
+    if peer_id is None:
+        return None
+    row = conn.execute("SELECT position, title FROM steps WHERE step_id = ?", (peer_id,)).fetchone()
+    return {"position": row["position"], "title": row["title"], "remaining":
+            max(0, message_limit(conn, step_id) - messages_used(conn, step_id))}
+
+
 def pair(conn: sqlite3.Connection, task_id: str, step_id: str, other_id: str) -> dict:
     """Make two unsent steps peers. The prompt tells each agent about the other, so pairing comes before sending."""
     if step_id == other_id:
@@ -119,6 +129,11 @@ def message_limit(conn: sqlite3.Connection, step_id: str) -> int:
 def messages_used(conn: sqlite3.Connection, step_id: str) -> int:
     """Counted per step, over all its attempts, so sending the step again does not reset the limit."""
     return conn.execute("SELECT COUNT(*) FROM peer_messages WHERE from_step_id = ?", (step_id,)).fetchone()[0]
+
+
+def usage(conn: sqlite3.Connection, step_id: str) -> dict:
+    return {"used": messages_used(conn, step_id), "limit": message_limit(conn, step_id),
+            "wants_more": limit_hit(conn, step_id) is not None}
 
 
 def note_limit_hit(conn: sqlite3.Connection, attempt_id: str) -> None:
