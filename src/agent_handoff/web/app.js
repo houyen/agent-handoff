@@ -487,6 +487,7 @@ function reasonStatus(reason) {
   if (/stopped without finishing/i.test(reason)) return ['stalled', 'Agent stopped'];
   if (/agent question/i.test(reason)) return ['attention', 'Question'];
   if (/agent paused/i.test(reason)) return ['attention', 'Agent paused'];
+  if (/used all its \d+ messages/i.test(reason)) return ['attention', 'More messages?'];
   if (/agent escalation/i.test(reason)) return ['attention', 'Escalation'];
   if (/: failed$|: cancelled$/i.test(reason)) return ['failed', /failed$/i.test(reason) ? 'Attempt failed' : 'Attempt cancelled'];
   if (/: a decision is needed$/i.test(reason)) return ['attention', 'Decision needed'];
@@ -514,6 +515,7 @@ function attemptStatus(attempt) {
     if (!attempt.stalled) return ['attention', attempt.messages.every(isPause) ? 'Agent paused' : 'Escalation'];
   }
   if (attempt.stalled) return ['stalled', 'Stalled'];
+  if (attempt.peer?.status === 'waiting') return ['waiting', `Waiting for step ${attempt.peer.position}`];
   const tones = { running: 'running', claimed: 'running', unknown_sent: 'attention', succeeded: 'done', failed: 'failed', cancelled: 'failed' };
   return [tones[attempt.state] || 'waiting', attempt.label];
 }
@@ -626,7 +628,7 @@ async function refreshOpenDetail(card) {
   const drawer = drawerRefresh;
   if (!drawer || drawer.id !== currentId) return;
   if (card) {
-    const fingerprint = JSON.stringify([card.status, card.reasons, card.step_states, card.active_label, card.revision, card.updated_at, card.held, card.closure]);
+    const fingerprint = JSON.stringify([card.status, card.reasons, card.step_states, card.active_label, card.peer_activity, card.revision, card.updated_at, card.held, card.closure]);
     if (drawer.fingerprint !== null && drawer.fingerprint !== fingerprint) drawer.due = true;
     drawer.fingerprint = fingerprint;
   }
@@ -779,6 +781,7 @@ function renderDetail(data, targetData, banner, activeSteps = liveSteps(data), r
     text: `Next card to review: ${nextCard.task_id}`, onclick: () => openDetail(nextCard.task_id, nextCard.title) }) : null;
   const progressById = new Map(progress.map((item) => [item.step.step_id, item]));
   const due = progress.find(({ done }) => !done);
+  const partner = peerToSend(progress);
   const { resultsByStep, unlinked } = stepResults(activeSteps, artifacts);
   const openSteps = openFinishedSteps.get(task.task_id) || new Set();
   openFinishedSteps.set(task.task_id, openSteps);
@@ -787,7 +790,7 @@ function renderDetail(data, targetData, banner, activeSteps = liveSteps(data), r
       const item = progressById.get(step.step_id);
       if (!item) return renderStep(step);
       const { attempt, done } = item;
-      const label = task.closure ? null : renderStepSendLabel(step, due);
+      const label = task.closure ? null : renderStepSendLabel(step, due, partner);
       const fold = done && attempt?.state === 'succeeded' && !attempt.messages?.length
         && !attempt.stalled && attempt.primary_action !== 'reconcile';
       return renderStep(step, label ? () => chooseStep(step.step_id) : null, label,
@@ -795,6 +798,8 @@ function renderDetail(data, targetData, banner, activeSteps = liveSteps(data), r
     })) : h('p', { className: 'empty', text: 'No steps yet' }),
     task.closure ? null : drawerDisclosure(drawer?.folds, 'add-step', 'Add step', renderAddStep(task.task_id, data.checks, drawer?.addStep),
       () => !activeSteps.length || drawer?.addStep.hasDraft?.()));
+  const peerThread = data.peer_messages?.length ? drawerDisclosure(drawer?.folds, 'peer-messages',
+    `Messages between steps (${data.peer_messages.length})`, renderPeerMessages(data.peer_messages, steps)) : null;
   const historyGroups = steps.filter((step) => step.intent?.attempts?.length).map((step) =>
     h('div', { className: 'history-group' }, h('h4', { text: step.title }),
       step.intent.attempts.map((attempt) => h('p', { className: 'history-row' },
@@ -812,7 +817,7 @@ function renderDetail(data, targetData, banner, activeSteps = liveSteps(data), r
     : drawerDisclosure(drawer?.folds, 'decision-fold', 'Decision', decision, hasDecisionDraft);
   const restoreFocus = panel.contains(active);
   panel.replaceChildren(...[review, nextReview, next, banner ? h('p', { className: 'alert', role: 'alert', text: banner }) : null,
-    closure, attention, stepSection, decisionFold, artifactSection, comment, cardOptions, history].filter(Boolean));
+    closure, attention, stepSection, peerThread, decisionFold, artifactSection, comment, cardOptions, history].filter(Boolean));
   const decisionJump = $('decision-jump');
   decisionJump.hidden = Boolean(task.closure);
   const moveAction = drawer?.moveAction;
@@ -864,6 +869,11 @@ function stepProgress(step) {
   return { step, attempt, done, running, message };
 }
 
+// A paired step nobody was sent, while its partner is already at work and may be waiting for it.
+function peerToSend(steps) {
+  return steps.find(({ step, attempt, done }) => step.peer_step_id && !attempt && !done
+    && steps.some((other) => other.step.step_id === step.peer_step_id && other.running));
+}
 function failedAttempt(attempt) {
   return !attempt?.result_accepted && ['failed', 'cancelled'].includes(attempt?.state);
 }
@@ -872,10 +882,16 @@ function nextAction(data, steps = liveSteps(data).map(stepProgress)) {
   const result = (text, kind = null, step = null, messageId = null) =>
     ({ text, kind, stepId: step?.step_id ?? null, messageId });
   if (!steps.length) return result('Add a step to start', 'add');
+  const partner = peerToSend(steps);
+  if (partner && steps.every(({ message }) => !message || isPause(message))) {
+    return result(`Send step ${partner.step.position} too: the step it works with has started`, 'send', partner.step);
+  }
   const asking = steps.find(({ message }) => message);
   if (asking) return result(`Step ${asking.step.position}: ${isPause(asking.message) ? 'the agent paused, reply to continue' : 'the agent is asking you'}`, 'answer', asking.step, asking.message.message_id);
   const stopped = steps.find(({ attempt }) => attempt?.stalled || attempt?.primary_action === 'reconcile');
   if (stopped) return result(`Step ${stopped.step.position}: ${stopped.attempt.stalled ? 'the agent stopped' : 'check before sending again'}`, 'show', stopped.step);
+  const talkative = steps.find(({ step, running }) => running && step.peer_usage?.wants_more);
+  if (talkative) return result(`Step ${talkative.step.position} wants to send more messages`, 'show', talkative.step);
   const failed = steps.find(({ step, attempt }) => step.role !== 'user' && failedAttempt(attempt));
   if (failed) return result(`Step ${failed.step.position} failed`, 'retry', failed.step);
   const failedCheck = steps.find(({ attempt }) => attempt?.state === 'succeeded'
@@ -883,9 +899,13 @@ function nextAction(data, steps = liveSteps(data).map(stepProgress)) {
   if (failedCheck) return result(`Step ${failedCheck.step.position}: check failed`, 'show', failedCheck.step);
   const due = steps.find(({ done }) => !done);
   if (due?.step.role === 'user') return result(`Step ${due.step.position} is yours: ${due.step.title}`, 'done', due.step);
-  const active = steps.find(({ running }) => running);
+  const active = steps.find(({ running, attempt }) => running && attempt.peer?.status !== 'waiting')
+    || steps.find(({ running }) => running);
   if (active) {
     const { step, attempt } = active;
+    if (attempt.peer?.status === 'waiting') {
+      return result(`Step ${step.position} is waiting for step ${attempt.peer.position}`, null, step);
+    }
     const queued = attempt.state === 'queued';
     if (queued && attempt.held) {
       const label = holdLabel(attempt.held);
@@ -1009,8 +1029,9 @@ function renderReviewBlock(verdicts, steps, chooseStep, state) {
     }));
 }
 
-function renderStepSendLabel(step, due) {
+function renderStepSendLabel(step, due, partner) {
   if (step.role === 'user') return null;
+  if (partner?.step === step) return `Send step ${step.position}`;
   if (failedAttempt(step.intent?.attempts?.at(-1))) return 'Change instructions';
   if (due?.step === step && !due.running && !['succeeded', 'unknown_sent'].includes(due.attempt?.state)
     && due.attempt?.primary_action !== 'reconcile') {
@@ -1035,9 +1056,11 @@ function renderStep(step, chooseStep, sendLabel, results = [], openSteps = null,
   const attempts = step.intent?.attempts || [];
   const latest = attempts[attempts.length - 1];
   const status = step.role === 'user' ? (step.done ? ['done', 'Done'] : ['attention', 'Waiting for you']) : attemptStatus(latest);
+  const peer = step.peer_step_id && cardData?.steps?.find((item) => item.step_id === step.peer_step_id);
   const heading = openSteps ? null : h('h4', { className: 'step-heading' }, number, step.title);
   const children = [heading, h('div', { className: 'step-meta' }, h('span', { className: 'badge', text: step.role }),
-    openSteps ? null : statusLabel(status, 'status-badge'))];
+    openSteps ? null : statusLabel(status, 'status-badge'),
+    peer ? h('span', { className: 'badge', text: `Works with step ${peer.position}` }) : null)];
   if (step.acceptance?.length) children.push(h('ul', { className: 'acceptance' },
     step.acceptance.map((item, index) => {
       const check = latest?.checks?.[index];
@@ -1096,6 +1119,9 @@ function renderStep(step, chooseStep, sendLabel, results = [], openSteps = null,
       children.push(h('p', { text: 'Check the target before sending again' }), h('label', { className: 'checkbox' }, check, 'I understand it may be sent twice'), send);
     }
     if (latest.stalled) children.push(renderStalled(latest));
+    if (peer && step.peer_usage?.wants_more && ['claimed', 'accepted', 'running', 'unknown_sent'].includes(latest.state)) {
+      children.push(renderPeerLimit(step, peer, cardData.task.task_id));
+    }
     if (latest.state === 'queued') children.push(confirmAttemptAction(
       'Withdraw', 'Withdraw this attempt?', (button) => abandonAttempt(latest.attempt_id, button)));
     if (latest.messages?.length) children.push(renderMessages(latest, replies));
@@ -1125,7 +1151,7 @@ function renderStep(step, chooseStep, sendLabel, results = [], openSteps = null,
     });
   }
   return h('li', { id, className: 'step' }, statusIcon(status[0], 'timeline-node'),
-    step.edit ? h('div', { className: 'step-content' }, body, renderStepEdit(step, cardData?.task?.task_id || currentId)) : body);
+    step.edit ? h('div', { className: 'step-content' }, body, renderStepEdit(step, cardData?.task?.task_id || currentId, cardData?.steps)) : body);
 }
 async function postUserStepDone(taskId, stepId) {
   const key = `step-done:${taskId}:${stepId}`;
@@ -1149,7 +1175,49 @@ async function completeUserStep(stepId, button) {
   }
 }
 
-function renderStepEdit(step, taskId) {
+// Peer steps
+const PEER_EXTRA = 5;
+function peerCandidates(step, steps = []) {
+  const free = (item) => item.edit?.full && !item.voided_at && !item.peer_step_id && !['verifier', 'user'].includes(item.role);
+  return free(step) ? steps.filter((item) => item.step_id !== step.step_id && free(item)) : [];
+}
+function peerMessageStatus({ state, reason }, to) {
+  if (state === 'sent') return ['done', 'Sent'];
+  if (state === 'unknown_sent') return ['attention', 'Not sure it arrived'];
+  if (state === 'undeliverable') {
+    return ['failed', reason === 'peer_finished' ? `Not sent: step ${to} had already ended` : 'Not sent: refused'];
+  }
+  return ['waiting', state === 'sending' ? 'Sending' : 'Waiting to be sent'];
+}
+function renderPeerMessages(messages, steps) {
+  const position = (id) => steps.find((step) => step.step_id === id)?.position ?? '?';
+  return h('ol', { className: 'peer-messages', role: 'list' }, messages.map((message) => {
+    const to = position(message.to_step_id);
+    return h('li', { className: 'peer-message' },
+      h('div', { className: 'message-header' },
+        h('strong', { text: `Step ${position(message.from_step_id)} to step ${to}` }),
+        h('time', { className: 'meta', dateTime: message.created_at, title: message.created_at,
+          text: relativeTime(message.created_at, Date.now()) || message.created_at }),
+        statusLabel(peerMessageStatus(message, to), 'status-line')),
+      h('p', { className: 'message-body', text: message.body }));
+  }));
+}
+function renderPeerLimit(step, peer, taskId) {
+  const allow = h('button', { type: 'button', className: 'secondary', text: `Allow ${PEER_EXTRA} more`, onclick: async () => {
+    if (allow.disabled) return;
+    allow.disabled = true;
+    await postDrawerChange(taskId, `steps/${encodeURIComponent(step.step_id)}/peer-allow`, { extra: PEER_EXTRA },
+      `Step ${step.position} may send ${PEER_EXTRA} more messages`);
+    allow.disabled = false;
+  } });
+  return h('div', { className: 'alert peer-limit' },
+    h('p', {}, h('strong', { text: `The agent used all ${step.peer_usage.limit} messages to step ${peer.position} and wanted to send another.` })),
+    h('p', { className: 'note', text: 'If it has paused, also reply to it: it is not told that it may send more.' }),
+    h('div', { className: 'actions' }, allow));
+}
+// End Peer steps
+
+function renderStepEdit(step, taskId, steps) {
   const edit = step.edit;
   const path = `steps/${encodeURIComponent(step.step_id)}`;
   const id = `step-actions-${step.step_id}`;
@@ -1208,8 +1276,19 @@ function renderStepEdit(step, taskId) {
         reason ? 'Step voided' : 'Step removed');
     }, remove, reason, true);
   } }) : null;
+  const others = peerCandidates(step, steps);
+  const pair = others.length ? h('button', { type: 'button', className: 'secondary', text: 'Pair with a step', onclick: () => {
+    const other = h('select', {}, others.map((item) => h('option', { value: item.step_id, text: `${item.position}. ${item.title}` })));
+    other.value = others[0].step_id;
+    showForm([h('p', { className: 'note', text: 'Both steps run at the same time and their agents can message each other. Pair before sending.' }),
+      h('label', { className: 'field' }, 'Other step', other)],
+    () => postDrawerChange(taskId, `${path}/peer`, { with: other.value }, 'Steps paired'), pair, other);
+  } }) : null;
+  const unpair = step.peer_step_id && edit.full && steps?.find((item) => item.step_id === step.peer_step_id)?.edit?.full
+    ? h('button', { type: 'button', className: 'secondary', text: 'Undo pair',
+      onclick: () => postDrawerChange(taskId, `${path}/peer`, { with: null }, 'Pair undone') }) : null;
   const options = h('fieldset', { id, className: 'actions drawer-mutation-fields', hidden: true },
-    editDetails, edit.up ? move('up') : null, edit.down ? move('down') : null, remove);
+    editDetails, pair, unpair, edit.up ? move('up') : null, edit.down ? move('down') : null, remove);
   return h('div', { className: 'step-edit' }, toggle, options, editor);
 }
 

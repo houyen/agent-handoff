@@ -1,0 +1,103 @@
+"""Peer steps on the page: what waiting looks like, pairing, the message thread and allowing more messages."""
+
+import shutil
+import unittest
+
+import support  # noqa: F401  (first: puts this checkout's src on the import path)
+import test_step_edit_ui as base
+
+
+@unittest.skipUnless(shutil.which("node"), "node is not installed")
+class PeerUiTest(unittest.TestCase):
+    run_node = base.StepEditUiTest.run_node
+
+    def test_a_waiting_agent_reads_as_waiting_and_not_as_a_problem(self):
+        self.run_node(r"""
+const waiting = { state: 'accepted', label: 'Accepted', peer: { status: 'waiting', position: 2 } };
+const working = { state: 'running', label: 'Running', peer: { status: 'working', position: 1 }, target: { session_ref: 'agy@x' } };
+assert.deepEqual(attemptStatus(waiting), ['waiting', 'Waiting for step 2']);
+assert.deepEqual(attemptStatus(working), ['running', 'Running']);
+assert.deepEqual(attemptStatus({ ...waiting, messages: [{ type: 'question' }] }), ['attention', 'Question']);
+assert.deepEqual(reasonStatus('step 1: used all its 5 messages to the other step'), ['attention', 'More messages?']);
+const row = (position, attempt, extras = {}) => ({ step_id: 'S' + position, position, role: 'implementer', title: 't',
+  intent: { attempts: [attempt] }, ...extras });
+assert.equal(nextAction({ steps: [row(1, waiting), row(2, working)] }).text, 'Step 2 is running (agy)');
+assert.equal(nextAction({ steps: [row(1, waiting)] }).text, 'Step 1 is waiting for step 2');
+const more = nextAction({ steps: [row(1, waiting), row(2, working, { peer_usage: { wants_more: true } })] });
+assert.deepEqual([more.text, more.kind, more.stepId], ['Step 2 wants to send more messages', 'show', 'S2']);
+""")
+
+    def test_once_one_step_of_a_pair_runs_the_page_offers_to_send_the_other(self):
+        self.run_node(r"""
+const one = { step_id: 'S1', position: 1, role: 'implementer', title: 'a', peer_step_id: 'S2',
+  intent: { attempts: [{ state: 'running', label: 'Running', target: { session_ref: 'agy@x' } }] } };
+const two = { step_id: 'S2', position: 2, role: 'implementer', title: 'b', peer_step_id: 'S1' };
+const action = nextAction({ steps: [one, two] });
+assert.deepEqual([action.text, action.kind, action.stepId],
+  ['Send step 2 too: the step it works with has started', 'send', 'S2']);
+const progress = [one, two].map(stepProgress);
+assert.equal(renderStepSendLabel(two, progress[0], peerToSend(progress)), 'Send step 2');
+const alone = [{ ...one, peer_step_id: null }, { ...two, peer_step_id: null }].map(stepProgress);
+assert.equal(peerToSend(alone), undefined);
+one.intent.attempts[0].messages = [{ type: 'question', message_id: 'M' }];
+assert.equal(nextAction({ steps: [one, two] }).kind, 'answer');
+""")
+
+    def test_two_unsent_steps_are_paired_and_the_pair_undone_from_the_step(self):
+        self.run_node(r"""
+(async () => {
+  const one = step(full, { step_id: 'T-1.S1', position: 1, title: 'Write API' });
+  const two = step(full, { step_id: 'T-1.S2', position: 2, title: 'Use API' });
+  const check = step(full, { step_id: 'T-1.S3', position: 3, role: 'verifier' });
+  const sent = step(titleOnly, { step_id: 'T-1.S4', position: 4 });
+  const steps = [one, two, check, sent];
+  assert.deepEqual(peerCandidates(one, steps).map((item) => item.position), [2]);
+  assert.deepEqual(peerCandidates(check, steps), []);
+  assert.deepEqual(peerCandidates(sent, steps), []);
+  const open = (item, list) => { const node = renderStepEdit(item, 'T-1', list); click(node, 'Edit'); return node; };
+  const node = open(one, steps);
+  click(node, 'Pair with a step');
+  await submit(node);
+  assertPost('steps/T-1.S1/peer', { with: 'T-1.S2' });
+  const paired = [{ ...one, peer_step_id: 'T-1.S2' }, { ...two, peer_step_id: 'T-1.S1' }];
+  const undo = open(paired[0], paired);
+  assert.equal(buttons(undo).some((item) => item.textContent === 'Pair with a step'), false);
+  await click(undo, 'Undo pair');
+  assertPost('steps/T-1.S1/peer', { with: null });
+  const begun = [paired[0], { ...paired[1], edit: titleOnly }];
+  assert.equal(buttons(open(begun[0], begun)).some((item) => item.textContent === 'Undo pair'), false);
+})().catch((error) => { console.error(error); process.exit(1); });
+""")
+
+    def test_the_thread_says_who_wrote_to_whom_and_whether_it_arrived_as_plain_text(self):
+        self.run_node(r"""
+const hostile = '<img src=x onerror=alert(1)>';
+const steps = [{ step_id: 'S1', position: 1 }, { step_id: 'S2', position: 2 }];
+const message = (state, reason = null) => ({ from_step_id: 'S1', to_step_id: 'S2', state, reason, body: hostile,
+  created_at: '2026-12-23T13:36:28+00:00' });
+const node = renderPeerMessages([message('sent')], steps);
+assert.match(node.textContent, /Step 1 to step 2/);
+assert.ok(node.textContent.includes(hostile));
+assert.equal(all(node, (item) => item.tagName === 'img').length, 0);
+const label = (...args) => peerMessageStatus(message(...args), 2)[1];
+assert.deepEqual(['sent', 'waiting', 'sending', 'unknown_sent'].map((state) => label(state)),
+  ['Sent', 'Waiting to be sent', 'Sending', 'Not sure it arrived']);
+assert.equal(label('undeliverable', 'peer_finished'), 'Not sent: step 2 had already ended');
+assert.equal(label('undeliverable', 'task_not_found'), 'Not sent: refused');
+""")
+
+    def test_allowing_more_messages_posts_once_per_click(self):
+        self.run_node(r"""
+(async () => {
+  const node = renderPeerLimit(step(titleOnly, { peer_usage: { limit: 5 } }), { position: 1 }, 'T-1');
+  assert.match(node.textContent, /used all 5 messages to step 1/);
+  await click(node, 'Allow 5 more');
+  assertPost('steps/T-1.S2/peer-allow', { extra: 5 });
+  assert.equal(calls.length, 1);
+  assert.equal(button(node, 'Allow 5 more').disabled, false);
+})().catch((error) => { console.error(error); process.exit(1); });
+""")
+
+
+if __name__ == "__main__":
+    unittest.main()

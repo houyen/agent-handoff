@@ -836,7 +836,7 @@ button, input, select, textarea {
 .stalled-details summary { min-height: 24px; cursor: pointer; }
 .stalled-details p { margin-top: var(--space-2); }
 
-.mailbox-messages {
+.mailbox-messages, .peer-limit {
   border-color: var(--attention-border);
   background: var(--attention-surface);
 }
@@ -858,6 +858,12 @@ button, input, select, textarea {
   margin-top: var(--space-2);
   white-space: pre-wrap;
   overflow-wrap: anywhere;
+}
+.peer-messages { margin: 0; padding: 0; list-style: none; }
+.peer-message + .peer-message {
+  margin-top: var(--space-3);
+  padding-top: var(--space-3);
+  border-top: 1px solid var(--border);
 }
 .message-reply, .verdict-accept-form {
   display: grid;

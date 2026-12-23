@@ -408,6 +408,7 @@ def board_overview(
                 "active_label": derived["active_label"],
                 "agent": derived["active_agent"],
                 "step_states": derived["step_states"],
+                "peer_activity": peers.activity(conn, task["task_id"]),
                 "held": derived["held"],
             }
         )
@@ -462,7 +463,7 @@ def card_detail(board: Board, task_id: str) -> dict:
             "intent": intents.intent_view(conn, latest["intent_key"]) if latest else None,
             "done": _step_done(conn, step["step_id"]),
             "edit": capabilities[step["step_id"]],
-            "peer_messages": peers.usage(conn, step["step_id"]) if step["peer_step_id"] else None,
+            "peer_usage": peers.usage(conn, step["step_id"]) if step["peer_step_id"] else None,
         })
 
     artifacts = []
@@ -542,6 +543,7 @@ def card_detail(board: Board, task_id: str) -> dict:
         "artifacts": artifacts,
         "decisions": decisions,
         "comments": comments,
+        "peer_messages": board.peer_messages(task_id),
         "checks": board.repo_checks(task_id),
     }
 

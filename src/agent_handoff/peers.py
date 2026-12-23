@@ -295,6 +295,13 @@ def settle_interrupted(conn: sqlite3.Connection) -> int:
     ).rowcount
 
 
+def activity(conn: sqlite3.Connection, task_id: str) -> str | None:
+    """Changes whenever a message of the card is stored or moves on, so an open page knows to reload."""
+    states = [row["state"] for row in conn.execute(
+        "SELECT state FROM peer_messages WHERE task_id = ? ORDER BY seq", (task_id,))]
+    return ",".join(states) or None
+
+
 def list_messages(conn: sqlite3.Connection, task_id: str) -> list[dict]:
     return [
         {

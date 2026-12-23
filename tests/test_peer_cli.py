@@ -74,7 +74,7 @@ class PeerCommandTest(ServiceCase):
         self.board("--allow-more", "2")
         self.assertEqual(self.board("--allow-more", "2")["result"]["limit"], 9)
         steps = self.result("GET", f"/api/tasks/{self.task}")["steps"]
-        self.assertEqual(steps[0]["peer_messages"], {"used": 0, "limit": 9, "wants_more": False})
+        self.assertEqual(steps[0]["peer_usage"], {"used": 0, "limit": 9, "wants_more": False})
 
     def test_messages_are_listed_for_the_user(self):
         self.board("--with", self.two)
@@ -83,6 +83,9 @@ class PeerCommandTest(ServiceCase):
         attempt = self.seed.latest_step_attempt(self.one)["attempt_id"]
         self.seed.add_peer_message(attempt, "fields: id")
         self.assertEqual([m["body"] for m in self.board("--messages")["result"]["messages"]], ["fields: id"])
+        self.assertEqual([m["body"] for m in self.result("GET", f"/api/tasks/{self.task}")["peer_messages"]], ["fields: id"])
+        cards = [c for column in self.result("GET", "/api/board")["columns"].values() for c in column]
+        self.assertEqual([c["peer_activity"] for c in cards], ["waiting"])
         token = self.seed.write_capability(self.task, attempt, "implementer")
         self.assertEqual(self.error_code("POST", f"/api/tasks/{self.task}/steps/{self.one}/peer-allow",
                                          {"extra": 5, "event_id": "e"}, token=token, status=403), "forbidden")
