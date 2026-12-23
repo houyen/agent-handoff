@@ -90,6 +90,11 @@ class SenderTerminalTest(TempDirTestCase):
     def setUp(self):
         super().setUp()
         self.home.mkdir(parents=True)
+        # The suite itself may run inside an Orca terminal; these cases are about a service that does not.
+        outside = mock.patch.dict(os.environ)
+        outside.start()
+        self.addCleanup(outside.stop)
+        os.environ.pop("ORCA_TERMINAL_HANDLE", None)
         self.live: list[dict] = []
         self.created = 0
 
@@ -143,6 +148,30 @@ class SenderTerminalTest(TempDirTestCase):
         sender = SenderTerminal(OrcaCli(binary="/fake/orca", runner=broken), self.home / "sender.json",
                                 default_worktree=lambda: self.worktree)
         self.assertIsNone(sender.handle())
+
+    def test_inside_an_orca_terminal_that_terminal_is_the_sender(self):
+        with mock.patch.dict(os.environ, {"ORCA_TERMINAL_HANDLE": "term_here"}):
+            sender = self.make()
+            cli = OrcaCli(binary="/fake/orca", runner=self.runner, sender=sender.handle, require_sender=True)
+            cli.call("orchestration", "run-create", "--objective", "x")
+        self.assertEqual(len(self.runner.calls), 1)  # nothing listed, nothing opened
+        argv = self.runner.calls[0]
+        self.assertEqual(argv[argv.index("--from") + 1], "term_here")
+        self.assertFalse((self.home / "sender.json").exists())
+
+    def test_inside_an_orca_terminal_the_remembered_handle_is_kept_for_the_other_service(self):
+        self.assertEqual(self.make().handle(), "term_new1")
+        before = (self.home / "sender.json").read_bytes()
+        with mock.patch.dict(os.environ, {"ORCA_TERMINAL_HANDLE": "term_here"}):
+            self.assertEqual(self.make().handle(), "term_here")
+        self.assertEqual((self.home / "sender.json").read_bytes(), before)
+        self.assertEqual(self.make().handle(), "term_new1")
+        self.assertEqual(self.created, 1)
+
+    def test_a_blank_terminal_variable_counts_as_outside_orca(self):
+        for blank in ("", "  "):
+            with mock.patch.dict(os.environ, {"ORCA_TERMINAL_HANDLE": blank}):
+                self.assertEqual(self.make().handle(), "term_new1")
 
     def test_wired_into_the_cli_it_names_the_board_terminal(self):
         sender = self.make()

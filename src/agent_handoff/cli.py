@@ -830,7 +830,7 @@ def _run_serve(args: argparse.Namespace) -> dict:
         }
 
     from .orca_cli import OrcaCli
-    from .sender_terminal import SenderTerminal
+    from .sender_terminal import SenderTerminal, discard_typed_input
 
     sender = None
     sender_lock = threading.Lock()
@@ -884,8 +884,9 @@ def _run_serve(args: argparse.Namespace) -> dict:
     stop = threading.Event()
     for sig in (signal.SIGINT, signal.SIGTERM):
         signal.signal(sig, lambda *_: stop.set())
-    stop.wait()
-    service.stop()
+    with discard_typed_input():
+        stop.wait()
+        service.stop()
     return {"stopped": True}
 
 
