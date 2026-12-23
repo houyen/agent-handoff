@@ -55,6 +55,47 @@ agent-handoff serve --no-dispatch
 
 `serve` prints a local URL such as `http://127.0.0.1:8765/#token=...`. Open it in your browser to view the board. The token is kept in `service.json` in the data folder (mode 0600), so the URL stays the same across restarts; `agent-handoff serve --print-url` prints it again without starting a server, and deleting that file issues a new token on the next start. You can create cards (**New card**) and add steps from the page, read text artifacts inline, and record decisions; adding a card or a step never starts an agent. (`--no-dispatch` records intents without sending them to Orca.)
 
+## Architecture
+
+```mermaid
+flowchart TB
+  ui["Web UI<br/>Kanban page, plain JS"]
+  cli["CLI<br/>agent-handoff"]
+  service["Web service<br/>127.0.0.1, token checked"]
+  board["Board<br/>Tasks, attempts, rules"]
+  store[("Data folder<br/>SQLite and blobs")]
+  dispatcher["Dispatcher<br/>Sends, recovers, checks"]
+  worktrees["Worktree manager<br/>One copy per write"]
+  transport["Session transports<br/>One adapter boundary"]
+  orca(["Orca<br/>Terminals and workers"])
+  agent(["Coding agent<br/>Claude, Codex, agy"])
+  ui -->|"HTTP + user token"| service
+  cli -->|"board commands"| service
+  cli -->|"Local commands"| board
+  service -->|"Read / write"| board
+  board -->|"Transactions"| store
+  dispatcher -->|"Claim, record state"| board
+  dispatcher -->|"Prepare copy"| worktrees
+  dispatcher -->|"Send once"| transport
+  transport -->|"orca CLI"| orca
+  transport -->|"Headless process"| agent
+  orca -->|"Runs session"| agent
+  agent -->|"Report result"| service
+```
+
+- **Board** holds the rules. The web service and the local commands both go through it; `agent-handoff board ...` goes through the web service instead.
+- **Dispatcher** runs inside `agent-handoff serve` and is the only part that sends work to an agent. It sends each attempt once. If delivery cannot be proven, the attempt waits as `unknown_sent` and is never resent automatically.
+- **Session transports** are the only code that talks to an agent host: an open Orca terminal, a new Orca worker, or a headless process.
+- **Coding agents** report back to the web service with a token made for that one attempt.
+
+| Path | Contents |
+|---|---|
+| `src/agent_handoff/` | The Python package: board, web service, dispatcher, transports and CLI |
+| `src/agent_handoff/web/` | The web UI (HTML, CSS and JavaScript, no build step) |
+| `src/agent_handoff/migrations/` | SQLite schema migrations |
+| `roles/` | The brief given to each role |
+| `tests/` | Unit tests |
+
 ## Core Features
 
 ### Cards, Steps, and Roles
