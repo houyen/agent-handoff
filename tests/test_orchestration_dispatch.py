@@ -646,10 +646,20 @@ class InboxWatchAndReplyTest(OrchestrationBase):
         self.assertEqual(status["status"], "needs_user")
         self.assertEqual(status["step_states"], ["attention"])
         self.assertTrue(any("agent question: Which branch should I target?" in r for r in status["reasons"]), status["reasons"])
-        self.assertTrue(any("agent escalation: Worker stopped without reporting" in r for r in status["reasons"]), status["reasons"])
+        self.assertTrue(any("the agent paused, no result yet" in r for r in status["reasons"]), status["reasons"])
 
         # Polling again does not report the same messages as newly surfaced.
         self.assertEqual(self.dispatcher.watch_inbox(), [])
+
+    def test_a_lost_worker_is_still_shown_as_an_escalation_not_a_pause(self):
+        self.orca.add_inbox_message(
+            self.run_id, "escalation", "Worker is gone.",
+            dispatch_id=self.dispatch_id, subject="Worker lost without reporting",
+        )
+        self.dispatcher.watch_inbox()
+        reasons = self.card_status()["reasons"]
+        self.assertTrue(any("agent escalation: Worker lost without reporting" in r for r in reasons), reasons)
+        self.assertFalse(any("paused" in r for r in reasons), reasons)
 
     def test_watch_inbox_ignores_already_replied_threads_and_clears_on_completion(self):
         q = self.orca.add_inbox_message(

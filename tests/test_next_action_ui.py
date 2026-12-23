@@ -41,6 +41,8 @@ for (const [steps, text, kind, stepId = null, messageId = null] of [
   [[done, waiting, running, failed, stopped, reconcile, asking], 'Step 7: the agent is asking you', 'answer', 'S-7', 'M-7'],
   [[step(1, { ...sent('running'), messages: [{ type: 'question', message_id: 'M-1' }] })],
     'Step 1: the agent is asking you', 'answer', 'S-1', 'M-1'],
+  [[step(1, { ...sent('running'), messages: [{ type: 'escalation', subject: 'Worker stopped without reporting', message_id: 'M-1' }] })],
+    'Step 1: the agent paused, reply to continue', 'answer', 'S-1', 'M-1'],
   [[done, waiting, running, failed, stopped, reconcile], 'Step 5: the agent stopped', 'show', 'S-5'],
   [[done, waiting, running, failed, reconcile], 'Step 6: check before sending again', 'show', 'S-6'],
   [[done, waiting, running, failed], 'Step 4 failed', 'retry', 'S-4'],
@@ -60,7 +62,8 @@ for (const [steps, text, kind, stepId = null, messageId = null] of [
 
     def test_drawer_actions_jump_and_send_shortcuts_prepare_the_form(self):
         source = (
-            extract("function drawerDisclosure", "function renderStalled")
+            extract("// The host sends this subject", "function statusIcon")
+            + extract("function drawerDisclosure", "function renderStalled")
             + extract("function renderMessages", "async function replyToMessage")
             + extract("function targetUnavailable(item)", "function renderComments(")
             + extract("function syncSelectTitle", "$('repo').addEventListener")
@@ -331,7 +334,7 @@ assert.equal(field('target').value, '1');
 
     def test_step_results_use_attempt_links_and_finished_steps_remember_open_state_per_card(self):
         self.run_node(
-            extract("function drawerDisclosure", "function renderStalled")
+            extract("// The host sends this subject", "function statusIcon") + extract("function drawerDisclosure", "function renderStalled")
             + extract("function renderArtifact", "// A target is a live terminal"),
             r"""
 const create = document.createElement;

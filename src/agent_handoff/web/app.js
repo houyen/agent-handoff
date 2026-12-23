@@ -486,6 +486,7 @@ function reasonStatus(reason) {
   if (/sign in/i.test(reason)) return ['stalled', 'Sign-in required'];
   if (/stopped without finishing/i.test(reason)) return ['stalled', 'Agent stopped'];
   if (/agent question/i.test(reason)) return ['attention', 'Question'];
+  if (/agent paused/i.test(reason)) return ['attention', 'Agent paused'];
   if (/agent escalation/i.test(reason)) return ['attention', 'Escalation'];
   if (/: failed$|: cancelled$/i.test(reason)) return ['failed', /failed$/i.test(reason) ? 'Attempt failed' : 'Attempt cancelled'];
   if (/: a decision is needed$/i.test(reason)) return ['attention', 'Decision needed'];
@@ -510,7 +511,7 @@ function attemptStatus(attempt) {
   if (attempt.state === 'queued' && attempt.held) return ['waiting', holdLabel(attempt.held)];
   if (attempt.messages?.length) {
     if (attempt.messages.some((msg) => msg.type === 'question')) return ['attention', 'Question'];
-    if (!attempt.stalled) return ['attention', 'Escalation'];
+    if (!attempt.stalled) return ['attention', attempt.messages.every(isPause) ? 'Agent paused' : 'Escalation'];
   }
   if (attempt.stalled) return ['stalled', 'Stalled'];
   const tones = { running: 'running', claimed: 'running', unknown_sent: 'attention', succeeded: 'done', failed: 'failed', cancelled: 'failed' };
@@ -534,6 +535,11 @@ function holdLabel({ reason, until }) {
     paused: 'Waiting: Codex is paused',
   };
   return labels[reason] || 'Queued';
+}
+// The host sends this subject when a worker ended its turn with the task still open: a pause, not an error.
+const PAUSED_SUBJECT = 'Worker stopped without reporting';
+function isPause(message) {
+  return message?.type === 'escalation' && (message.subject || '').trim() === PAUSED_SUBJECT;
 }
 function statusIcon(tone, className = 'status-icon') {
   return h('span', { className: `${className} tone-${tone}`, 'aria-hidden': 'true', text: statusIcons[tone] });
@@ -867,7 +873,7 @@ function nextAction(data, steps = liveSteps(data).map(stepProgress)) {
     ({ text, kind, stepId: step?.step_id ?? null, messageId });
   if (!steps.length) return result('Add a step to start', 'add');
   const asking = steps.find(({ message }) => message);
-  if (asking) return result(`Step ${asking.step.position}: the agent is asking you`, 'answer', asking.step, asking.message.message_id);
+  if (asking) return result(`Step ${asking.step.position}: ${isPause(asking.message) ? 'the agent paused, reply to continue' : 'the agent is asking you'}`, 'answer', asking.step, asking.message.message_id);
   const stopped = steps.find(({ attempt }) => attempt?.stalled || attempt?.primary_action === 'reconcile');
   if (stopped) return result(`Step ${stopped.step.position}: ${stopped.attempt.stalled ? 'the agent stopped' : 'check before sending again'}`, 'show', stopped.step);
   const failed = steps.find(({ step, attempt }) => step.role !== 'user' && failedAttempt(attempt));
@@ -1516,7 +1522,8 @@ async function updateAttemptControl(attemptId, action, button, message) {
 function renderMessages(attempt, replies = new Map()) {
   const items = (attempt.messages || []).map((msg) => {
     const isEscalation = msg.type === 'escalation';
-    const label = isEscalation ? 'Escalation' : 'Question';
+    const paused = isPause(msg);
+    const label = paused ? 'Agent paused' : isEscalation ? 'Escalation' : 'Question';
     const textarea = h('textarea', {
       id: `reply-${msg.message_id}`,
       className: 'message-reply-input',
@@ -1538,7 +1545,7 @@ function renderMessages(attempt, replies = new Map()) {
     return h('div', { className: `message-card message-${isEscalation ? 'escalation' : 'question'}` },
       h('div', { className: 'message-header' },
         h('span', { className: 'badge message-badge', text: label }),
-        msg.subject ? h('strong', { className: 'message-subject', text: msg.subject }) : null,
+        msg.subject ? h('strong', { className: 'message-subject', text: paused ? 'The agent ended its turn, no result yet' : msg.subject }) : null,
         msg.created_at ? h('span', { className: 'meta', text: msg.created_at }) : null),
       msg.body ? h('p', { className: 'message-body', text: msg.body }) : null,
       h('div', { className: 'message-reply' },

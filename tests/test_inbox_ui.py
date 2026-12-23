@@ -70,7 +70,9 @@ const findAll = (node, predicate, out = []) => {
     def test_reason_status_recognizes_question_and_escalation(self):
         self.run_node(r"""
 assert.deepEqual(reasonStatus('step 2: agent question: Which branch?'), ['attention', 'Question']);
-assert.deepEqual(reasonStatus('step 2: agent escalation: Worker stopped without reporting'), ['attention', 'Escalation']);
+assert.deepEqual(reasonStatus('step 2: agent escalation: Worker lost without reporting'), ['attention', 'Escalation']);
+assert.deepEqual(reasonStatus('step 2: the agent paused, no result yet'), ['attention', 'Agent paused']);
+assert.deepEqual(attemptStatus({ state: 'running', label: 'Running', messages: [{ type: 'escalation', subject: 'Worker stopped without reporting' }] }), ['attention', 'Agent paused']);
 assert.deepEqual(attemptStatus({ state: 'running', label: 'Running', messages: [{ type: 'question' }] }), ['attention', 'Question']);
 assert.deepEqual(attemptStatus({ state: 'running', label: 'Running', messages: [{ type: 'escalation' }] }), ['attention', 'Escalation']);
 """)
@@ -93,7 +95,8 @@ assert.deepEqual(attemptStatus({ state: 'running', label: 'Running', messages: [
   const cards = findAll(node, (n) => byClass(n, 'message-card'));
   assert.equal(cards.length, 2);
   assert.match(cards[0].textContent, /Question/);
-  assert.match(cards[1].textContent, /Escalation/);
+  assert.match(cards[1].textContent, /Agent paused/);
+  assert.doesNotMatch(cards[1].textContent, /Escalation|without reporting/);
 
   // Question reply flow: disabled until text is entered, disables during send, reloads detail & board.
   const qInput = find(cards[0], (n) => n.tagName === 'textarea');

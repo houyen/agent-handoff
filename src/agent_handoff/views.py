@@ -201,9 +201,19 @@ def agent_label(shown: dict) -> str | None:
     return None if not ref or ref.startswith("pool:") else ref
 
 
+# Subject the Orca host puts on that notice; web/app.js matches the same text.
+PAUSED_SUBJECT = "Worker stopped without reporting"
+
+
 def _step_done(conn: sqlite3.Connection, step_id: str) -> dict | None:
     row = conn.execute("SELECT value FROM settings WHERE key = ?", (f"step_done:{step_id}",)).fetchone()
     return json.loads(row["value"]) if row else None
+
+
+def _is_pause(message: dict) -> bool:
+    """The host reports a worker that ended its turn with the task still open. That is a pause, not an error:
+    the agent may be waiting on purpose. A lost or failed worker arrives with another subject."""
+    return message.get("type") == "escalation" and str(message.get("subject") or "").strip() == PAUSED_SUBJECT
 
 
 def _message_preview(message: dict, limit: int = 90) -> str:
@@ -276,6 +286,8 @@ def derive_status(conn: sqlite3.Connection, task_id: str, board: Board | None = 
                 if msg_type == "question":
                     preview = _message_preview(msg)
                     reasons.append(f"step {position}: agent question: {preview}" if preview else f"step {position}: agent question")
+                elif _is_pause(msg):
+                    reasons.append(f"step {position}: the agent paused, no result yet")
                 elif msg_type == "escalation":
                     preview = _message_preview(msg)
                     reasons.append(
