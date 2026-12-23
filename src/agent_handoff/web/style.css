@@ -836,7 +836,7 @@ button, input, select, textarea {
 .stalled-details summary { min-height: 24px; cursor: pointer; }
 .stalled-details p { margin-top: var(--space-2); }
 
-.mailbox-messages, .peer-limit {
+.mailbox-messages, .peer-limit, .peer-overlap {
   border-color: var(--attention-border);
   background: var(--attention-surface);
 }
@@ -864,6 +864,14 @@ button, input, select, textarea {
   margin-top: var(--space-3);
   padding-top: var(--space-3);
   border-top: 1px solid var(--border);
+}
+.peer-overlaps > * + * { margin-top: var(--space-2); }
+.peer-overlap-files {
+  margin: 0;
+  padding-left: 20px;
+  font-family: ui-monospace, monospace;
+  font-size: 13px;
+  overflow-wrap: anywhere;
 }
 .message-reply, .verdict-accept-form {
   display: grid;

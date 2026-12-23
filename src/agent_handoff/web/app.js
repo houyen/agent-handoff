@@ -785,7 +785,8 @@ function renderDetail(data, targetData, banner, activeSteps = liveSteps(data), r
   const { resultsByStep, unlinked } = stepResults(activeSteps, artifacts);
   const openSteps = openFinishedSteps.get(task.task_id) || new Set();
   openFinishedSteps.set(task.task_id, openSteps);
-  const stepSection = h('section', {}, h('h3', { text: 'Steps' }), steps.length
+  const stepSection = h('section', {}, h('h3', { text: 'Steps' }),
+    data.peer_overlaps?.length ? renderPeerOverlaps(data.peer_overlaps, steps) : null, steps.length
     ? h('ol', { className: 'timeline', role: 'list' }, steps.map((step) => {
       const item = progressById.get(step.step_id);
       if (!item) return renderStep(step);
@@ -1040,6 +1041,38 @@ function renderStepSendLabel(step, due, partner) {
   return null;
 }
 // End Drawer action shortcuts
+
+const PEER_OVERLAP_LIMIT = 5;
+function overlapPositions(entry, steps = []) {
+  if (Array.isArray(entry.positions) && entry.positions.length >= 2) return entry.positions;
+  return (entry.step_ids || []).map((id) => steps.find((step) => step.step_id === id)?.position ?? '?');
+}
+function renderPeerOverlaps(overlaps, steps = []) {
+  const entries = (overlaps || []).filter((entry) => entry && (entry.unreadable || entry.files?.length));
+  if (!entries.length) return null;
+  return h('div', { className: 'peer-overlaps' }, entries.map((entry) => {
+    const [first, second] = overlapPositions(entry, steps);
+    if (entry.unreadable) {
+      return h('div', { className: 'alert peer-overlap' },
+        h('p', {}, h('strong', { text: `Could not compare the changes of steps ${first} and ${second}.` })),
+        h('p', { className: 'note', text: 'Check both diffs by hand before applying the second one.' }));
+    }
+    const files = entry.files;
+    const shown = files.slice(0, PEER_OVERLAP_LIMIT);
+    const remaining = files.length - shown.length;
+    const heading = files.length === 1
+      ? `Steps ${first} and ${second} changed the same file.`
+      : `Steps ${first} and ${second} changed the same ${files.length} files.`;
+    const guidance = files.length === 1
+      ? 'Join the two diffs by hand for this file before applying the second one.'
+      : 'Join the two diffs by hand for these files before applying the second one.';
+    return h('div', { className: 'alert peer-overlap' },
+      h('p', {}, h('strong', { text: heading })),
+      h('ul', { className: 'peer-overlap-files' }, shown.map((file) => h('li', { text: file }))),
+      remaining > 0 ? h('p', { className: 'note', text: `And ${remaining} more file${remaining === 1 ? '' : 's'}.` }) : null,
+      h('p', { className: 'note', text: guidance }));
+  }));
+}
 
 function nullNode() { return document.createTextNode(''); }
 function renderStep(step, chooseStep, sendLabel, results = [], openSteps = null, cardData, replies) {

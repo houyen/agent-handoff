@@ -1,4 +1,4 @@
-"""Peer steps on the page: what waiting looks like, pairing, the message thread and allowing more messages."""
+"""Peer steps on the page: waiting, pairing, the message thread, allowing more messages and shared-file warnings."""
 
 import shutil
 import unittest
@@ -96,6 +96,96 @@ assert.equal(label('undeliverable', 'task_not_found'), 'Not sent: refused');
   assert.equal(calls.length, 1);
   assert.equal(button(node, 'Allow 5 more').disabled, false);
 })().catch((error) => { console.error(error); process.exit(1); });
+""")
+
+    def test_shared_files_warning_shows_in_steps_section_and_caps_long_lists(self):
+        self.run_node(r"""
+const one = step(titleOnly, { step_id: 'T-1.S1', position: 1, title: 'Server', peer_step_id: 'T-1.S2' });
+const two = step(titleOnly, { step_id: 'T-1.S2', position: 2, title: 'Page', peer_step_id: 'T-1.S1' });
+const stepsSection = () => find($('detail-content'),
+  (node) => node.tagName === 'section' && find(node, (child) => child.tagName === 'h3' && child.textContent === 'Steps'));
+
+renderDetail({ ...dataFor([one, two]), peer_overlaps: [] }, { available: true });
+assert.equal(find(stepsSection(), (node) => byClass(node, 'peer-overlap')), undefined);
+
+renderDetail(dataFor([one, two]), { available: true });
+assert.equal(find(stepsSection(), (node) => byClass(node, 'peer-overlap')), undefined);
+assert.equal(renderPeerOverlaps([]), null);
+assert.equal(renderPeerOverlaps(undefined), null);
+assert.equal(renderPeerOverlaps([{ step_ids: ['T-1.S1', 'T-1.S2'], positions: [1, 2], files: [], unreadable: false }]), null);
+
+renderDetail({
+  ...dataFor([one, two]),
+  peer_overlaps: [{ step_ids: ['T-1.S1', 'T-1.S2'], positions: [1, 2], files: ['src/app.py'], unreadable: false }],
+}, { available: true });
+const single = find(stepsSection(), (node) => byClass(node, 'peer-overlap'));
+assert.ok(single);
+assert.match(single.textContent, /Steps 1 and 2 changed the same file/);
+assert.match(single.textContent, /Join the two diffs by hand/i);
+assert.deepEqual(all(single, (node) => node.tagName === 'li').map((node) => node.textContent), ['src/app.py']);
+assert.doesNotMatch(single.textContent, /more file/);
+
+const five = renderPeerOverlaps([{
+  step_ids: ['T-1.S1', 'T-1.S2'], positions: [1, 2],
+  files: ['a.py', 'b.py', 'c.py', 'd.py', 'e.py'], unreadable: false,
+}]);
+assert.deepEqual(all(five, (node) => node.tagName === 'li').map((node) => node.textContent),
+  ['a.py', 'b.py', 'c.py', 'd.py', 'e.py']);
+assert.doesNotMatch(five.textContent, /more file/);
+
+const six = renderPeerOverlaps([{
+  step_ids: ['T-1.S1', 'T-1.S2'], positions: [1, 2],
+  files: ['a.py', 'b.py', 'c.py', 'd.py', 'e.py', 'f.py'], unreadable: false,
+}]);
+assert.deepEqual(all(six, (node) => node.tagName === 'li').map((node) => node.textContent),
+  ['a.py', 'b.py', 'c.py', 'd.py', 'e.py']);
+assert.match(six.textContent, /And 1 more file\./);
+assert.ok(!six.textContent.includes('f.py'));
+
+const seven = renderPeerOverlaps([{
+  step_ids: ['T-1.S1', 'T-1.S2'], positions: [1, 2],
+  files: ['f1.py', 'f2.py', 'f3.py', 'f4.py', 'f5.py', 'f6.py', 'f7.py'], unreadable: false,
+}]);
+assert.match(seven.textContent, /Steps 1 and 2 changed the same 7 files/);
+assert.deepEqual(all(seven, (node) => node.tagName === 'li').map((node) => node.textContent),
+  ['f1.py', 'f2.py', 'f3.py', 'f4.py', 'f5.py']);
+assert.match(seven.textContent, /And 2 more files\./);
+assert.ok(!seven.textContent.includes('f6.py'));
+assert.ok(!seven.textContent.includes('f7.py'));
+
+const pairs = renderPeerOverlaps([
+  { step_ids: ['T-1.S1', 'T-1.S2'], positions: [1, 2], files: ['a.py'], unreadable: false },
+  { step_ids: ['T-1.S3', 'T-1.S4'], positions: [3, 4], files: ['b.py', 'c.py'], unreadable: false },
+]);
+assert.equal(all(pairs, (node) => byClass(node, 'peer-overlap')).length, 2);
+assert.match(pairs.textContent, /Steps 1 and 2/);
+assert.match(pairs.textContent, /Steps 3 and 4/);
+""")
+
+    def test_unreadable_overlap_and_hostile_filenames_render_as_plain_text(self):
+        self.run_node(r"""
+const hostile = '<img src=x onerror=alert(1)>';
+const spaced = 'docs/my notes.md';
+const safe = renderPeerOverlaps([{
+  step_ids: ['T-1.S1', 'T-1.S2'], positions: [1, 2],
+  files: [hostile, spaced], unreadable: false,
+}]);
+assert.deepEqual(all(safe, (node) => node.tagName === 'li').map((node) => node.textContent), [hostile, spaced]);
+assert.equal(all(safe, (node) => node.tagName === 'img').length, 0);
+
+const one = step(titleOnly, { step_id: 'T-1.S1', position: 1, title: 'Server', peer_step_id: 'T-1.S2' });
+const two = step(titleOnly, { step_id: 'T-1.S2', position: 2, title: 'Page', peer_step_id: 'T-1.S1' });
+renderDetail({
+  ...dataFor([one, two]),
+  peer_overlaps: [{ step_ids: ['T-1.S1', 'T-1.S2'], positions: [1, 2], files: [], unreadable: true }],
+}, { available: true });
+const stepsSection = find($('detail-content'),
+  (node) => node.tagName === 'section' && find(node, (child) => child.tagName === 'h3' && child.textContent === 'Steps'));
+const warning = find(stepsSection, (node) => byClass(node, 'peer-overlap'));
+assert.ok(warning);
+assert.match(warning.textContent, /Could not compare the changes of steps 1 and 2/i);
+assert.match(warning.textContent, /by hand/i);
+assert.equal(all(warning, (node) => node.tagName === 'li').length, 0);
 """)
 
 

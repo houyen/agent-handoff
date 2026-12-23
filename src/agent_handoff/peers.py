@@ -10,12 +10,15 @@ Every function here runs inside a transaction opened by `Board`.
 from __future__ import annotations
 
 import json
+import re
 import sqlite3
 from datetime import datetime
+from pathlib import Path
 
-from . import intents
+from . import attempt_worktrees, intents
 from .attempts import ACTIVE_STATES, TERMINAL_STATES
-from .errors import BoardError, InvalidInput, NotFound
+from .blobs import blob_path, verify_blob
+from .errors import ArtifactMissing, BoardError, ChecksumMismatch, InvalidInput, NotFound
 from .store import utc_now
 
 EXCLUDED_ROLES = frozenset({"verifier", "user"})
@@ -25,6 +28,8 @@ MAX_EXTRA_MESSAGES = 20
 # How long an agent must have been seen idle, counted from the last message it got, before it counts as paused.
 # A message wakes an idle agent within seconds; one that arrives mid-turn is read when that turn ends.
 QUIET_SECONDS = 60
+# A captured diff bigger than this is not read when the card opens (the board itself stops at 5 MB).
+MAX_DIFF_BYTES = 8 * 1024 * 1024
 HARD_STOPS = frozenset({"quota", "auth"})  # causes no peer message can fix
 # An attempt nobody has picked up yet has no agent that could write a message.
 SENDER_STATES = ACTIVE_STATES - {"queued"}
@@ -311,3 +316,142 @@ def list_messages(conn: sqlite3.Connection, task_id: str) -> list[dict]:
         }
         for row in conn.execute("SELECT * FROM peer_messages WHERE task_id = ? ORDER BY seq", (task_id,))
     ]
+
+
+class UnreadableDiff(Exception):
+    """A captured diff that cannot be compared: missing, changed, too large or not a diff."""
+
+
+_C_ESCAPES = {"a": 7, "b": 8, "t": 9, "n": 10, "v": 11, "f": 12, "r": 13, '"': 34, "\\": 92}
+
+
+def _unquote(token: str) -> str:
+    """A git path as printed in a diff header: plain, or in double quotes with C escapes and octal bytes."""
+    if len(token) < 2 or not (token.startswith('"') and token.endswith('"')):
+        return token
+    raw, body, i = bytearray(), token[1:-1], 0
+    while i < len(body):
+        char = body[i]
+        if char != "\\" or i + 1 >= len(body):
+            raw += char.encode("utf-8")
+            i += 1
+        elif body[i + 1] in "01234567":
+            digits = re.match(r"[0-7]{1,3}", body[i + 1:]).group(0)
+            raw.append(int(digits, 8) & 0xFF)
+            i += 1 + len(digits)
+        else:
+            code = _C_ESCAPES.get(body[i + 1])
+            raw += body[i + 1].encode("utf-8") if code is None else bytes([code])
+            i += 2
+    return raw.decode("utf-8", errors="replace")
+
+
+def _strip_prefix(path: str) -> str:
+    return path[2:] if path[:2] in ("a/", "b/") else path
+
+
+def _header_names(rest: str) -> set[str]:
+    """The path(s) in `diff --git <a> <b>`. Unquoted names may hold spaces, so split where both halves agree."""
+    if rest.startswith('"'):
+        quoted = re.match(r'"(?:[^"\\]|\\.)*"', rest)
+        if quoted is None:
+            return set()
+        first, other = quoted.group(0), rest[quoted.end():].strip()
+        return {_strip_prefix(_unquote(first)), _strip_prefix(_unquote(other))} - {""}
+    if rest.startswith("a/"):
+        for match in re.finditer(r" b/", rest):
+            left, right = rest[2:match.start()], rest[match.start() + 3:]
+            if left == right:
+                return {left}
+        cut = rest.rfind(" b/")
+        if cut > 0:
+            return {rest[2:cut], rest[cut + 3:]}
+    return set()
+
+
+def diff_paths(text: str) -> set[str]:
+    """Every path a unified `git diff` touches: added, deleted, changed, and both names of a rename or copy.
+
+    Only the header lines of each file block are read, so a changed line that looks like a header is not a file."""
+    paths: set[str] = set()
+    found_block = False
+    header: set[str] = set()
+    in_header = False
+    named = False
+
+    def close() -> None:
+        if not named:
+            paths.update(header)
+
+    for line in text.split("\n"):
+        if line.startswith("diff --git "):
+            if found_block:
+                close()
+            found_block, in_header, named = True, True, False
+            header = _header_names(line[len("diff --git "):].rstrip("\r"))
+        elif not in_header:
+            continue
+        elif line.startswith("@@") or line.startswith("Binary files") or line.startswith("GIT binary patch"):
+            in_header = False
+        elif line.startswith(("rename from ", "rename to ", "copy from ", "copy to ")):
+            paths.add(_unquote(line.split(" ", 2)[2].rstrip("\r")))
+            named = True
+        elif line.startswith(("--- ", "+++ ")):
+            name = line[4:].rstrip("\r").split("\t")[0]
+            if name != "/dev/null":
+                paths.add(_strip_prefix(_unquote(name)))
+                named = True
+    if found_block:
+        close()
+    if text.strip() and not found_block:
+        raise UnreadableDiff("not a git diff")
+    return paths
+
+
+def step_diff_files(conn: sqlite3.Connection, store, step_id: str) -> set[str] | None:
+    """Paths changed by the captured diff of the step's latest attempt; None when it has none yet.
+
+    Raises UnreadableDiff when a diff is recorded but cannot be read."""
+    attempt = intents.latest_step_attempt(conn, step_id)
+    worktree = attempt_worktrees.get(conn, attempt["attempt_id"]) if attempt else None
+    if worktree is None or worktree["diff_artifact_id"] is None:
+        return None
+    version = conn.execute(
+        "SELECT sha256, size_bytes FROM artifact_versions WHERE artifact_id = ? ORDER BY version DESC LIMIT 1",
+        (worktree["diff_artifact_id"],)).fetchone()
+    if version is None or version["size_bytes"] > MAX_DIFF_BYTES:
+        raise UnreadableDiff("missing or too large")
+    try:
+        verify_blob(store, version["sha256"])
+        data = Path(blob_path(store, version["sha256"])).read_bytes()
+    except (ArtifactMissing, ChecksumMismatch, OSError) as error:
+        raise UnreadableDiff(str(error)) from error
+    return diff_paths(data.decode("utf-8", errors="replace"))
+
+
+def overlaps(conn: sqlite3.Connection, store, steps: list[dict]) -> list[dict]:
+    """For each pair whose steps both have a captured diff: the files both changed (or that they could not be compared).
+
+    Pairs without a shared file, or with a diff not captured yet, give no entry. A card without a pair reads nothing."""
+    by_id = {step["step_id"]: step for step in steps}
+    found = []
+    for step in sorted(steps, key=lambda item: item["position"]):
+        other = by_id.get(step.get("peer_step_id"))
+        if other is None or other["position"] < step["position"]:
+            continue
+        results = []
+        for item in (step, other):
+            try:
+                results.append(step_diff_files(conn, store, item["step_id"]))
+            except UnreadableDiff:
+                results.append(UnreadableDiff)
+        if any(result is None for result in results):
+            continue  # a diff is not captured yet: nothing to compare
+        unreadable = UnreadableDiff in results
+        files = set() if unreadable else results[0] & results[1]
+        if not unreadable and not files:
+            continue
+        found.append({"step_ids": [step["step_id"], other["step_id"]],
+                      "positions": [step["position"], other["position"]],
+                      "files": sorted(files), "unreadable": unreadable})
+    return found

@@ -491,7 +491,7 @@ def card_detail(board: Board, task_id: str) -> dict:
             try:
                 verify_blob(board.store, versions[-1]["sha256"])
                 health = "ok"
-            except ArtifactMissing:
+            except (ArtifactMissing, OSError):  # gone, or the system will not open it
                 health = "missing"
             except ChecksumMismatch:
                 health = "corrupt"
@@ -544,6 +544,7 @@ def card_detail(board: Board, task_id: str) -> dict:
         "decisions": decisions,
         "comments": comments,
         "peer_messages": board.peer_messages(task_id),
+        "peer_overlaps": peers.overlaps(conn, board.store, steps),
         "checks": board.repo_checks(task_id),
     }
 
