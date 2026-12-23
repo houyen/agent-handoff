@@ -461,7 +461,15 @@ class Board:
                         attempt_id=attempt_id, detail={"chars": len(text), "remaining": result["remaining"]})
             return result
 
-        return self.store.run_idempotent(event_id, "peer.message", operation)
+        try:
+            return self.store.run_idempotent(event_id, "peer.message", operation)
+        except peers.PeerLimitReached:
+            with self.store.transaction() as conn:  # the refusal rolled back everything above
+                peers.note_limit_hit(conn, attempt_id)
+            raise
+
+    def peer_wait(self, attempt_id: str, step_id: str, mark: dict | None = None) -> dict | None:
+        return peers.wait_state(self.store.conn, attempt_id, step_id, mark)
 
     def allow_more_peer_messages(self, task_id: str, step_id: str, extra: int, event_id: str | None = None) -> dict:
         """The user's answer to a step that used all its messages."""

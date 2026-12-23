@@ -782,6 +782,14 @@ def attempt_view(conn: sqlite3.Connection, attempt_id: str) -> dict:
     except ValueError:
         quota_after = None
     messages = inbox_info(conn, attempt_id, row["state"])
+    peer = None
+    if row["state"] in ACTIVE_STATES:
+        from .peers import wait_state  # peers builds on this module
+
+        peer = wait_state(conn, attempt_id, row["step_id"])
+        if peer is not None and peer["status"] != "stuck":  # a pause here is normal: the peer will wake the agent
+            messages = [message for message in messages if not is_pause(message)]
+            stalled = None
     checks = check_info(conn, attempt_id, row["step_id"], row["state"], bool(acceptance))
     return {
         "attempt_id": row["attempt_id"],
@@ -810,6 +818,7 @@ def attempt_view(conn: sqlite3.Connection, attempt_id: str) -> dict:
         "stalled": stalled,
         "held": json.loads(held) if held else None,
         "messages": messages,
+        "peer": peer,
         "artifacts": attempt_artifacts(conn, attempt_id),
         "model_choice": _model_choice(events),
         "checks": checks,
@@ -928,6 +937,16 @@ def stall_info(conn: sqlite3.Connection, attempt_id: str, attempt_state: str) ->
     return {"since": mark["first_idle"], "idle_seconds": int(idle), "host_state": mark.get("host_state"),
             "stage": mark.get("stage"),
             "cause": mark.get("cause"), "excerpt": mark.get("excerpt")}
+
+
+# Subject the Orca host puts on that notice; web/app.js matches the same text.
+PAUSED_SUBJECT = "Worker stopped without reporting"
+
+
+def is_pause(message: dict) -> bool:
+    """The host reports a worker that ended its turn with the task still open. That is a pause, not an error:
+    the agent may be waiting on purpose. A lost or failed worker arrives with another subject."""
+    return message.get("type") == "escalation" and str(message.get("subject") or "").strip() == PAUSED_SUBJECT
 
 
 def inbox_info(conn: sqlite3.Connection, attempt_id: str, attempt_state: str) -> list[dict]:

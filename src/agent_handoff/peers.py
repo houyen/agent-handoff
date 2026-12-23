@@ -9,10 +9,12 @@ Every function here runs inside a transaction opened by `Board`.
 
 from __future__ import annotations
 
+import json
 import sqlite3
+from datetime import datetime
 
 from . import intents
-from .attempts import ACTIVE_STATES
+from .attempts import ACTIVE_STATES, TERMINAL_STATES
 from .errors import BoardError, InvalidInput, NotFound
 from .store import utc_now
 
@@ -20,6 +22,10 @@ EXCLUDED_ROLES = frozenset({"verifier", "user"})
 DEFAULT_MESSAGE_LIMIT = 5
 MAX_BODY_CHARS = 4000
 MAX_EXTRA_MESSAGES = 20
+# How long an agent must have been seen idle, counted from the last message it got, before it counts as paused.
+# A message wakes an idle agent within seconds; one that arrives mid-turn is read when that turn ends.
+QUIET_SECONDS = 60
+HARD_STOPS = frozenset({"quota", "auth"})  # causes no peer message can fix
 # An attempt nobody has picked up yet has no agent that could write a message.
 SENDER_STATES = ACTIVE_STATES - {"queued"}
 
@@ -115,6 +121,83 @@ def messages_used(conn: sqlite3.Connection, step_id: str) -> int:
     return conn.execute("SELECT COUNT(*) FROM peer_messages WHERE from_step_id = ?", (step_id,)).fetchone()[0]
 
 
+def note_limit_hit(conn: sqlite3.Connection, attempt_id: str) -> None:
+    """Remember that the step wanted to write more than it may, so the card can ask the user."""
+    row = conn.execute(
+        "SELECT i.step_id FROM attempts a JOIN dispatch_intents i ON i.intent_key = a.intent_key WHERE a.attempt_id = ?",
+        (attempt_id,)).fetchone()
+    conn.execute(
+        "INSERT INTO settings (key, value, updated_at) VALUES (?, ?, ?)"
+        " ON CONFLICT (key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
+        (f"peer_limit_hit:{row['step_id']}", str(message_limit(conn, row["step_id"])), utc_now()))
+
+
+def clear_limit_hit(conn: sqlite3.Connection, step_id: str) -> None:
+    conn.execute("DELETE FROM settings WHERE key = ?", (f"peer_limit_hit:{step_id}",))
+
+
+def limit_hit(conn: sqlite3.Connection, step_id: str) -> int | None:
+    """The limit the step ran into, until the user allows more or answers its agent."""
+    row = conn.execute("SELECT value FROM settings WHERE key = ?", (f"peer_limit_hit:{step_id}",)).fetchone()
+    return int(row["value"]) if row else None
+
+
+def _idle_mark(conn: sqlite3.Connection, attempt_id: str) -> dict | None:
+    row = conn.execute("SELECT value FROM settings WHERE key = ?", (f"stall:{attempt_id}",)).fetchone()
+    return json.loads(row["value"]) if row else None
+
+
+def _quiet(conn: sqlite3.Connection, attempt_id: str, mark: dict | None) -> bool:
+    """Seen idle for a while since it last had something to read. Uses check times only, never today's clock."""
+    if mark is None:
+        return False
+    since = datetime.fromisoformat(mark["first_idle"])
+    got = conn.execute(
+        "SELECT MAX(updated_at) AS at FROM peer_messages WHERE to_attempt_id = ? AND state IN ('sent', 'unknown_sent')",
+        (attempt_id,)).fetchone()["at"]
+    if got:
+        since = max(since, datetime.fromisoformat(got))
+    return (datetime.fromisoformat(mark["last_seen"]) - since).total_seconds() >= QUIET_SECONDS
+
+
+def wait_state(conn: sqlite3.Connection, attempt_id: str, step_id: str, mark: dict | None = None) -> dict | None:
+    """Whether an active attempt is waiting for its peer. None when its step has no peer.
+
+    status: working (not seen idle), waiting (idle, and the peer can still wake it), or stuck (idle, and nothing will
+    wake it but the user). `why` says what the peer did when that is the reason.
+    `mark` is the idle mark of this attempt when the caller has a newer one than the store."""
+    peer_id = peer_of(conn, step_id)
+    if peer_id is None:
+        return None
+    position = conn.execute("SELECT position FROM steps WHERE step_id = ?", (peer_id,)).fetchone()["position"]
+
+    def answer(status: str, why: str | None = None) -> dict:
+        return {"step_id": peer_id, "position": position, "status": status, "why": why}
+
+    mark = mark or _idle_mark(conn, attempt_id)
+    if mark is None:
+        return answer("working")
+    if mark.get("exited") or (mark.get("flagged") and mark.get("cause") in HARD_STOPS):
+        return answer("stuck")
+    if not _quiet(conn, attempt_id, mark):
+        return answer("waiting")
+    moving = {row["to_step_id"] for row in conn.execute(
+        "SELECT to_step_id FROM peer_messages WHERE state IN ('waiting', 'sending') AND to_step_id IN (?, ?)",
+        (step_id, peer_id))}
+    if step_id in moving:
+        return answer("waiting")
+    peer = intents.latest_step_attempt(conn, peer_id)
+    if conn.execute("SELECT 1 FROM settings WHERE key = ?", (f"step_done:{peer_id}",)).fetchone():
+        return answer("stuck", "already ended")
+    if peer is None:
+        return answer("stuck", "was not sent")
+    if peer["state"] in TERMINAL_STATES:
+        return answer("stuck", "already ended")
+    if peer_id not in moving and _quiet(conn, peer["attempt_id"], _idle_mark(conn, peer["attempt_id"])):
+        return answer("stuck", "paused too")
+    return answer("waiting")
+
+
 def allow_more(conn: sqlite3.Connection, task_id: str, step_id: str, extra: int) -> dict:
     if isinstance(extra, bool) or not isinstance(extra, int) or not 1 <= extra <= MAX_EXTRA_MESSAGES:
         raise InvalidInput(f"extra must be 1 to {MAX_EXTRA_MESSAGES}")
@@ -126,6 +209,7 @@ def allow_more(conn: sqlite3.Connection, task_id: str, step_id: str, extra: int)
         " ON CONFLICT (key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
         (f"peer_extra:{step_id}", str(total), utc_now()),
     )
+    clear_limit_hit(conn, step_id)
     return {"step_id": step_id, "limit": DEFAULT_MESSAGE_LIMIT + total, "used": messages_used(conn, step_id)}
 
 

@@ -12,7 +12,7 @@ import sqlite3
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-from . import intents
+from . import intents, peers
 from .blobs import quick_check, verify_blob
 from .errors import ArtifactMissing, ChecksumMismatch
 
@@ -201,19 +201,9 @@ def agent_label(shown: dict) -> str | None:
     return None if not ref or ref.startswith("pool:") else ref
 
 
-# Subject the Orca host puts on that notice; web/app.js matches the same text.
-PAUSED_SUBJECT = "Worker stopped without reporting"
-
-
 def _step_done(conn: sqlite3.Connection, step_id: str) -> dict | None:
     row = conn.execute("SELECT value FROM settings WHERE key = ?", (f"step_done:{step_id}",)).fetchone()
     return json.loads(row["value"]) if row else None
-
-
-def _is_pause(message: dict) -> bool:
-    """The host reports a worker that ended its turn with the task still open. That is a pause, not an error:
-    the agent may be waiting on purpose. A lost or failed worker arrives with another subject."""
-    return message.get("type") == "escalation" and str(message.get("subject") or "").strip() == PAUSED_SUBJECT
 
 
 def _message_preview(message: dict, limit: int = 90) -> str:
@@ -235,6 +225,7 @@ def derive_status(conn: sqlite3.Connection, task_id: str, board: Board | None = 
     steps = conn.execute("SELECT step_id, position, role FROM steps WHERE task_id = ? AND voided_at IS NULL ORDER BY position", (task_id,)).fetchall()
     reasons: list[str] = []
     active_label: str | None = None
+    waiting_label: str | None = None  # shown only when no other step is doing something
     active_agent: str | None = None
     holds: dict[str, dict] = {}
     step_states: list[str] = []  # one per step, in order: waiting, running, stalled, attention, done, failed
@@ -270,7 +261,10 @@ def derive_status(conn: sqlite3.Connection, task_id: str, board: Board | None = 
             shown = intents.attempt_view(conn, latest["attempt_id"])
             if shown["held"]:
                 holds[shown["attempt_id"]] = shown["held"]
-            active_label = active_label or shown["label"]
+            if shown["peer"] and shown["peer"]["status"] == "waiting":
+                waiting_label = waiting_label or f"Waiting for step {shown['peer']['position']}"
+            else:
+                active_label = active_label or shown["label"]
             active_agent = active_agent or agent_label(shown)
             messages = shown.get("messages") or []
             has_question = any(m.get("type") == "question" for m in messages)
@@ -281,13 +275,18 @@ def derive_status(conn: sqlite3.Connection, task_id: str, board: Board | None = 
                 step_states.append("attention")
             else:
                 step_states.append("running")
+            limit = peers.limit_hit(conn, step["step_id"])
+            if limit is not None:
+                reasons.append(f"step {position}: used all its {limit} messages to the other step")
             for msg in messages:
                 msg_type = msg.get("type")
                 if msg_type == "question":
                     preview = _message_preview(msg)
                     reasons.append(f"step {position}: agent question: {preview}" if preview else f"step {position}: agent question")
-                elif _is_pause(msg):
-                    reasons.append(f"step {position}: the agent paused, no result yet")
+                elif intents.is_pause(msg):
+                    peer = shown["peer"]
+                    also = f"; step {peer['position']} {peer['why']}" if peer and peer["why"] else ""
+                    reasons.append(f"step {position}: the agent paused, no result yet{also}")
                 elif msg_type == "escalation":
                     preview = _message_preview(msg)
                     reasons.append(
@@ -322,6 +321,7 @@ def derive_status(conn: sqlite3.Connection, task_id: str, board: Board | None = 
         if latest["intent_status"] in ("stale", "blocked") and state not in ACTIVE and state != "succeeded":
             reasons.append(f"step {position}: input is {latest['intent_status']}")
 
+    active_label = active_label or waiting_label
     closure = intents.task_closure(conn, task_id)
     verdict_reviews = {}
     if board is not None and closure is None:

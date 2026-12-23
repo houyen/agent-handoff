@@ -32,6 +32,7 @@ from .worktree_manager import WorktreeManager, parse_isolated
 from .lifecycle import Action, Opener, SessionFacts, decide
 from .agents import quota_command_of
 from .orca_worker_transport import NO_LONGER_WANTED, QUOTA_BUSY
+from .peers import HARD_STOPS, clear_limit_hit
 from .transport import (
     AGENT_KINDS,
     PEER_TRY_LATER,
@@ -450,18 +451,27 @@ class Dispatcher:
                     self.board.set_stall_state(attempt_id, None, observed=True)
                 continue
             mark = mark or {"first_idle": now.isoformat(), "flagged": False}
-            mark.update(last_seen=now.isoformat(), host_state=info["state"], stage=info["stage"])
-            newly_flagged = (
+            mark.update(last_seen=now.isoformat(), host_state=info["state"], stage=info["stage"],
+                        exited=info.get("liveness") == "exited")
+            due = (
                 not mark["flagged"]
                 and (now - datetime.fromisoformat(mark["first_idle"])).total_seconds() >= self.stall_after_seconds
             )
             cause = None
-            if newly_flagged:
+            newly_flagged = False
+            if due:
                 if self.stopping():
                     break
-                mark["flagged"] = True
-                cause = self._diagnose(transport, view, ref)
-                if cause:
+                # An agent waiting for its peer is idle on purpose, unless it hit a limit no message can lift.
+                peer = self.board.peer_wait(attempt_id, view["step_id"], mark)
+                waiting = peer is not None and peer["status"] == "waiting"
+                if not (waiting and mark.get("checked")):
+                    cause = self._diagnose(transport, view, ref)
+                newly_flagged = not waiting or bool(cause and cause["cause"] in HARD_STOPS)
+                mark["flagged"] = newly_flagged
+                if waiting:
+                    mark["checked"] = True  # the terminal is read once, not on every pass of a long wait
+                if cause and newly_flagged:
                     mark.update(cause=cause["cause"], excerpt=cause["excerpt"])
             if self.board.set_stall_state(attempt_id, mark, observed=True) and newly_flagged:
                 flagged.append(view)
@@ -648,6 +658,7 @@ class Dispatcher:
 
         def record() -> dict:
             replied_ids.append(message_id)
+            clear_limit_hit(self.board.store.conn, view["step_id"])
             remaining = [m for m in messages if not (isinstance(m, dict) and m.get("message_id") == message_id)]
             new_state = {"messages": remaining, "replied_ids": replied_ids}
             if self.board._is_observable(attempt_id):
