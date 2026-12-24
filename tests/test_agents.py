@@ -249,6 +249,14 @@ class AgentCliTest(TempDirTestCase):
         self.assertEqual(self.ok("agent", "list")["agents"], [])
         self.assertFalse((self.home / "board.sqlite3").exists())  # no board database is created
 
+    def test_suggested_roles_are_set_kept_on_replace_and_cleared(self):
+        add = ("agent", "add", "--name", "codex-main", "--agent-cli", "codex", "--model", "gpt-6-luna")
+        self.assertNotIn("suggest_for", self.ok(*add))  # an older board must still read a file that does not use it
+        self.ok("agent", "suggest", "--name", "codex-main", "--role", "implementer", "--role", "recorder")
+        self.assertEqual(self.ok(*add, "--replace")["suggest_for"], ["implementer", "recorder"])
+        self.assertNotEqual(self.run_cli("agent", "suggest", "--name", "codex-main", "--role", "boss").returncode, 0)
+        self.assertNotIn("suggest_for", self.ok("agent", "suggest", "--name", "codex-main", "--clear"))
+
     def test_fallback_models_are_listed_in_order_and_unblock_can_target_one_model(self):
         from agent_handoff.agents import AgentRegistry
         self.ok("agent", "add", "--name", "agy", "--orca-agent", "antigravity", "--model", "m1",

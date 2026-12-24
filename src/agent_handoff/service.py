@@ -1524,6 +1524,7 @@ def profile_targets(registry, quota=None, *, orca_available: bool = True) -> lis
             "tiers": bool(profile.model_tiers), "quota": _quota_summary(profile, quota),
             "label": f"{profile.name} · {detail}", "agent": profile.agent_cli, "worktree_label": "new session",
             "model": model, "usable": usable, "paused": bool(paused), "note": note, "expect": {"agent": profile.name},
+            "suggested_for": [] if profile.pool else list(profile.suggest_for),  # its pool is suggested instead
         })
     for pool in sorted({p.pool for p in registry.list() if p.pool}):
         targets.append(_pool_target(registry, pool, quota))
@@ -1558,6 +1559,7 @@ def _pool_target(registry, pool: str, reader) -> dict:
         "agent": members[0].agent_cli if members else "", "worktree_label": "new session", "model": None,
         "usable": bool(usable), "paused": False,
         "note": "" if usable else "no account of this pool can be used right now", "expect": {"agent": ref},
+        "suggested_for": sorted({role for m in members for role in m.suggest_for}),
     }
 
 

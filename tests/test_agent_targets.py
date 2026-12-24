@@ -54,6 +54,20 @@ class ProfileTargetsTest(TempDirTestCase):
         self.assertIn("disabled", got["agy"]["note"])
         self.assertIn("expired", got["old"]["note"])
 
+    def test_a_profile_is_suggested_only_for_the_roles_the_user_set(self):
+        self.assertEqual(self.by_name()["codex-main"]["suggested_for"], [])
+        self.registry.set_suggested("codex-main", ["implementer", "recorder"])
+        self.assertEqual(self.by_name()["codex-main"]["suggested_for"], ["implementer", "recorder"])
+
+    def test_a_pool_is_suggested_instead_of_the_member_that_carries_the_setting(self):
+        tiers = {"balanced": [["gemini-4-hydrogen-high"]]}
+        for name in ("p1", "p2"):
+            self.registry.add(AgentProfile(name=name, agent_cli="antigravity", launch="terminal", terminal_title=name,
+                                           launch_command=name, pool="shared", model_tiers=tiers))
+        self.registry.set_suggested("p2", ["implementer"])
+        got = self.by_name()
+        self.assertEqual((got["pool:shared"]["suggested_for"], got["p2"]["suggested_for"]), (["implementer"], []))
+
     def test_no_registry_file_means_no_profile_targets(self):
         self.assertEqual(profile_targets(AgentRegistry(self.tmp / "none.json")), [])
 

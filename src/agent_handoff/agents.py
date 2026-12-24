@@ -76,6 +76,8 @@ class AgentProfile:
     pool: str | None = None
     hold_for_quota: bool = False
     max_active: int = 1
+    # Roles for which the board page lists this profile first. A pool is suggested when one of its members is.
+    suggest_for: list = field(default_factory=list)
 
     def validate(self) -> None:
         if not _NAME.match(self.name or ""):
@@ -119,6 +121,9 @@ class AgentProfile:
                 raise InvalidInput("fallback_models must be distinct, non-blank model ids that differ from model")
         if not isinstance(self.blocks, dict):
             raise InvalidInput("blocks must be an object")
+        if (not isinstance(self.suggest_for, list) or any(role not in ROLES for role in self.suggest_for)
+                or len(set(self.suggest_for)) != len(self.suggest_for)):
+            raise InvalidInput(f"suggest_for must be distinct roles from {ROLES}")
         if self.pool is not None and not _NAME.match(self.pool):
             raise InvalidInput("pool must be 1-40 chars of a-z, 0-9, '_' or '-'")
         self._validate_tiers()
@@ -167,6 +172,8 @@ class AgentProfile:
     def to_json(self) -> dict:
         data = asdict(self)
         data["expires_on"] = self.expires_on.isoformat() if self.expires_on else None
+        if not data["suggest_for"]:
+            del data["suggest_for"]  # a board from before this field refuses entries it does not know
         return data
 
     @classmethod
@@ -288,6 +295,16 @@ class AgentRegistry:
         if name not in profiles:
             raise NotFound(f"no agent named {name!r}")
         profiles[name] = AgentProfile.from_json({**profiles[name].to_json(), "enabled": enabled})
+        self._save(profiles)
+
+    @_mutating
+    def set_suggested(self, name: str, roles: list[str]) -> None:
+        profiles = self._load()
+        if name not in profiles:
+            raise NotFound(f"no agent named {name!r}")
+        profile = replace_fields(profiles[name], suggest_for=list(roles))
+        profile.validate()
+        profiles[name] = profile
         self._save(profiles)
 
     @_mutating

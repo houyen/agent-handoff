@@ -265,10 +265,11 @@ document.createElement = (tag) => {
 };
 const drafts = new Map(), selections = new Map();
 const read = () => '', write = () => {};
+const suggestedFor = { 'claude-ops': ['verifier'], 'codex-sol': ['implementer'], 'pool:antigravity': ['implementer'] };
 const targets = [
   { adapter: 'orca-terminal', session_ref: 'term_1', label: 'Terminal', agent: 'codex', worktree_label: 'repo' },
   ...['claude-ops', 'codex-sol', 'pool:antigravity', 'other'].map((name) =>
-    ({ kind: 'profile', session_ref: name, label: name })),
+    ({ kind: 'profile', session_ref: name, label: name, suggested_for: suggestedFor[name] })),
 ];
 const data = { task: { task_id: 'T-1', repo_id: 'R-1', repo_name: 'repo' }, steps: [
   { step_id: 'S-1', position: 1, role: 'implementer' },

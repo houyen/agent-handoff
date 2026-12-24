@@ -143,6 +143,16 @@ Set `--reserve-five-hour` and `--reserve-weekly` on `agent add` to whole percent
 
 Add `--hold-for-quota` to a Codex profile outside a pool to keep queued work waiting until a fresh quota reading shows room above the reserves. The board allows one active attempt by default. Set `--max-active` to a value from 1 to 10 to change the limit. Use `agent unblock --name <profile>` to resume after a failure or after signing in again. A quota pause with a known reset time ends automatically. Use **Withdraw** in the card drawer or `board withdraw --attempt AT-n` to cancel queued work.
 
+#### Suggested Profiles
+`agent suggest` lists a profile first on the board page for steps with a given role. Nothing is suggested until you set it, and it never chooses for you:
+
+```bash
+agent-handoff agent suggest --name codex-main --role implementer
+agent-handoff agent suggest --name codex-main --clear
+```
+
+A pool is suggested when one of its members is.
+
 ### Sessions
 Inspect Orca agent terminals and attach a board card to a terminal that does not have one yet (Orca only):
 

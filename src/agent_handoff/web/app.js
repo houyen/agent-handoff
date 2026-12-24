@@ -1967,14 +1967,12 @@ function targetListed(item, repoId) {
 }
 
 function decisionTargetGroups(items, role, repoId) {
-  const suggestions = {
-    implementer: ['pool:antigravity', 'codex-sol'],
-    verifier: ['claude-ops'],
-  }[role] || [];
   const entries = items.map((item, index) => ({ item, index }));
   const profiles = entries.filter(({ item }) => item.kind === 'profile');
   const terminals = entries.filter(({ item }) => item.kind !== 'profile' && targetListed(item, repoId));
-  const suggested = suggestions.map((ref) => profiles.find(({ item }) => item.session_ref === ref)).filter(Boolean);
+  const isPool = ({ item }) => (item.session_ref || '').startsWith('pool:');
+  const suggested = profiles.filter(({ item }) => (item.suggested_for || []).includes(role))
+    .sort((a, b) => isPool(b) - isPool(a));
   const group = (label, list) => list.length ? h('optgroup', { label }, list.map(({ item, index }) =>
     h('option', { value: String(index), text: targetOptionText(item), disabled: targetUnavailable(item) }))) : null;
   return [

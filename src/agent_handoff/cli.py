@@ -271,6 +271,12 @@ def build_parser() -> argparse.ArgumentParser:
             command.add_argument("--tier", choices=("auto", "strong", "balanced", "fast"))
         if name == "unblock":
             command.add_argument("--model", help="lift the pause on this model only (default: every pause on the profile)")
+    suggest = agent.add_parser("suggest", help="list this profile first on the board page for steps with these roles")
+    suggest.add_argument("--name", required=True)
+    suggest_roles = suggest.add_mutually_exclusive_group(required=True)
+    suggest_roles.add_argument("--role", action="append", help="repeatable; replaces the roles set before",
+                               choices=("planner", "researcher", "implementer", "verifier", "recorder"))
+    suggest_roles.add_argument("--clear", action="store_true", help="stop suggesting this profile")
     return parser
 
 
@@ -640,7 +646,7 @@ def _run_agent(args: argparse.Namespace) -> dict:
             "hold_for_quota": args.hold_for_quota, "max_active": args.max_active,
             **{name: value for name, value in reserves.items() if value is not None},
         })
-        preserve = tuple(name for name, value in reserves.items() if value is None)
+        preserve = (*(name for name, value in reserves.items() if value is None), "suggest_for")
         return registry.add(profile, replace=args.replace, preserve_reserves=preserve).to_json()
     if args.action == "remove":
         registry.remove(args.name)
@@ -653,6 +659,9 @@ def _run_agent(args: argparse.Namespace) -> dict:
         from .orca_worker_transport import OrcaWorkerTransport
 
         return OrcaWorkerTransport(OrcaCli(), registry).preview(args.name, args.role, args.tier)
+    if args.action == "suggest":
+        registry.set_suggested(args.name, args.role or [])
+        return registry.get(args.name).to_json()
     if args.action == "unblock":
         registry.clear_blocked(args.name, model=args.model)
         return registry.get(args.name).to_json()
