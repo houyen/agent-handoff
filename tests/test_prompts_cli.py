@@ -6,7 +6,7 @@ from pathlib import Path
 
 from support import SRC, TempDirTestCase, make_git_repo
 
-from agent_handoff.board import Board
+from agent_handoff.board import ARTIFACT_KINDS, Board
 from agent_handoff.dispatch import Dispatcher
 from agent_handoff.prompts import ContextPrompt
 from agent_handoff.transport import TargetKind
@@ -58,6 +58,15 @@ class PromptLoopTest(TempDirTestCase):
     def test_the_prompt_tells_the_agent_not_to_leave_files_in_the_repository_by_default(self):
         _, prompt = self.dispatch()
         self.assertIn("temporary directory, not in the repository", prompt)
+
+    def test_the_local_and_remote_prompts_name_the_valid_artifact_kinds(self):
+        decided, local = self.dispatch()
+        attempt = self.board.get_intent(decided["intent_key"])["attempts"][0]
+        remote = ContextPrompt(self.board, remote_url="http://127.0.0.1:1")(attempt)
+        for prompt in (local, remote):
+            line = next(line for line in prompt.splitlines() if "<kind> is one of" in line)
+            for kind in ARTIFACT_KINDS:
+                self.assertIn(kind, line)
 
     def test_an_implementer_prompt_says_the_board_captures_the_diff(self):
         _, prompt = self.dispatch()

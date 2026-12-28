@@ -13,6 +13,7 @@ from test_board_actions import ServiceCase
 
 from agent_handoff import service as service_module
 from agent_handoff.backup import create_backup
+from agent_handoff.board import ARTIFACT_KINDS
 from agent_handoff.prompts import ContextPrompt
 
 SRC = Path(__file__).resolve().parents[1] / "src"
@@ -146,6 +147,14 @@ class RemoteClientTest(WriteCase):
 
     def base_args(self):
         return ["--url", f"http://127.0.0.1:{self.service.port}", "--token", self.write]
+
+    def test_add_rejects_an_unknown_kind_before_any_request_and_lists_the_valid_ones(self):
+        # Agents used to guess "--kind json" for a JSON file and only learned the valid kinds from the server.
+        done = self.run_remote("artifact", "add", "--url", "http://127.0.0.1:1", "--token", "unused",
+                               "--attempt", self.attempt, "--file", "out.json", "--kind", "json")
+        self.assertEqual(done.returncode, 2)
+        for kind in ARTIFACT_KINDS:
+            self.assertIn(kind, done.stdout + done.stderr)
 
     def test_add_get_and_complete_work_end_to_end(self):
         source = self.tmp / "result.csv"

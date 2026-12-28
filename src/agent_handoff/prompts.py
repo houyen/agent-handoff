@@ -10,11 +10,13 @@ from __future__ import annotations
 import shlex
 from pathlib import Path
 
-from .board import Board
+from .board import ARTIFACT_KINDS, Board
 from .worktree_manager import cache_report
 
 PRIOR_DECISIONS_MAX_ITEMS = 10
 PRIOR_DECISIONS_MAX_CHARS = 4000
+# Without the list, agents guess a file type such as "json" and the upload is refused.
+KIND_HINT = f"   <kind> is one of {', '.join(ARTIFACT_KINDS)}. Use data_file for any other output, JSON and CSV included."
 
 
 def _format_caches(report: dict | None) -> list[str]:
@@ -168,6 +170,7 @@ class ContextPrompt:
                 "When you finish:",
                 f"1. For each output file run: {remote} artifact add --attempt {view['attempt_id']} "
                 "--file <path> --kind <kind>",
+                KIND_HINT,
                 f"2. Report the result: {remote} attempt complete --attempt {view['attempt_id']} "
                 "--outcome succeeded --note \"<one line>\"",
             ]
@@ -176,6 +179,7 @@ class ContextPrompt:
                 "When you finish:",
                 f"1. For each output file run: {self._prefix} artifact add --task {context['task_id']} "
                 f"--file <path> --kind <kind> --by {step['role']}",
+                KIND_HINT,
                 f"2. Report the result: {self._prefix} attempt complete --attempt {view['attempt_id']} "
                 "--outcome succeeded --note \"<one line>\"",
             ]

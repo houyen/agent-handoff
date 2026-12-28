@@ -210,7 +210,7 @@ def build_parser() -> argparse.ArgumentParser:
             if (group_name, action) == ("artifact", "add"):
                 command.add_argument("--attempt", required=True)
                 command.add_argument("--file", required=True)
-                command.add_argument("--kind", required=True)
+                command.add_argument("--kind", required=True, choices=ARTIFACT_KINDS)
                 command.add_argument("--name")
             if (group_name, action) == ("artifact", "get"):
                 command.add_argument("--artifact", required=True)
