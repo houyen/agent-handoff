@@ -1427,6 +1427,14 @@ class Board:
         ).fetchone()
         return row["role"] if row else None
 
+    def event_recorded(self, event_id: str) -> bool:
+        """Whether a request with this event id was already carried out, so repeating it returns the first result."""
+        return self.store.conn.execute("SELECT 1 FROM events WHERE event_id = ?", (event_id,)).fetchone() is not None
+
+    def artifact_kind(self, artifact_id: str) -> str | None:
+        row = self.store.conn.execute("SELECT kind FROM artifacts WHERE artifact_id = ?", (artifact_id,)).fetchone()
+        return row["kind"] if row is not None else None
+
     def default_dispatch_inputs(self, task_id: str, step_role: str | None = None) -> list[dict]:
         """Return latest versions of default card artifacts for a dispatch, ordered by artifacts.seq."""
         self._require_task(task_id)

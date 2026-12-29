@@ -346,6 +346,12 @@ def usage_report(board: Board, repo_id: str | None = None, since: str | None = N
 
     actions = Counter(r["outcome"] for r in hand if r["outcome"])
     errors = Counter(r["outcome"] for r in rows if r["event"] == "api_error" and r["outcome"])
+    places: Counter = Counter()
+    for row in rows:
+        if row["event"] == "api_error" and row["outcome"]:
+            detail = json.loads(row["detail_json"] or "{}")
+            if detail.get("module") and detail.get("function"):
+                places[(row["outcome"], row["actor"], f"{detail['module']}.{detail['function']}:{detail.get('line')}")] += 1
 
     by_role: dict[str, Counter] = defaultdict(Counter)
     for row in rows:
@@ -400,6 +406,8 @@ def usage_report(board: Board, repo_id: str | None = None, since: str | None = N
             for stage, values in sorted(timings.items())
         ],
         "actions": [{"name": n, "count": c} for n, c in sorted(actions.items(), key=lambda kv: (-kv[1], kv[0]))],
+        "error_places": [{"code": code, "actor": actor, "place": place, "count": count}
+                         for (code, actor, place), count in sorted(places.items(), key=lambda kv: (-kv[1], kv[0]))],
         "attempts_by_role": attempts_by_role,
         "turnaround_minutes": turnaround,
         "errors": [{"code": n, "count": c} for n, c in sorted(errors.items(), key=lambda kv: (-kv[1], kv[0]))],

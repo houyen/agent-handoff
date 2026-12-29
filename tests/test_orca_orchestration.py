@@ -263,6 +263,33 @@ class OrcaHardeningTest(unittest.TestCase):
             self.call_with(json.dumps({"ok": False, "error": "boom"}))
         self.assertEqual(raised.exception.code, "orca_error")
 
+    def failure(self, reply: dict, stderr: str = "") -> TransportError:
+        def runner(argv, timeout_s):
+            return RunResult(7, json.dumps(reply), stderr)
+
+        with self.assertRaises(TransportError) as raised:
+            OrcaCli(binary="/fake/orca", runner=runner).call("orchestration", "worker-start", "--spec", "private prompt")
+        return raised.exception
+
+    def test_a_failure_without_a_message_names_the_command_and_exit_code(self):
+        error = self.failure({"ok": False, "error": {}})
+        self.assertEqual(error.code, "orca_error")
+        self.assertIn("orchestration worker-start", error.message)
+        self.assertIn("exit 7", error.message)
+        self.assertNotIn("private prompt", error.message)
+
+    def test_a_failure_without_a_message_keeps_the_last_error_line_without_paths_or_tokens(self):
+        opaque = "word" * 8
+        error = self.failure({"ok": False}, f"starting\nruntime refused {opaque} at /opt/example/work/x.sock\n")
+        self.assertIn("runtime refused", error.message)
+        self.assertNotIn(opaque, error.message)
+        self.assertNotIn("/opt/example", error.message)
+        self.assertNotIn("starting", error.message)
+
+    def test_a_plain_text_error_is_reported_and_a_host_message_is_unchanged(self):
+        self.assertIn("boom", self.failure({"ok": False, "error": "boom"}).message)
+        self.assertEqual(self.failure({"ok": False, "error": {"message": "no such run"}}).message, "no such run")
+
     def test_a_result_that_is_not_an_object_is_a_bad_output_error(self):
         with self.assertRaises(TransportError) as raised:
             self.call_with(json.dumps({"ok": True, "result": ["x"]}))

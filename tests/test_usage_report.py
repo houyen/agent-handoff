@@ -75,6 +75,14 @@ class UsageReportTest(unittest.TestCase):
         self.assertEqual({e["code"]: e["count"] for e in only_r1["errors"]}, {"invalid_input": 2})
 
 
+    def test_errors_are_grouped_by_the_place_that_refused_them(self):
+        place = '{"status": 400, "module": "board", "function": "add_artifact", "line": 12}'
+        for minute in (0, 1):
+            self.add(f"2026-12-01T10:0{minute}:00+00:00", "api_error", actor="agent", outcome="invalid_input", detail=place)
+        self.add("2026-12-01T10:05:00+00:00", "api_error", outcome="invalid_input", detail='{"status": 400}')
+        self.assertEqual(usage_report(self.board)["error_places"], [
+            {"code": "invalid_input", "actor": "agent", "place": "board.add_artifact:12", "count": 2}])
+
     def test_same_second_order_and_unlinked_posts_are_reported(self):
         ts = "2026-12-01T10:00:00+00:00"
         self.add(ts, "action", outcome="before")

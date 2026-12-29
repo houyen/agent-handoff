@@ -36,7 +36,8 @@ from .intents import AlreadyReplied, NotStalled, latest_intent_attempt, worktree
 from .blobs import verify_blob
 from .board import ACCEPTANCE_CHECKS, ROLES, Board
 from .acceptance_checks import run_check
-from .agents import is_pool_ref
+from .agents import is_pool_ref, quota_command_of
+from .model_router import RouterConfig, models_not_offered
 from .sessions import create_card_from_session, list_sessions
 from .process_lock import DispatcherLock
 from . import board_signin
@@ -53,8 +54,11 @@ from .errors import (
     RevisionConflict,
 )
 
+PACKAGE_DIR = Path(__file__).parent
 WEB_DIR = Path(__file__).with_name("web")
 MAX_BODY_BYTES = 1024 * 1024
+ARTIFACT_BODY_OVERHEAD_BYTES = 64 * 1024  # the JSON around an agent's file: its name, kind and event id
+DISCARD_BODY_MAX_BYTES = 64 * 1024 * 1024  # how much of a refused body is read before answering anyway
 PREVIEW_MAX_ROWS = 200
 PREVIEW_MAX_BYTES = 2 * 1024 * 1024
 TEXT_BINARY_SNIFF_BYTES = 8192
@@ -829,6 +833,11 @@ class AgentHandoffService:
             resolved = time.monotonic()
             if inputs is None:
                 inputs = self.board.default_dispatch_inputs(task_id, step_role=step_role)
+            if not self.board.event_recorded(event_id):  # a repeated click gets its first answer, whatever changed
+                if isolation is not None and isolation.base == "head_with_diffs":
+                    self._require_diff_input(inputs)
+                if target.get("tier"):
+                    self._require_offered_model(target, step_role)
             result = self.board.decide_and_dispatch(
                 task_id, step_id, str(body.get("text", "")), target, event_id=event_id,
                 inputs=inputs, created_by="user", expected_revision=body.get("expected_revision"),
@@ -869,6 +878,42 @@ class AgentHandoffService:
         if self.auto_dispatch:
             self._dispatch_after_response()
         return result
+
+    def _require_diff_input(self, inputs: list[dict]) -> None:
+        """Refuse a copy built from diffs when no input is one. An input given by name may still turn out to be a diff."""
+        if any("artifact_id" not in ref or self.board.artifact_kind(ref["artifact_id"]) == "diff" for ref in inputs):
+            return
+        raise ApiError(400, "no_diff_inputs",
+                       "head_with_diffs needs at least one diff input: add --input <diff artifact>, "
+                       "or choose head or working_tree isolation")
+
+    def _require_offered_model(self, target: dict, step_role: str | None) -> None:
+        """Refuse a tier when every account it could run on is known to offer none of its models.
+
+        Only catalogs already read are used. An account whose catalog is not known yet is left to the send itself."""
+        if self._agent_registry is None or not hasattr(self._quota_reader, "known_catalog"):
+            return
+        name = target["expect"]["agent"]
+        if is_pool_ref(name):
+            profiles = [p for p in self._agent_registry.pool_members(name[len("pool:"):]) if p.enabled]
+        else:
+            profiles = [self._agent_registry.get(name)]
+        tier = None if target["tier"] == "auto" else target["tier"]
+        missing: list[str] = []
+        for profile in profiles:
+            command = quota_command_of(profile)
+            tried = models_not_offered(
+                RouterConfig(profile.model_tiers, profile.role_tiers), step_role, tier,
+                self._quota_reader.known_catalog(command) if command else None,
+            )
+            if not tried:
+                return
+            missing.extend(tried)
+        if missing:
+            raise ApiError(400, "no_model_available",
+                           f"{name} offers none of the models listed for this tier "
+                           f"({', '.join(dict.fromkeys(missing))}); choose another agent or tier, "
+                           "or check model_tiers for this profile")
 
     def _profile_target(self, task_id: str, target: dict) -> dict:
         """Turn "this agent profile, this worktree mode" from the card into the target string the transport reads.
@@ -1241,12 +1286,22 @@ class AgentHandoffService:
                 if origin is not None and origin not in (f"http://127.0.0.1:{service.port}", f"http://localhost:{service.port}"):
                     raise ApiError(403, "bad_origin", "cross-site requests are refused")
 
-            def _read_json(self) -> dict:
+            def _discard_body(self, length: int) -> None:
+                """Read and drop a refused body, so the caller gets the reason instead of a broken connection."""
+                left = min(length, DISCARD_BODY_MAX_BYTES)
+                while left > 0:
+                    chunk = self.rfile.read(min(left, 64 * 1024))
+                    if not chunk:
+                        return
+                    left -= len(chunk)
+
+            def _read_json(self, limit: int = MAX_BODY_BYTES) -> dict:
                 if (self.headers.get("Content-Type") or "").split(";")[0].strip().lower() != "application/json":
                     raise ApiError(415, "unsupported_media_type", "send application/json")
                 length = int(self.headers.get("Content-Length") or 0)
-                if length > MAX_BODY_BYTES:
-                    raise ApiError(413, "too_large", "request body is too large")
+                if length > limit:
+                    self._discard_body(length)
+                    raise ApiError(413, "too_large", f"request body is larger than the {limit} byte limit")
                 try:
                     data = json.loads(self.rfile.read(length) or b"{}")
                 except json.JSONDecodeError as error:
@@ -1277,7 +1332,8 @@ class AgentHandoffService:
                         if match and route_method == method:
                             who = service._authenticate(self.headers.get("X-Agent-Handoff-Token"))
                             self._principal = who
-                            body = self._read_json() if method == "POST" else {}
+                            limit = artifact_body_limit() if handler == service._post_attempt_artifact else MAX_BODY_BYTES
+                            body = self._read_json(limit) if method == "POST" else {}
                             if service._stopping.is_set():
                                 raise ApiError(503, "stopping", "the board service is stopping")
                             actor, surface = _usage_origin(who, self.headers.get("X-Agent-Handoff-Client"))
@@ -1346,7 +1402,7 @@ class AgentHandoffService:
                     with service.lock:
                         context = _usage_context(service.board, urlparse(self.path).path)
                         service.board.usage.record("api_error", **context, actor=actor, surface=surface,
-                                                   outcome=code, detail={"status": status})
+                                                   outcome=code, detail={"status": status, **_raised_at()})
                 except Exception:  # noqa: BLE001 - telemetry must not mask the original error
                     pass
 
@@ -1491,6 +1547,27 @@ def _parse_dispatch_inputs(raw: object) -> list[dict] | None:
 
 # What the card's worktree choice means to the orchestration transport (see worktree_manager.parse_isolated).
 REMOTE_ARTIFACT_MAX_BYTES = 32 * 1024 * 1024  # an agent's file over HTTP; the CLI path allows more
+
+
+def artifact_body_limit() -> int:
+    """The request size that carries a file of the largest allowed size as base64."""
+    return (REMOTE_ARTIFACT_MAX_BYTES + 2) // 3 * 4 + ARTIFACT_BODY_OVERHEAD_BYTES
+
+
+def _raised_at() -> dict:
+    """Where the exception being handled was raised, as module, function and line of this package.
+
+    The usage log must not hold message text, which can quote names or paths. The place identifies the check instead."""
+    place: dict = {}
+    trace = sys.exc_info()[2]
+    while trace is not None:
+        code = trace.tb_frame.f_code
+        if Path(code.co_filename).parent == PACKAGE_DIR:
+            place = {"module": Path(code.co_filename).stem[:32], "function": code.co_name[:32], "line": trace.tb_lineno}
+        trace = trace.tb_next
+    return place
+
+
 MODEL_TIERS = {"auto", "strong", "balanced", "fast"}
 ISOLATION_SELECTORS = {
     "none": "path:",

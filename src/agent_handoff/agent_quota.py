@@ -219,6 +219,7 @@ class QuotaReader:
         self._clock = clock or (lambda: datetime.now(timezone.utc))
         self._log = log
         self._refreshing: set[str] = set()
+        self._listing: set[str] = set()  # accounts whose model catalog is being read in the background
         self._guard = threading.Lock()
         self._usage: dict[str, tuple[float, QuotaSnapshot | None]] = {}
         self._last_good: dict[str, tuple[float, QuotaSnapshot]] = {}
@@ -373,6 +374,28 @@ class QuotaReader:
         finally:
             with self._guard:
                 self._refreshing.discard(command)
+
+    def known_catalog(self, command: str) -> ModelCatalog | None:
+        """The catalog remembered for this account, at once; None when it is not known yet.
+
+        A missing catalog is read in the background, so a request that a person waits on never runs the command."""
+        if not _PLAIN_WORD.match(command or ""):
+            return None
+        with self._guard:
+            known = self._catalogs.get(command)
+            start = known is None and command not in self._listing
+            if start:
+                self._listing.add(command)
+        if start:
+            threading.Thread(target=self._list_models, args=(command,), name="agent-models-read", daemon=True).start()
+        return known or None
+
+    def _list_models(self, command: str) -> None:
+        try:
+            self.catalog(command)
+        finally:
+            with self._guard:
+                self._listing.discard(command)
 
     def catalog(self, command: str) -> ModelCatalog:
         if not _PLAIN_WORD.match(command or ""):

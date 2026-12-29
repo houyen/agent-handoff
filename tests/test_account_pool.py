@@ -9,7 +9,7 @@ from test_model_routing import MODELS_ALL, ROLE_TIERS, TIERS, USAGE_ALL
 from test_orca_worker_transport import FakeClock
 from test_board_actions import ServiceCase
 
-from agent_handoff.agent_quota import QuotaReader
+from agent_handoff.agent_quota import ModelCatalog, QuotaReader
 from agent_handoff.agents import AgentProfile, AgentRegistry
 from agent_handoff.board import Board
 from agent_handoff.dispatch import Dispatcher
@@ -342,7 +342,7 @@ class PoolOnTheCardTest(ServiceCase):
             dispatcher_factory=lambda board: Dispatcher(board, {"orca-orchestration": transport}, worker_id="svc"),
             targets_provider=lambda: {"available": True, "note": "",
                                       "targets": profile_targets(self.registry, quota=reader)},
-            agent_registry=self.registry,
+            agent_registry=self.registry, quota_reader=reader,
         )
         self.service.start()
         self.addCleanup(self.service.stop)
@@ -383,6 +383,39 @@ class PoolOnTheCardTest(ServiceCase):
         body = {"text": "go", "step_id": self.step, "event_id": "empty",
                 "target": {"adapter": "orca-orchestration", "session_ref": "pool:nothing", "isolation": "none"}}
         self.assertEqual(self.error_code("POST", f"/api/tasks/{self.task}/dispatch", body, status=400), "invalid_input")
+
+
+    def refusal(self, session_ref, tier="strong", event_id="refused"):
+        body = {"text": "go", "step_id": self.step, "event_id": event_id,
+                "target": {"adapter": "orca-orchestration", "session_ref": session_ref, "isolation": "none", "tier": tier}}
+        status, _, data = self.request("POST", f"/api/tasks/{self.task}/dispatch", body)
+        return status, json.loads(data).get("error", {})
+
+    def list_only(self, *commands):
+        for command in commands:
+            self.reader._catalogs[command] = ModelCatalog({"some-other-model": "Other"})
+
+    def test_an_account_known_to_lack_the_tier_is_refused_when_sending_and_nothing_is_saved(self):
+        self.list_only("agy")
+        status, error = self.refusal("agy")
+        self.assertEqual((status, error["code"]), (400, "no_model_available"))
+        self.assertIn("model_tiers", error["message"])
+        self.assertEqual((self.counts()["attempts"], self.counts()["decisions"]), (0, 0))
+
+    def test_a_pool_is_refused_only_when_every_account_lacks_the_tier(self):
+        self.list_only("agy")
+        self.reader.catalog("agy2")
+        self.assertEqual(self.refusal(POOL, event_id="one")[0], 200)
+        self.list_only("agy2")
+        self.assertEqual(self.refusal(POOL, event_id="both")[1]["code"], "no_model_available")
+
+    def test_an_unknown_catalog_does_not_block_sending(self):
+        self.assertEqual(self.refusal("agy")[0], 200)
+
+    def test_a_repeated_click_gets_its_first_answer_after_the_catalog_changed(self):
+        self.assertEqual(self.refusal("agy", event_id="same")[0], 200)
+        self.list_only("agy")
+        self.assertEqual(self.refusal("agy", event_id="same")[0], 200)
 
 
 class SharedQuotaReaderTest(TempDirTestCase):

@@ -100,7 +100,22 @@ class SelectorRoundTripTest(ServiceCase):
         self.assertEqual(parse_isolated(selector), Isolation("codex-main", self.checkout, "head_with_diffs"))
         self.assertIsNone(parse_isolated("codex-main@isolated-diff:"))
 
+    def add_diff(self) -> None:
+        patch = self.tmp / "change.diff"
+        patch.write_bytes(_make_patch(self.repo_a, {"new.txt": "hello\n"}))
+        self.seed.add_artifact(self.task, patch, "diff")
+
+    def test_http_dispatch_without_a_diff_is_refused_before_anything_is_saved(self):
+        body = {"text": "verify it", "step_id": self.step, "event_id": "ev-none",
+                "target": {"adapter": "orca-orchestration", "session_ref": "codex-main", "isolation": "head_with_diffs"}}
+        status, _, data = self.request("POST", f"/api/tasks/{self.task}/dispatch", body)
+        error = json.loads(data)["error"]
+        self.assertEqual((status, error["code"]), (400, "no_diff_inputs"))
+        self.assertIn("--input", error["message"])
+        self.assertEqual((self.counts()["attempts"], self.counts()["decisions"]), (0, 0))
+
     def test_http_dispatch_builds_isolated_diff_selector(self):
+        self.add_diff()
         body = {
             "text": "verify it",
             "step_id": self.step,

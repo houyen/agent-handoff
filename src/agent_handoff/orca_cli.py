@@ -66,6 +66,26 @@ def _stable_code(value: object) -> str:
 SENDER_COMMANDS = frozenset({"run-create", "task-list", "worker-start", "dispatch", "dispatch-show", "reply", "send"})
 
 
+_LONG_WORD = re.compile(r"[A-Za-z0-9_\-+=]{20,}")  # ids, tokens and digests
+_ABSOLUTE_PATH = re.compile(r"(?<![\w.])~?/[^\s'\":,;]+")
+_MAX_HINT = 200
+
+
+def _plain_hint(text: str) -> str:
+    """The last non-empty line of host output, without absolute paths or long opaque words, cut to a short length."""
+    lines = [line.strip() for line in text.splitlines() if line.strip()]
+    if not lines:
+        return ""
+    return _LONG_WORD.sub("<id>", _ABSOLUTE_PATH.sub("<path>", lines[-1]))[:_MAX_HINT]
+
+
+def _unexplained_failure(args: tuple[str, ...], completed: RunResult, error: object) -> str:
+    """What to say when the host refuses a call and gives no message. Names the command words only, never its values."""
+    command = " ".join(word for word in args[:2] if not word.startswith("-"))
+    hint = _plain_hint(error if isinstance(error, str) and error.strip() else completed.stderr or "")
+    return f"orca {command} failed without a message (exit {completed.returncode})" + (f": {hint}" if hint else "")
+
+
 class OrcaCli:
     def __init__(self, binary: str | None = None, runner: Runner | None = None, timeout_s: float = 30.0,
                  sender: Callable[[], str | None] | None = None, require_sender: bool | None = None):
@@ -111,9 +131,8 @@ class OrcaCli:
             raise TransportError("orca returned an unexpected JSON shape", code="bad_output")
         if not envelope.get("ok"):
             failure = envelope.get("error") if isinstance(envelope.get("error"), dict) else {}
-            raise TransportError(
-                str(failure.get("message") or "orca call failed"), code=_stable_code(failure.get("code"))
-            )
+            message = failure.get("message") or _unexplained_failure(args, completed, envelope.get("error"))
+            raise TransportError(str(message), code=_stable_code(failure.get("code")))
         result = envelope.get("result")
         if result is None:
             return {}

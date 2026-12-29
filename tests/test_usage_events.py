@@ -107,7 +107,22 @@ class ApiUsageEventsTest(ServiceCase):
         self.assertEqual(self.usage("action"), [])
         (error,) = self.usage("api_error")
         self.assertEqual(error["outcome"], "invalid_input")
-        self.assertEqual(json.loads(error["detail_json"]), {"status": 400})
+        detail = json.loads(error["detail_json"])
+        self.assertEqual(detail["status"], 400)
+        self.assertRegex(detail["module"], r"^[a-z_]+$")
+        self.assertRegex(detail["function"], r"^[a-z_]+$")
+        self.assertGreater(detail["line"], 0)
+
+    def test_an_error_names_the_check_that_refused_it_and_never_its_text(self):
+        self.post(f"/api/tasks/{self.task}/dispatch", {
+            "step_id": self.s1, "text": "private words", "event_id": "d1",
+            "target": {"adapter": "fake", "session_ref": "agent-1"}, "inputs": "secret-input",
+        })
+        (error,) = self.usage("api_error")
+        detail = json.loads(error["detail_json"])
+        self.assertEqual((detail["module"], detail["function"]), ("service", "_parse_dispatch_inputs"))
+        self.assertNotIn("inputs must be", error["detail_json"])
+        self.assertNotIn("private", error["detail_json"])
 
     def test_a_replayed_click_is_still_one_step_event_but_each_request_is_an_action(self):
         body = {"direction": "up", "event_id": "same"}

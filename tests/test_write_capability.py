@@ -84,6 +84,23 @@ class WriteCapabilityTest(WriteCase):
         self.addCleanup(setattr, service_module, "REMOTE_ARTIFACT_MAX_BYTES", original)
         self.assertEqual(self.add(status=400), "invalid_input")
 
+    def test_a_file_over_one_mebibyte_is_accepted_like_the_artifact_limit_promises(self):
+        made = self.add(name="shot.png", content_b64=b64(b"x" * (3 * 1024 * 1024)))
+        status, _, data = self.request("GET", f"/api/artifacts/{made['artifact_id']}/versions/1/content", token=self.write)
+        self.assertEqual((status, len(data)), (200, 3 * 1024 * 1024))
+
+    def test_a_refused_large_file_tells_the_agent_why_instead_of_dropping_the_connection(self):
+        with patch.object(service_module, "REMOTE_ARTIFACT_MAX_BYTES", 1024):
+            for _ in range(5):
+                self.assertEqual(self.add(status=413, content_b64=b64(b"x" * (8 * 1024 * 1024))), "too_large")
+
+    def test_other_routes_keep_the_small_body_limit_and_the_refusal_names_it(self):
+        status, _, data = self.request("POST", f"/api/tasks/{self.task}/comments",
+                                       {"body": "x" * (1024 * 1024 + 1)}, token=self.write)
+        error = json.loads(data)["error"]
+        self.assertEqual((status, error["code"]), (413, "too_large"))
+        self.assertIn(str(1024 * 1024), error["message"])
+
     def test_the_agent_completes_its_attempt_once(self):
         done = self.complete()
         self.assertEqual(done["state"], "succeeded")

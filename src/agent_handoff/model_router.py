@@ -145,6 +145,26 @@ def _try_tier(config: RouterConfig, tier: str, snapshot: QuotaSnapshot | None, c
     return None
 
 
+def tiers_to_try(config: RouterConfig, role: str | None, tier: str | None) -> list[str]:
+    """The listed tiers a send may use, in order. `tier` is the user's explicit choice; None follows the role."""
+    if tier is not None:
+        return [tier] if tier in config.tiers else []
+    wanted = config.role_tiers.get(role or "", DEFAULT_TIER)
+    if wanted not in config.tiers:
+        wanted = next((t for t in TIER_ORDER if t in config.tiers), None)
+    return [t for t in TIER_ORDER[TIER_ORDER.index(wanted):] if t in config.tiers] if wanted else []
+
+
+def models_not_offered(config: RouterConfig, role: str | None, tier: str | None,
+                       catalog: ModelCatalog | None) -> list[str]:
+    """Every model a send could use, when the account offers none of them; else an empty list.
+
+    An empty or missing catalog proves nothing, so it also gives an empty list."""
+    tried = list(dict.fromkeys(
+        m for t in tiers_to_try(config, role, tier) for rank in config.tiers.get(t, []) for m in rank))
+    return tried if catalog and all(catalog.display_name(m) is None for m in tried) else []
+
+
 def choose_model(config: RouterConfig, role: str | None, tier: str | None, snapshot: QuotaSnapshot | None,
                  catalog: ModelCatalog | None, blocked: set, now: datetime, *, allow_unknown: bool = True,
                  rejected: dict[str, set[str]] | None = None, load: dict[str, GroupLoad] | None = None) -> Choice:
