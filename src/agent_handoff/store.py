@@ -10,7 +10,9 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Callable, Iterator
 
-from .errors import EventConflict
+from .errors import DatabaseUpgradeBlocked, EventConflict
+from .file_lock import file_lock
+from .process_lock import DispatcherBusy, DispatcherLock
 
 SCHEMA_VERSION = 13
 SCHEMA_PATH = Path(__file__).with_name("schema.sql")  # version 1 baseline
@@ -44,12 +46,16 @@ class Store:
         self._conn = sqlite3.connect(
             self.db_path, isolation_level=None, timeout=5.0, check_same_thread=not shared_across_threads
         )
-        self._conn.row_factory = sqlite3.Row
-        self._conn.execute("PRAGMA journal_mode=WAL")
-        self._conn.execute("PRAGMA foreign_keys=ON")
-        self._conn.execute("PRAGMA busy_timeout=5000")
-        self._migrate()
-        self._tighten_posix_permissions()
+        try:
+            self._conn.row_factory = sqlite3.Row
+            self._conn.execute("PRAGMA foreign_keys=ON")
+            self._conn.execute("PRAGMA busy_timeout=5000")
+            self._migrate()
+            self._conn.execute("PRAGMA journal_mode=WAL")
+            self._tighten_posix_permissions()
+        except BaseException:
+            self._conn.close()
+            raise
 
     def _tighten_posix_permissions(self) -> None:
         if os.name != "posix":
@@ -75,12 +81,35 @@ class Store:
     def conn(self) -> sqlite3.Connection:
         return self._conn
 
-    def _migrate(self) -> None:
+    def _schema_version(self) -> int:
         current = self._conn.execute("PRAGMA user_version").fetchone()[0]
         if current > SCHEMA_VERSION:
             raise RuntimeError(
                 f"database schema version {current} is newer than this code supports ({SCHEMA_VERSION})"
             )
+        return current
+
+    def _migrate(self) -> None:
+        if self._schema_version() == SCHEMA_VERSION:
+            return
+        with file_lock(self.db_path):  # processes that start at once take turns; the later ones find it done
+            current = self._schema_version()
+            if current == SCHEMA_VERSION:
+                return
+            if current == 0:
+                self._apply_migrations(current)
+                return
+            # A service that dispatches holds this lock and may run older code, which cannot read a newer database.
+            try:
+                with DispatcherLock(self.home):
+                    self._apply_migrations(current)
+            except DispatcherBusy:
+                raise DatabaseUpgradeBlocked(
+                    f"the board database needs an upgrade from version {current} to {SCHEMA_VERSION}, but a running "
+                    "service still uses it; restart the service, which upgrades the database itself"
+                ) from None
+
+    def _apply_migrations(self, current: int) -> None:
         if current == 0:
             self._conn.executescript(SCHEMA_PATH.read_text(encoding="utf-8"))
             self._conn.execute("PRAGMA user_version=1")

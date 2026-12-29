@@ -74,3 +74,9 @@ class VerifierNotIndependent(BoardError):
     """A verifier step was aimed at a session that already did work on the same card."""
 
     code = "verifier_not_independent"
+
+
+class DatabaseUpgradeBlocked(BoardError):
+    """The database needs a schema migration while a running service uses it."""
+
+    code = "database_upgrade_blocked"
