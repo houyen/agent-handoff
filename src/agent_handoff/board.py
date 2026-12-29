@@ -11,7 +11,7 @@ import secrets
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-from . import apply_diff, attempt_worktrees, intents, peers, repos, views
+from . import apply_diff, attempt_worktrees, intents, lessons, peers, repos, views
 from .agents import AgentRegistry
 from .model_router import estimate_spend
 from .roles import RoleBriefs
@@ -1719,6 +1719,33 @@ class Board:
                 "status": status,
             })
         return notes
+
+    # ---- lessons: what one card teaches the next ones -------------------------------------
+
+    def card_signals(self, task_id: str) -> list[dict]:
+        self._require_task(task_id)
+        return lessons.card_signals(self.store, task_id)
+
+    def draft_lesson(self, task_id: str, summary: str, signal: str, role: str | None = None,
+                     days: int = lessons.DEFAULT_DAYS, event_id: str | None = None) -> dict:
+        """Save one short lesson for a card that recorded a problem. It reaches no prompt until it is approved."""
+        def operation() -> dict:
+            task = self._require_task(task_id)
+            return lessons.draft(self.store, self.store.conn, task, summary=summary, signal=signal, role=role, days=days)
+
+        return self.store.run_idempotent(event_id, "lesson.draft", operation)
+
+    def decide_lesson(self, lesson_id: str, action: str, *, surface: str = "ui", user_said: str | None = None,
+                      event_id: str | None = None) -> dict:
+        return self.store.run_idempotent(
+            event_id, f"lesson.{action}",
+            lambda: lessons.decide(self.store.conn, lesson_id, action, surface=surface, user_said=user_said))
+
+    def list_lessons(self, repo_id: str | None = None) -> list[dict]:
+        return lessons.listing(self.store, repo_id)
+
+    def lessons_for_prompt(self, task_id: str, role: str | None) -> list[dict]:
+        return lessons.in_force(self.store.conn, self._require_task(task_id)["repo_id"], role)
 
     def repo_checkout_path(self, task_id: str) -> str | None:
         """First checkout of the task's repo that exists on this machine (for sessions started elsewhere)."""

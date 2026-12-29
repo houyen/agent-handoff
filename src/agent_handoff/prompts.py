@@ -134,6 +134,11 @@ class ContextPrompt:
                 if note["status"] in ("stale", "missing"):
                     lines.append(f"  WARNING: the document is {note['status']} since it was verified; re-check before relying on it.")
             lines.append("")
+        learned = self._board.lessons_for_prompt(context["task_id"], step["role"])
+        if learned:
+            lines.append("Lessons from earlier cards of this repository, approved by the user:")
+            lines += [f"- {lesson['summary']} ({lesson['lesson_id']}, from {lesson['task_id']})" for lesson in learned]
+            lines.append("")
         lines += _format_caches(cache_report(self._board.store.conn, view["attempt_id"]))
         prior_lines = _format_prior_decisions(context.get("prior_decisions") or [])
         if prior_lines:

@@ -131,6 +131,32 @@ def set_card_closure(
                  event_id=uuid4().hex if event_id is None else event_id)
 
 
+def card_signals(url: str | None, home: Path | str, task_id: str) -> dict:
+    return _get(url, home, f"/api/tasks/{quote(task_id, safe='')}/signals")
+
+
+def list_lessons(url: str | None, home: Path | str, repo_id: str | None = None) -> dict:
+    return _get(url, home, "/api/lessons" + (f"?repo={quote(repo_id, safe='')}" if repo_id else ""))
+
+
+def draft_lesson(url: str | None, home: Path | str, task_id: str, summary: str, signal: str, *,
+                 role: str | None = None, days: int | None = None, event_id: str | None = None) -> dict:
+    body: dict = {"summary": summary, "signal": signal}
+    if role is not None:
+        body["role"] = role
+    if days is not None:
+        body["days"] = days
+    return _post(url, home, "lesson-draft", f"/api/tasks/{quote(task_id, safe='')}/lessons", body,
+                 event_id=uuid4().hex if event_id is None else event_id)  # a draft may return to earlier words
+
+
+def decide_lesson(url: str | None, home: Path | str, lesson_id: str, action: str, *,
+                  user_said: str | None = None, event_id: str | None = None) -> dict:
+    body = {} if user_said is None else {"user_said": user_said}
+    return _post(url, home, f"lesson-{action}", f"/api/lessons/{quote(lesson_id, safe='')}/{action}", body,
+                 event_id=event_id)
+
+
 def add_step(
     url: str | None,
     home: Path | str,

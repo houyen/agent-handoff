@@ -37,6 +37,7 @@ from .blobs import verify_blob
 from .board import ACCEPTANCE_CHECKS, ROLES, Board
 from .acceptance_checks import run_check
 from .agents import is_pool_ref, quota_command_of
+from .lessons import DEFAULT_DAYS
 from .model_router import RouterConfig, models_not_offered
 from .sessions import create_card_from_session, list_sessions
 from .process_lock import DispatcherLock
@@ -360,6 +361,10 @@ class AgentHandoffService:
             ("GET", r"^/api/board$", self._get_board),
             ("GET", r"^/api/targets$", self._get_targets),
             ("GET", r"^/api/quota$", self._get_quota),
+            ("GET", r"^/api/lessons$", self._get_lessons),
+            ("GET", r"^/api/tasks/([^/]+)/signals$", self._get_task_signals),
+            ("POST", r"^/api/tasks/([^/]+)/lessons$", self._post_lesson),
+            ("POST", r"^/api/lessons/([^/]+)/(approve|reject|retire)$", self._post_lesson_decision),
             ("GET", r"^/api/sessions$", self._get_sessions),
             ("GET", r"^/api/sessions/cleanup$", self._get_session_cleanup),
             ("POST", r"^/api/sessions/cleanup$", self._post_session_cleanup),
@@ -751,7 +756,34 @@ class AgentHandoffService:
     def _post_task_close(self, who, _query, body, task_id):
         who.require_user()
         with self.lock:
-            return self.board.close_task(task_id, body.get("note"), event_id=body.get("event_id"))
+            result = self.board.close_task(task_id, body.get("note"), event_id=body.get("event_id"))
+            return {**result, "signals": self.board.card_signals(task_id)}
+
+    def _get_lessons(self, who, query, _body):
+        who.require_user()
+        with self.lock:
+            return {"lessons": self.board.list_lessons(_first(query, "repo"))}
+
+    def _get_task_signals(self, who, _query, _body, task_id):
+        who.require_user()
+        with self.lock:
+            return {"task_id": task_id, "signals": self.board.card_signals(task_id)}
+
+    def _post_lesson(self, who, _query, body, task_id):
+        who.require_user()
+        event_id = _require_event_id(body)
+        with self.lock:
+            return self.board.draft_lesson(
+                task_id, body.get("summary"), body.get("signal"), role=body.get("role"),
+                days=body.get("days", DEFAULT_DAYS), event_id=event_id)
+
+    def _post_lesson_decision(self, who, _query, body, lesson_id, action):
+        who.require_user()
+        event_id = _require_event_id(body)
+        _actor, surface = self.board.usage.origin
+        with self.lock:
+            return self.board.decide_lesson(
+                lesson_id, action, surface=surface, user_said=body.get("user_said"), event_id=event_id)
 
     def _post_task_reopen(self, who, _query, body, task_id):
         who.require_user()

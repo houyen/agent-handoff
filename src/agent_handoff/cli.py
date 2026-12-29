@@ -318,6 +318,29 @@ def _add_board_parser(groups: argparse._SubParsersAction) -> None:
     card_reopen.add_argument("--task", required=True)
     _add_board_common_args(card_reopen, write=True)
 
+    lesson = board_groups.add_parser("lesson", help="what a card taught, for later cards of the same repo").add_subparsers(
+        dest="action", required=True)
+    lesson_signals = lesson.add_parser("signals", help="the problems a card recorded (no model call)")
+    lesson_signals.add_argument("--task", required=True)
+    _add_board_common_args(lesson_signals)
+    lesson_draft = lesson.add_parser("draft", help="save the card's one lesson; it is not used until approved")
+    lesson_draft.add_argument("--task", required=True)
+    lesson_draft.add_argument("--signal", required=True, help="a code from `lesson signals` that this lesson prevents")
+    lesson_draft.add_argument("--summary", required=True, help="one instruction, at most 300 characters")
+    lesson_draft.add_argument("--role", choices=[r for r in ROLES if r != "user"], help="only steps of this role get it")
+    lesson_draft.add_argument("--days", type=int, help="days it stays in prompts after approval (default 60)")
+    _add_board_common_args(lesson_draft, write=True)
+    lesson_list = lesson.add_parser("list", help="every lesson, and later cards where its signal came back")
+    lesson_list.add_argument("--repo", help="only this repo id")
+    _add_board_common_args(lesson_list)
+    for name, text in (("approve", "use the lesson in later prompts"), ("reject", "drop a draft"),
+                       ("retire", "stop using an approved lesson")):
+        decision = lesson.add_parser(name, help=text)
+        decision.add_argument("--lesson", required=True)
+        decision.add_argument("--user-said", default=None, metavar="TEXT",
+                              help="the user's own words (required to approve)")
+        _add_board_common_args(decision, write=True)
+
     step = board_groups.add_parser("step").add_subparsers(dest="action", required=True)
     step_add = step.add_parser(
         "add",
@@ -515,6 +538,16 @@ def _run_board(args: argparse.Namespace) -> dict | bytes:
                 args.url, args.home, args.task, args.action, note=getattr(args, "note", None), event_id=args.event_id,
             )
         return board_client.show_card(args.url, args.home, args.task)
+    if args.board_group == "lesson":
+        if args.action == "signals":
+            return board_client.card_signals(args.url, args.home, args.task)
+        if args.action == "draft":
+            return board_client.draft_lesson(args.url, args.home, args.task, args.summary, args.signal,
+                                             role=args.role, days=args.days, event_id=args.event_id)
+        if args.action == "list":
+            return board_client.list_lessons(args.url, args.home, args.repo)
+        return board_client.decide_lesson(args.url, args.home, args.lesson, args.action,
+                                          user_said=args.user_said, event_id=args.event_id)
     if args.board_group == "step":
         if args.action == "add":
             return board_client.add_step(
