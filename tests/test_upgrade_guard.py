@@ -277,6 +277,18 @@ class UpgradeGuardTest(TempDirTestCase):
         self.assertTrue(payload["ok"])
         self.assertEqual(payload["result"]["title"], "Current schema task")
 
+    def test_a_running_process_leaves_a_migration_file_added_later_alone(self) -> None:
+        # Pulling new code puts its migration on disk while the old process still opens connections.
+        migrations = _copy_migrations_up_to(self.tmp / "migrations-live", SCHEMA_VERSION)
+        with patch.object(store_mod, "MIGRATIONS_DIR", migrations):
+            Store(self.home).close()
+            (migrations / f"{SCHEMA_VERSION + 1:03d}_later.sql").write_text(
+                "CREATE TABLE later (x INTEGER);", encoding="utf-8")
+            for _ in range(2):
+                Store(self.home).close()
+        self.assertEqual(_read_schema_version(self.home / "board.sqlite3"), SCHEMA_VERSION)
+        self.assertNotIn("later", _table_names(self.home / "board.sqlite3"))
+
     # ---- Case 4: brand-new home, restore, demo, and service opening further connections ----
 
     def test_brand_new_home_initializes_even_if_dispatcher_lock_is_held(self) -> None:
