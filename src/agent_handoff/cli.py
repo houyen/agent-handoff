@@ -269,6 +269,7 @@ def build_parser() -> argparse.ArgumentParser:
         if name == "route":
             command.add_argument("--role", choices=("planner", "researcher", "implementer", "verifier", "recorder"))
             command.add_argument("--tier", choices=("auto", "strong", "balanced", "fast"))
+            command.add_argument("--model", help="only this model id or family, as in board send --model")
         if name == "unblock":
             command.add_argument("--model", help="lift the pause on this model only (default: every pause on the profile)")
     suggest = agent.add_parser("suggest", help="list this profile first on the board page for steps with these roles")
@@ -402,6 +403,7 @@ def _add_board_parser(groups: argparse._SubParsersAction) -> None:
     send.add_argument("--target", required=True, help="agent profile name or pool:<name>")
     send.add_argument("--isolation", required=True, choices=("head", "working_tree", "head_with_diffs", "none"))
     send.add_argument("--tier", choices=("auto", "strong", "balanced", "fast"))
+    send.add_argument("--model", help="use only this model id or family (for example gemini); never fall back to another")
     send_text = send.add_mutually_exclusive_group(required=True)
     send_text.add_argument("--text", help="decision and instruction text")
     send_text.add_argument("--text-file", help="path to a UTF-8 file with the decision text")
@@ -580,7 +582,7 @@ def _run_board(args: argparse.Namespace) -> dict | bytes:
         text = _read_text_arg(args.text, args.text_file)
         return board_client.send_step(
             args.url, args.home, args.task, args.step, args.target, args.isolation, text,
-            tier=args.tier, inputs=inputs, exclude=args.exclude, event_id=args.event_id,
+            tier=args.tier, model=args.model, inputs=inputs, exclude=args.exclude, event_id=args.event_id,
         )
     if args.board_group == "resend":
         return board_client.resend_attempt(args.url, args.home, args.attempt, event_id=args.event_id)
@@ -691,7 +693,7 @@ def _run_agent(args: argparse.Namespace) -> dict:
         from .orca_cli import OrcaCli
         from .orca_worker_transport import OrcaWorkerTransport
 
-        return OrcaWorkerTransport(OrcaCli(), registry).preview(args.name, args.role, args.tier)
+        return OrcaWorkerTransport(OrcaCli(), registry).preview(args.name, args.role, args.tier, args.model)
     if args.action == "suggest":
         registry.set_suggested(args.name, args.role or [])
         return registry.get(args.name).to_json()
@@ -841,6 +843,7 @@ def _run_dispatch(board: Board, args: argparse.Namespace) -> dict:
     if args.action == "collect":
         moved = [{"attempt_id": v["attempt_id"], "state": v["state"]} for v in dispatcher.collect_completions()]
         dispatcher.record_quota()
+        dispatcher.record_models()
         dispatcher.manage_lanes()
         dispatcher.run_checks()
         released = [{"attempt_id": v["attempt_id"]} for v in dispatcher.manage_sessions()]

@@ -43,7 +43,7 @@ def model_report(board: Board) -> dict:
         f"SELECT attempt_id FROM attempts WHERE state IN ({','.join('?' for _ in TERMINAL)}) ORDER BY seq", TERMINAL
     ).fetchall():
         view = intents.attempt_view(conn, record["attempt_id"])
-        choice = view.get("model_choice")
+        choice = view.get("model_choice") or ({"model": view["actual_model"]} if view["actual_model"] else None)
         if not choice:
             continue
         row = rows.setdefault(choice["model"], {

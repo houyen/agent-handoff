@@ -198,7 +198,9 @@ def agent_label(shown: dict) -> str | None:
     if choice and choice.get("profile"):
         return f"{choice['profile']} · {choice['model']}" if choice.get("model") else choice["profile"]
     ref = str((shown.get("target") or {}).get("session_ref") or "").partition("@")[0]
-    return None if not ref or ref.startswith("pool:") else ref
+    if not ref or ref.startswith("pool:"):
+        return None
+    return f"{ref} · {shown['actual_model']}" if shown.get("actual_model") else ref
 
 
 def _step_done(conn: sqlite3.Connection, step_id: str) -> dict | None:
@@ -297,6 +299,8 @@ def derive_status(conn: sqlite3.Connection, task_id: str, board: Board | None = 
                     reasons.append(f"step {position}: the agent hit a usage limit")
                 elif shown["stalled"].get("cause") == "auth":
                     reasons.append(f"step {position}: the agent needs to sign in again")
+                elif shown["stalled"].get("cause") == "model":
+                    reasons.append(f"step {position}: the agent's model is not available; change the profile's model")
                 else:
                     reasons.append(f"step {position}: the agent stopped without finishing")
         elif state == "succeeded":

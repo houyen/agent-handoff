@@ -409,6 +409,28 @@ class PoolOnTheCardTest(ServiceCase):
         self.list_only("agy2")
         self.assertEqual(self.refusal(POOL, event_id="both")[1]["code"], "no_model_available")
 
+    def locked(self, model, session_ref=POOL, event_id="locked"):
+        body = {"text": "go", "step_id": self.step, "event_id": event_id,
+                "target": {"adapter": "orca-orchestration", "session_ref": session_ref, "isolation": "none", "model": model}}
+        status, _, data = self.request("POST", f"/api/tasks/{self.task}/dispatch", body)
+        return status, json.loads(data)
+
+    def test_a_model_lock_is_kept_with_the_send_so_a_resend_repeats_it(self):
+        status, data = self.locked("gemini")
+        self.assertEqual(status, 200)
+        attempt = self.service.board.get_attempt(data["result"]["attempt_ids"][0])
+        self.assertEqual((attempt["target"]["model"], attempt["target"]["tier"]), ("gemini", "auto"))
+
+    def test_a_malformed_model_lock_is_refused(self):
+        self.assertEqual(self.locked("gemini; rm")[1]["error"]["code"], "invalid_input")
+
+    def test_a_model_no_account_offers_is_refused_when_sending(self):
+        for command in ("agy", "agy2"):
+            self.reader.catalog(command)
+        status, data = self.locked("claude-opus-9")
+        self.assertEqual((status, data["error"]["code"]), (400, "no_model_available"))
+        self.assertIn("claude-opus-9", data["error"]["message"])
+
     def test_an_unknown_catalog_does_not_block_sending(self):
         self.assertEqual(self.refusal("agy")[0], 200)
 

@@ -9,7 +9,7 @@ sits in which tier is data in the agent profile, not code.
 from __future__ import annotations
 
 import statistics
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime
 
 from .agent_quota import ModelCatalog, QuotaSnapshot, window_left
@@ -143,6 +143,24 @@ def _try_tier(config: RouterConfig, tier: str, snapshot: QuotaSnapshot | None, c
             best = max(scored)
             return best[2], best[3], best[4], best[5], best[6], best[7]
     return None
+
+
+def keep_only(config: RouterConfig, wanted: str, catalog: ModelCatalog | None) -> RouterConfig:
+    """The same config limited to what the user asked for: one model id, or a family such as `gemini`.
+
+    An exact id, listed by the profile or offered by the account, stands in for every tier. A family keeps the listed
+    models whose id starts with it, in their tiers and ranks. Nothing outside the request is ever left to fall back on."""
+    listed = {m for ranks in config.tiers.values() for rank in ranks for m in rank}
+    if wanted in listed or (catalog and catalog.display_name(wanted) is not None):
+        return replace(config, tiers={tier: [[wanted]] for tier in config.tiers})
+    tiers = {}
+    for tier, ranks in config.tiers.items():
+        kept = [[m for m in rank if m.startswith(f"{wanted}-")] for rank in ranks]
+        if any(kept):
+            tiers[tier] = [rank for rank in kept if rank]
+    if not tiers:
+        raise NoModelAvailable(f"this agent lists no model matching {wanted!r}")
+    return replace(config, tiers=tiers)
 
 
 def tiers_to_try(config: RouterConfig, role: str | None, tier: str | None) -> list[str]:

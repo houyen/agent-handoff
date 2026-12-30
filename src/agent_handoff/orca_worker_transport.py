@@ -28,10 +28,10 @@ from datetime import datetime, timezone
 
 from .agent_quota import ModelCatalog, QuotaReader, window_left
 from .agents import AgentProfile, AgentRegistry, is_pool_ref, pick_listed_model, quota_command_of, reset_time
-from .model_router import DEFAULT_SPEND, GroupLoad, NoModelAvailable, QuotaBusy, RouterConfig, choose_model
+from .model_router import DEFAULT_SPEND, GroupLoad, NoModelAvailable, QuotaBusy, RouterConfig, choose_model, keep_only
 from .errors import BoardError, TransportError
 from .orca_cli import OrcaCli
-from .stop_cause import classify_stop, format_tail
+from .stop_cause import STOP_CAUSES, classify_stop, format_tail
 from .json_map import JsonMap
 from .terminal_lanes import LaneStore
 from .orca_orchestration import (
@@ -158,7 +158,7 @@ class ProfileRoutingMixin:
                 profile, choice = self._resolve_pool(name, hints, fresh=True, eligible=eligible)
                 model = choice.model
                 if hints is not None:
-                    hints["choice"] = self._choice_record(profile, choice, pooled=True)
+                    hints["choice"] = self._choice_record(profile, choice, pooled=True, only=hints.get("model"))
             else:
                 assert profile is not None and active is not None
                 model = self._choose_model(profile, active, hints, fresh=True)
@@ -210,6 +210,7 @@ class ProfileRoutingMixin:
             raise TransportError("the account's quota could not be read", code="quota_unreadable")
         catalog = self._quota.catalog(command) if command else ModelCatalog({})
         config = RouterConfig(profile.model_tiers, profile.role_tiers, profile.reserve_weekly, profile.reserve_five_hour)
+        only = (hints or {}).get("model")
         blocked = {key for key in active if key != "*"}
         paused_groups = set()
         if snapshot is not None:
@@ -226,6 +227,8 @@ class ProfileRoutingMixin:
         rejected = {} if routing_events is not None else None
         outcome = "routing_error"
         try:
+            if only:
+                config = keep_only(config, only, catalog)
             choice = choose_model(config, role=role, tier=None if tier == "auto" else tier, snapshot=snapshot,
                                   catalog=catalog, blocked=blocked, now=self._clock(), allow_unknown=command is None,
                                   rejected=rejected, load=load)
@@ -240,7 +243,8 @@ class ProfileRoutingMixin:
             raise TransportError(str(error), code=QUOTA_BUSY) from error
         except NoModelAvailable as error:
             outcome = error.code
-            raise TransportError(str(error), code="no_model_available") from error
+            message = f"{error} (this send may use only {only!r})" if only else str(error)
+            raise TransportError(message, code="no_model_available") from error
         finally:
             if routing_events is not None:
                 detail = {"provider": profile.agent_cli, "quota_read": snapshot is not None,
@@ -253,12 +257,14 @@ class ProfileRoutingMixin:
                 routing_events.append(("model_route_account", outcome, detail, None))
 
     @staticmethod
-    def _choice_record(profile: AgentProfile, choice, pooled: bool = False) -> dict:
+    def _choice_record(profile: AgentProfile, choice, pooled: bool = False, only: str | None = None) -> dict:
         reason = f"account {profile.name}, {choice.reason}" if pooled else choice.reason
         if choice.quota_stale:
             reason = f"{reason} (using earlier reading)"
         record = {"profile": profile.name, "model": choice.model, "tier": choice.tier, "group": choice.group,
                   "reason": reason, "downgraded": choice.downgraded}
+        if only:
+            record["only"] = only  # the model or family the user locked this send to
         if choice.quota_stale:
             record["quota_stale"] = True
         elif choice.weekly is not None:
@@ -292,7 +298,7 @@ class ProfileRoutingMixin:
         choice = self._route(profile, active, options.get("role"), options.get("tier") or "auto", fresh=fresh,
                              routing_events=options.get("routing_events"), hints=hints)
         if hints is not None:
-            hints["choice"] = self._choice_record(profile, choice)
+            hints["choice"] = self._choice_record(profile, choice, only=options.get("model"))
         return choice.model
 
     def _resolve_pool(
@@ -353,18 +359,20 @@ class ProfileRoutingMixin:
             if QUOTA_BUSY in error_codes:
                 raise TransportError(f"every account in pool {pool!r} with room is waiting on attempts still running",
                                      code=QUOTA_BUSY)
-            raise TransportError(f"no account in pool {pool!r} has a model available for this task",
+            only = (hints or {}).get("model")
+            limit = f" (this send may use only {only!r})" if only else ""
+            raise TransportError(f"no account in pool {pool!r} has a model available for this task{limit}",
                                  code="no_model_available")
         best = max(ranked, key=lambda r: r[:5])
         return best[5], best[6]
 
-    def preview(self, name: str, role: str | None, tier: str | None) -> dict:
+    def preview(self, name: str, role: str | None, tier: str | None, model: str | None = None) -> dict:
         """What a send to `name` (a profile or a pool) would run on right now, and the quota it saw. Reads quota;
         starts nothing."""
-        hints = {"role": role, "tier": tier or "auto"}
+        hints = {"role": role, "tier": tier or "auto", "model": model}
         if is_pool_ref(name):
             profile, choice = self._resolve_pool(name, hints)
-            hints["choice"] = self._choice_record(profile, choice, pooled=True)
+            hints["choice"] = self._choice_record(profile, choice, pooled=True, only=model)
             members = [m for m in self._registry.pool_members(name[len("pool:"):]) if m.model_tiers]
         else:
             profile, active = self._registry.gate(name)
@@ -389,6 +397,8 @@ class ProfileRoutingMixin:
             if found["cause"] == "quota":
                 model = ref.get("model") or self._registry.get(name).model
                 self._registry.block(name, "quota", model=model, until=reset_time(found.get("reset_seconds")))
+            elif found["cause"] == "model":
+                self._registry.block(name, "model", model=ref.get("model") or self._registry.get(name).model)
             else:
                 self._registry.block(name, found["cause"])
         except BoardError:
@@ -538,7 +548,7 @@ class OrcaWorkerTransport(ProfileRoutingMixin):
 
     # ---- send ----------------------------------------------------------------------------
 
-    # The dispatcher passes `hints` (role and tier) only to a transport that says it takes them.
+    # The dispatcher passes `hints` (role, tier and model lock) only to a transport that says it takes them.
     accepts_hints = True
 
     def send(self, session_ref: str, text: str, request_id: str, hints: dict | None = None) -> Receipt:
@@ -985,7 +995,7 @@ class OrcaWorkerTransport(ProfileRoutingMixin):
             if tail:
                 evidence["terminal_tail"] = tail
             cause = classify_stop(rows)
-            if cause is not None and cause.get("cause") in ("quota", "auth"):
+            if cause is not None and cause.get("cause") in STOP_CAUSES:
                 evidence["cause"] = cause["cause"]
                 evidence["reason"] = cause["excerpt"]
                 self._apply_stop_cause(session_ref, ref, cause)

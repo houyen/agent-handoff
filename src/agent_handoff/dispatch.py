@@ -31,6 +31,7 @@ from .store import utc_now
 from .worktree_manager import WorktreeManager, parse_isolated
 from .lifecycle import Action, Opener, SessionFacts, decide
 from .agents import quota_command_of
+from .claude_model import config_dir_of, model_used
 from .orca_worker_transport import NO_LONGER_WANTED, QUOTA_BUSY
 from .peers import HARD_STOPS, clear_limit_hit
 from .transport import (
@@ -241,7 +242,8 @@ class Dispatcher:
         hints = None
         refused: dict = {}
         if getattr(transport, "accepts_hints", False):
-            hints = {"role": self.board.attempt_step_role(attempt_id), "tier": target.get("tier")}
+            hints = {"role": self.board.attempt_step_role(attempt_id), "tier": target.get("tier"),
+                     "model": target.get("model")}
 
             def still_wanted() -> str | None:
                 """None while the board still wants this attempt sent, else a short reason. A fresh read each call,
@@ -754,6 +756,27 @@ class Dispatcher:
             self.board.set_quota_mark(view["attempt_id"], reading)
             recorded.append(view)
         return recorded
+
+    def record_models(self) -> list[str]:
+        """Note once, for each ended attempt of a Claude profile, which model really ran (a profile may name an alias).
+
+        Returns the attempts whose model was found. Agents of other kinds already record the id they were started with."""
+        found: list[str] = []
+        for attempt_id, copy in self.board.attempts_without_model():
+            if self.stopping():
+                break
+            view = self.board.get_attempt(attempt_id)
+            name = _latest_ref(view).get("profile") or view["target"]["session_ref"].partition("@")[0]
+            try:
+                profile = self.board.agent_registry.get(name)
+            except BoardError:
+                profile = None  # removed meanwhile, or a target that is not a profile
+            model = (model_used(copy, config_dir_of(profile, os.environ))
+                     if profile is not None and profile.agent_cli == "claude" else None)
+            self.board.set_actual_model(attempt_id, model)
+            if model:
+                found.append(attempt_id)
+        return found
 
     def abandon_stalled(self, attempt_id: str) -> dict:
         """Withdraw a queued attempt or cancel a stalled attempt and try to stop its worker."""

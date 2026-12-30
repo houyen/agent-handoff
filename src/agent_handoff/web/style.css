@@ -919,8 +919,7 @@ button, input, select, textarea {
 .decision-options summary {
   list-style-position: inside;
   overflow: hidden;
-  white-space: nowrap;
-  text-overflow: ellipsis;
+  overflow-wrap: anywhere;
   cursor: pointer;
   font-weight: 600;
 }

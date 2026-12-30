@@ -106,6 +106,9 @@ def record_decision(
     return {"task_id": task_id, "revision": revision}
 
 
+_MODEL_LOCK = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.:-]{0,79}$")
+
+
 def _validate_inputs(
     conn: sqlite3.Connection, task_id: str, inputs: list[dict], *, preserve_order: bool = False,
 ) -> list[dict]:
@@ -139,6 +142,11 @@ def _clean_target(target: dict) -> dict:
         if tier not in ("auto", "strong", "balanced", "fast"):
             raise InvalidInput("target 'tier' must be auto, strong, balanced or fast")
         clean["tier"] = tier  # the model tier the user asked for; a transport that routes models reads it
+    model = target.get("model")
+    if model is not None:
+        if tier is None or not isinstance(model, str) or not _MODEL_LOCK.match(model):
+            raise InvalidInput("target 'model' must be a model id or family, for an agent that lists models by tier")
+        clean["model"] = model  # the only model or family this send may use; part of the intent, so a resend keeps it
     if target.get("exclude"):
         clean["exclude"] = target["exclude"]
     return clean
@@ -803,6 +811,7 @@ def attempt_view(conn: sqlite3.Connection, attempt_id: str) -> dict:
         "label": "Failed, result accepted" if accepted else label,
         "result_accepted": accepted,
         "quota_after": quota_after,
+        "actual_model": _setting(conn, f"model:{attempt_id}") or None,
         "can_accept_result": current_failure and accepted is None,
         "primary_action": primary_action,
         "can_resend": display.can_resend,

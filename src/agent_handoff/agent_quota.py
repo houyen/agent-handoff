@@ -79,6 +79,9 @@ class ModelCatalog:
     def display_name(self, model_id: str) -> str | None:
         return self._labels.get(model_id)
 
+    def ids(self) -> list[str]:
+        return list(self._labels)
+
     def __bool__(self) -> bool:
         return bool(self._labels)
 

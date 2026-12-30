@@ -265,6 +265,7 @@ def send_step(
     text: str,
     *,
     tier: str | None = None,
+    model: str | None = None,
     inputs: list[dict] | None = None,
     exclude: list[str] | None = None,
     event_id: str | None = None,
@@ -277,6 +278,8 @@ def send_step(
     }
     if tier is not None:
         target_payload["tier"] = tier
+    if model is not None:
+        target_payload["model"] = model
     body: dict[str, object] = {
         "step_id": step_id,
         "text": text,

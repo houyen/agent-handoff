@@ -2100,6 +2100,20 @@ class Board:
         with self.store.transaction() as conn:
             return intents.release_quota_waits(conn)
 
+    def attempts_without_model(self, limit: int = 20) -> list[tuple[str, str]]:
+        """(attempt id, working copy) of ended attempts whose real model was not looked up yet, newest first."""
+        rows = self.store.conn.execute(
+            "SELECT a.attempt_id, w.path FROM attempts a JOIN attempt_worktrees w ON w.attempt_id = a.attempt_id"
+            " WHERE a.state IN ('succeeded', 'failed', 'cancelled')"
+            " AND NOT EXISTS (SELECT 1 FROM settings s WHERE s.key = 'model:' || a.attempt_id)"
+            " ORDER BY a.seq DESC LIMIT ?", (limit,)).fetchall()
+        return [(row["attempt_id"], row["path"]) for row in rows]
+
+    def set_actual_model(self, attempt_id: str, model: str | None) -> None:
+        """Keep the model id that really ran; an empty value means it was looked up and is not known."""
+        with self.store.transaction() as conn:
+            intents._save_setting(conn, f"model:{attempt_id}", model or "")
+
     def quota_mark(self, attempt_id: str) -> dict | None:
         """What the account had left right after this attempt ended ({"unreadable": True} if it could not be read)."""
         row = self.store.conn.execute("SELECT value FROM settings WHERE key = ?", (f"quota:{attempt_id}",)).fetchone()

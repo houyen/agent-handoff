@@ -50,6 +50,24 @@ class ClassifyStopTest(unittest.TestCase):
         self.assertEqual(classify_stop(["not logged in", "quota reached"])["cause"], "quota")
 
 
+class MissingModelTest(unittest.TestCase):
+    # Both lines were printed by the real CLIs when asked for a model that does not exist (2026-12-30).
+    CLAUDE = ("There's an issue with the selected model (claude-sonnet-4-9). It may not exist or you may not have access "
+              "to it. Run --model to pick a different model.")
+    AGY = ('{"event":"result","result":{"conversation_id":"","status":"ERROR","response":"","error":"invalid model selection '
+           '(--model \\"gemini-0-none\\" --effort \\"\\"): model gemini-0-none is not recognized as a known model or '
+           'custom model in settings"}}')
+
+    def test_a_model_the_cli_does_not_know_is_its_own_cause_and_the_excerpt_names_it(self):
+        for line, model in ((self.CLAUDE, "claude-sonnet-4-9"), (self.AGY, "gemini-0-none")):
+            found = classify_stop(["starting", line])
+            self.assertEqual(found["cause"], "model")
+            self.assertIn(model, found["excerpt"])
+
+    def test_talk_about_models_is_not_a_cause(self):
+        self.assertIsNone(classify_stop(["the model was not found in the table", "selected model: sonnet"]))
+
+
 class FormatTailTest(unittest.TestCase):
     def test_strips_ansi_skips_blank_and_unknown_rows_and_keeps_last_20_lines(self):
         rows = [

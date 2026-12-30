@@ -160,6 +160,23 @@ class DoctorTests(TempDirTestCase):
         self.assertIn("paused-agent", checks["agents"]["detail"])
         self.assertIn("expired-agent", checks["agents"]["detail"])
 
+    def test_doctor_names_models_the_account_lost_and_newer_versions_it_offers(self) -> None:
+        from agent_handoff.agent_quota import ModelCatalog
+        from agent_handoff.doctor import check_agents
+
+        AgentRegistry(self.home / "agents.json").add(AgentProfile(
+            name="agy", agent_cli="antigravity", quota_command="sh",
+            model_tiers={"strong": [["gemini-4-neon-high"], ["claude-opus-5-5-high"]]},
+        ))
+        offered = ModelCatalog({"claude-opus-5-5-high": "x", "claude-opus-5-6-high": "x", "claude-opus-5-6-low": "x"})
+        got = check_agents(self.home, catalog=lambda command: offered)
+        self.assertEqual(got["status"], "warn")
+        self.assertIn("agy no longer offers gemini-4-neon-high", got["detail"])
+        self.assertIn("agy can use claude-opus-5-6-high instead of claude-opus-5-5-high", got["detail"])
+        self.assertNotIn("claude-opus-5-6-low", got["detail"])
+        # An account that could not be asked proves nothing.
+        self.assertEqual(check_agents(self.home, catalog=lambda command: ModelCatalog({}))["status"], "ok")
+
     def test_doctor_warns_when_tiered_profile_quota_command_is_missing(self) -> None:
         board = Board(self.home)
         board.close()

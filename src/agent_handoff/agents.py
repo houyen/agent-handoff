@@ -310,11 +310,11 @@ class AgentRegistry:
     @_mutating
     def block(self, name: str, cause: str, model: str | None = None, until: datetime | None = None,
               when: datetime | None = None) -> None:
-        """Pause one model (quota with a known model) or, otherwise, the whole profile."""
+        """Pause one model (quota spent or model gone, with a known model) or, otherwise, the whole profile."""
         profiles = self._load()
         if name not in profiles:
             raise NotFound(f"no agent named {name!r}")
-        key = model if cause == "quota" and model else BLOCK_ALL
+        key = model if cause in ("quota", "model") and model else BLOCK_ALL
         blocks = dict(profiles[name].blocks)
         blocks[key] = {"cause": cause, "at": (when or _now()).isoformat(), "until": until.isoformat() if until else None}
         profiles[name] = AgentProfile.from_json({**profiles[name].to_json(), "blocks": blocks})
@@ -381,13 +381,14 @@ def is_pool_ref(name: str) -> bool:
 # Models by tier for an Antigravity account, on the Claude scale, aligned with `agy models` (1.6.x): Gemini 4 Neon and
 # Carbon are Opus-class (Neon is faster and cheaper; Carbon spends more thinking for long-horizon work); Hydrogen and
 # Helium are Sonnet-class / fast everyday models available on all plans; Claude Opus 5.5 and Sonnet 5.5 sit in the
-# separate third-party quota group. Models in one inner list are equals: the one whose quota group has the most room is
-# used, which spares the scarcer group. Edit the profile to change any of it.
+# separate third-party quota group and are not listed: one Claude attempt spends about five times the quota of a Gemini
+# one and often stops half way. A send can still name one by its full id. Ranks are tried in order; models in one inner
+# list are equals: the one whose quota group has the most room is used. Edit the profile to change any of it.
 ANTIGRAVITY_PRESET = {
     "model_tiers": {
-        "strong": [["gemini-4-neon-high", "claude-opus-5-5-high"], ["gemini-4-carbon-high"]],
-        "balanced": [["gemini-4-hydrogen-high", "claude-sonnet-5-5-medium"], ["gemini-helium-high"]],
-        "fast": [["gemini-4-hydrogen-low", "claude-sonnet-5-5-low"], ["gemini-helium-low"]],
+        "strong": [["gemini-4-neon-high"], ["gemini-4-carbon-high"]],
+        "balanced": [["gemini-4-hydrogen-high"], ["gemini-helium-high"]],
+        "fast": [["gemini-4-hydrogen-low"], ["gemini-helium-low"]],
     },
     "role_tiers": {
         "planner": "strong", "verifier": "strong", "implementer": "balanced", "researcher": "balanced",
@@ -475,9 +476,12 @@ def _in_force(block: dict, now: datetime) -> bool:
 
 def _paused(name: str, blocks: list[dict]) -> TransportError:
     cause = blocks[0].get("cause")
-    code = {"quota": "agent_quota_blocked", "auth": "agent_auth_blocked"}.get(cause, "agent_blocked")
+    code = {"quota": "agent_quota_blocked", "auth": "agent_auth_blocked",
+            "model": "agent_model_missing"}.get(cause, "agent_blocked")
     ends = [b["until"] for b in blocks if b.get("until")]
     unblock = f"`agent unblock --name {name}`"
     when = f"until {min(ends)} (or run {unblock} to try sooner)" if len(ends) == len(blocks) else f"until you run {unblock}"
     reason = "its usage limit was reached" if cause == "quota" else "it needs to sign in again" if cause == "auth" else str(cause)
+    if cause == "model":
+        reason = "its agent does not know the model it was started with; change the profile's model"
     return TransportError(f"agent {name!r} is paused: {reason}; it stays paused {when}", code=code)

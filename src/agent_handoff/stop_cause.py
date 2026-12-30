@@ -23,6 +23,12 @@ _AUTH = re.compile(
     r"|invalid api key|\b401\b.{0,20}unauthorized|unauthorized",
     re.IGNORECASE,
 )
+# The model the profile names is gone. Wording printed by Claude Code and by Antigravity on 2026-12-30.
+_MODEL = re.compile(
+    r"issue with the selected model \(|model \S+ is not recognized as a known model",
+    re.IGNORECASE,
+)
+STOP_CAUSES = frozenset({"quota", "auth", "model"})
 _RESET = re.compile(r"resets? in\s*(?:(\d+)\s*h)?\s*(?:(\d+)\s*m)?\s*(?:(\d+)\s*s)?", re.IGNORECASE)
 
 
@@ -48,7 +54,8 @@ def _reset_seconds(line: str) -> int | None:
 def classify_stop(rows: list) -> dict | None:
     """Return {"cause", "excerpt"} for the latest line that explains the stop, else None.
 
-    cause is "quota" (with "reset_seconds": the wait the agent announced, or None) or "auth". A quota line anywhere in
+    cause is "quota" (with "reset_seconds": the wait the agent announced, or None), "auth", or "model" when
+    the CLI does not know the model it was started with. A quota line anywhere in
     the tail wins over a sign-in line, because it is the more specific and more common reason."""
     lines = []
     for row in reversed(rows or []):
@@ -61,6 +68,9 @@ def classify_stop(rows: list) -> dict | None:
     for line in lines:
         if _AUTH.search(line):
             return {"cause": "auth", "excerpt": line[:EXCERPT_CHARS]}
+    for line in lines:
+        if found := _MODEL.search(line):  # the message may sit far inside one long line of JSON
+            return {"cause": "model", "excerpt": line[found.start():][:EXCERPT_CHARS]}
     return None
 
 

@@ -90,6 +90,32 @@ class ModelRoutingTest(RoutingBase):
         self.send(role="verifier", tier="fast")
         self.assertEqual(self.started_model(), "gemini-3.8-flash-medium")
 
+    def test_a_send_locked_to_one_family_uses_it_although_the_other_group_has_more_room(self):
+        _, hints = self.send(role="verifier", tier="auto", model="claude")
+        self.assertTrue(self.started_model().startswith("claude-"))
+        self.assertEqual(hints["choice"]["only"], "claude")
+
+    def test_a_locked_send_with_no_quota_left_fails_instead_of_switching_family(self):
+        self.build(FakeAgy(usage=USAGE_ALL.replace("0.971", "0.04")))
+        with self.assertRaises(TransportError) as raised:
+            self.send(role="verifier", tier="auto", model="gemini")
+        self.assertEqual(raised.exception.code, "no_model_available")
+        self.assertIn("only 'gemini'", str(raised.exception))
+        self.assertEqual(self.orca.start_calls(), [])
+
+    def test_a_missing_model_pauses_only_that_model_on_a_tiered_profile(self):
+        self.transport.record_stop_cause("agy", {"profile": "agy", "model": "gemini-4-neon-high"},
+                                         {"cause": "model", "excerpt": "x"})
+        self.assertEqual(list(self.registry.active_blocks("agy")), ["gemini-4-neon-high"])
+
+    def test_a_missing_model_on_a_fixed_profile_says_the_profile_needs_another_model(self):
+        self.registry.add(AgentProfile(name="ops", agent_cli="claude", model="claude-old"))
+        self.transport.record_stop_cause("ops", {"profile": "ops", "model": "claude-old"}, {"cause": "model", "excerpt": "x"})
+        with self.assertRaises(TransportError) as raised:
+            self.send("ops")
+        self.assertEqual(raised.exception.code, "agent_model_missing")
+        self.assertIn("change the profile's model", str(raised.exception))
+
     def test_a_paused_model_is_routed_around(self):
         self.registry.block("agy", "quota", model="gemini-4-neon-high")
         self.send(role="verifier", tier="auto")

@@ -38,7 +38,7 @@ from .board import ACCEPTANCE_CHECKS, ROLES, Board
 from .acceptance_checks import run_check
 from .agents import is_pool_ref, quota_command_of
 from .lessons import DEFAULT_DAYS
-from .model_router import RouterConfig, models_not_offered
+from .model_router import NoModelAvailable, RouterConfig, keep_only, models_not_offered
 from .sessions import create_card_from_session, list_sessions
 from .process_lock import DispatcherLock
 from . import board_signin
@@ -321,7 +321,7 @@ class AgentHandoffService:
                 for operation in (dispatcher.manage_worktrees,
                                   dispatcher.deliver_peer_messages,
                                   dispatcher.watch_stalls, dispatcher.watch_inbox,
-                                  dispatcher.record_quota, dispatcher.manage_lanes):
+                                  dispatcher.record_quota, dispatcher.record_models, dispatcher.manage_lanes):
                     if self._stopping.is_set():
                         return moved
                     operation()
@@ -934,10 +934,17 @@ class AgentHandoffService:
         missing: list[str] = []
         for profile in profiles:
             command = quota_command_of(profile)
-            tried = models_not_offered(
-                RouterConfig(profile.model_tiers, profile.role_tiers), step_role, tier,
-                self._quota_reader.known_catalog(command) if command else None,
-            )
+            catalog = self._quota_reader.known_catalog(command) if command else None
+            config = RouterConfig(profile.model_tiers, profile.role_tiers)
+            if only := target.get("model"):
+                if not catalog:
+                    return  # the account may offer it: the send itself finds out
+                try:
+                    config = keep_only(config, only, catalog)
+                except NoModelAvailable:
+                    missing.append(only)
+                    continue
+            tried = models_not_offered(config, step_role, tier, catalog)
             if not tried:
                 return
             missing.extend(tried)
@@ -987,6 +994,10 @@ class AgentHandoffService:
             if not lists_tiers:
                 raise InvalidInput("this agent lists no models by tier")
             chosen["tier"] = tier
+        if target.get("model") is not None:
+            if not lists_tiers:
+                raise InvalidInput("this agent runs one fixed model; choose an agent that lists models by tier")
+            chosen["model"] = target["model"]
         return chosen
 
     def _require_attempt_writer(self, who, attempt_id: str) -> str:
@@ -1630,7 +1641,7 @@ def profile_targets(registry, quota=None, *, orca_available: bool = True) -> lis
         detail = " · ".join(part for part in (profile.agent_cli, model, profile.account) if part)
         targets.append({
             "adapter": adapter_for_profile(profile), "session_ref": profile.name, "kind": "profile", "name": profile.name,
-            "tiers": bool(profile.model_tiers), "quota": _quota_summary(profile, quota),
+            "tiers": bool(profile.model_tiers), "models": _listed_models([profile]), "quota": _quota_summary(profile, quota),
             "label": f"{profile.name} · {detail}", "agent": profile.agent_cli, "worktree_label": "new session",
             "model": model, "usable": usable, "paused": bool(paused), "note": note, "expect": {"agent": profile.name},
             "suggested_for": [] if profile.pool else list(profile.suggest_for),  # its pool is suggested instead
@@ -1643,6 +1654,11 @@ def profile_targets(registry, quota=None, *, orca_available: bool = True) -> lis
         elif not orca_available and has_capability(target["adapter"], "workspace"):
             target.update(usable=False, note="Orca is not running")
     return targets
+
+
+def _listed_models(profiles) -> list[str]:
+    """Every model these profiles list by tier, once each, in the order they are listed."""
+    return list(dict.fromkeys(m for p in profiles for ranks in p.model_tiers.values() for rank in ranks for m in rank))
 
 
 def _pool_target(registry, pool: str, reader) -> dict:
@@ -1663,6 +1679,7 @@ def _pool_target(registry, pool: str, reader) -> dict:
     adapter = adapter_for_profile(all_members[0]) if all_members else "orca-orchestration"
     return {
         "adapter": adapter, "session_ref": ref, "kind": "profile", "name": ref, "tiers": True,
+        "models": _listed_models(members),
         "quota": quota, "label": f"{pool} · best account for the task ({', '.join(m.name for m in members)})",
         "members": [m.name for m in members],
         "agent": members[0].agent_cli if members else "", "worktree_label": "new session", "model": None,

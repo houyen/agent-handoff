@@ -19,6 +19,7 @@ from . import attempt_worktrees, intents
 from .attempts import ACTIVE_STATES, TERMINAL_STATES
 from .blobs import blob_path, verify_blob
 from .errors import ArtifactMissing, BoardError, ChecksumMismatch, InvalidInput, NotFound
+from .stop_cause import STOP_CAUSES
 from .store import utc_now
 
 EXCLUDED_ROLES = frozenset({"verifier", "user"})
@@ -30,7 +31,7 @@ MAX_EXTRA_MESSAGES = 20
 QUIET_SECONDS = 60
 # A captured diff bigger than this is not read when the card opens (the board itself stops at 5 MB).
 MAX_DIFF_BYTES = 8 * 1024 * 1024
-HARD_STOPS = frozenset({"quota", "auth"})  # causes no peer message can fix
+HARD_STOPS = STOP_CAUSES  # causes no peer message can fix
 # An attempt nobody has picked up yet has no agent that could write a message.
 SENDER_STATES = ACTIVE_STATES - {"queued"}
 

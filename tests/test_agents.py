@@ -272,6 +272,13 @@ class AgentCliTest(TempDirTestCase):
         self.assertEqual(self.run_cli("agent", "add", "--name", "bad", "--orca-agent", "codex", "--model", "m1",
                                       "--fallback-model", "m1").returncode, 2)
 
+    def test_the_antigravity_preset_never_picks_claude_by_itself(self):
+        from agent_handoff.agents import ANTIGRAVITY_PRESET
+
+        for ranks in ANTIGRAVITY_PRESET["model_tiers"].values():
+            self.assertTrue(ranks)
+            self.assertTrue(all(model.startswith("gemini-") for rank in ranks for model in rank))
+
     def test_the_antigravity_preset_fills_the_tiers_and_route_is_refused_for_a_plain_profile(self):
         self.ok("agent", "add", "--name", "agy", "--orca-agent", "antigravity", "--model", "gemini-3.8-flash-medium",
                 "--preset", "antigravity")

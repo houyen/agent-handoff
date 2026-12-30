@@ -35,7 +35,7 @@ from .agent_quota import QuotaReader, resolve_quota_command
 from .agents import AgentProfile, AgentRegistry, SUBPROCESS_CLIS, is_pool_ref, pick_listed_model, quota_command_of
 from .errors import TransportError
 from .orca_worker_transport import KIND_BY_AGENT_CLI, ProfileRoutingMixin, require_still_wanted, split_ref
-from .stop_cause import classify_stop, format_tail
+from .stop_cause import STOP_CAUSES, classify_stop, format_tail
 from .subprocess_runner import is_same_process_alive, pid_start_time, read_record, write_record_atomic
 from .transport import (
     AmbiguousSend,
@@ -545,7 +545,7 @@ class SubprocessTransport(ProfileRoutingMixin):
         if tail:
             evidence["terminal_tail"] = tail
         cause = classify_stop(lines)
-        if cause is not None and cause.get("cause") in ("quota", "auth"):
+        if cause is not None and cause.get("cause") in STOP_CAUSES:
             evidence["cause"] = cause["cause"]
             evidence["reason"] = cause["excerpt"]
             self._apply_stop_cause(session_ref, resolved_ref, cause)

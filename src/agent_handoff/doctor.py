@@ -3,16 +3,18 @@
 from __future__ import annotations
 
 import os
+import re
 import shutil
 import sqlite3
 import stat
 import subprocess
 import sys
+from concurrent.futures import ThreadPoolExecutor
 from datetime import date, datetime, timezone
 from pathlib import Path
 
 from . import copy_rules, orca_cli
-from .agent_quota import resolve_quota_command
+from .agent_quota import QuotaReader, resolve_quota_command
 from .agents import AgentRegistry, quota_command_of, shared_pool_accounts
 from .errors import InvalidInput, TransportError
 from .store import SCHEMA_VERSION
@@ -133,7 +135,46 @@ def check_orca() -> dict:
     return _check("orca", "ok", f"{label} ({orca_bin})")
 
 
-def check_agents(home: Path | str) -> dict:
+_VERSION = re.compile(r"-(\d+(?:[-.]\d+)*)(?=-|$)")
+
+
+def _newer_version(model: str, offered: list[str]) -> str | None:
+    """The newest offered model that differs from `model` only by a higher version number."""
+    def split(model_id: str) -> tuple[str, tuple]:
+        found = _VERSION.search(model_id)
+        return _VERSION.sub("", model_id, count=1), tuple(int(n) for n in re.split(r"[-.]", found[1])) if found else ()
+
+    name, version = split(model)
+    newer = [(split(other)[1], other) for other in offered if split(other)[0] == name and split(other)[1] > version]
+    return max(newer)[1] if version and newer else None
+
+
+def _model_drift(profiles: list, catalog) -> tuple[list[str], list[str]]:
+    """What the listed models of each account look like against what the account offers now: (lost, newer)."""
+    listed: dict[str, tuple[list, list]] = {}
+    for profile in profiles:
+        command = quota_command_of(profile) if profile.enabled and profile.model_tiers else None
+        if command and resolve_quota_command(command) is not None:
+            names, models = listed.setdefault(command, ([], []))
+            names.append(profile.name)
+            models += [m for ranks in profile.model_tiers.values() for rank in ranks for m in rank if m not in models]
+    with ThreadPoolExecutor(max_workers=4) as readers:  # one listing takes seconds
+        catalogs = dict(zip(listed, readers.map(catalog, listed)))
+    lost, newer = [], []
+    for command, (names, models) in listed.items():
+        offered = catalogs[command].ids()
+        if not offered:
+            continue  # the account could not be asked: that proves nothing
+        who = ", ".join(names)
+        gone = [m for m in models if m not in offered]
+        if gone:
+            lost.append(f"{who} no longer offers {', '.join(gone)}")
+        newer += [f"{who} can use {better} instead of {m}" for m in models if (better := _newer_version(m, offered))]
+    return lost, newer
+
+
+def check_agents(home: Path | str, catalog=None) -> dict:
+    """`catalog` lists the models of an account by its quota command; tests pass their own."""
     registry_path = Path(home).expanduser() / "agents.json"
     if not registry_path.exists():
         return _check("agents", "ok", "no agents.json yet (0 profiles)")
@@ -154,6 +195,7 @@ def check_agents(home: Path | str) -> dict:
             if command and resolve_quota_command(command) is None:
                 missing_quota.append(f"{profile.name} ({command})")
 
+    lost, newer = _model_drift(profiles, catalog or QuotaReader().catalog)
     shared = shared_pool_accounts(profiles)
 
     parts = [f"{len(profiles)} profile(s)"]
@@ -165,7 +207,8 @@ def check_agents(home: Path | str) -> dict:
         parts.append(f"quota command not found: {', '.join(missing_quota)}")
     for pool, names in shared:
         parts.append(f"same account in pool {pool}: {', '.join(names)}")
-    if not paused and not expired and not missing_quota and not shared:
+    parts += lost + newer
+    if not paused and not expired and not missing_quota and not shared and not lost and not newer:
         parts.append("none paused or expired")
         return _check("agents", "ok", ", ".join(parts))
     return _check("agents", "warn", "; ".join(parts))

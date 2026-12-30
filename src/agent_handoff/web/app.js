@@ -1424,6 +1424,9 @@ function renderStalled(attempt) {
   } else if (attempt.stalled.cause === 'auth') {
     summary = `The agent needs to sign in again and has been idle for ${minutes} min.`;
     explanation = 'This agent profile is paused. After you sign in, lift the pause under Target, or run: agent unblock --name <profile>';
+  } else if (attempt.stalled.cause === 'model') {
+    summary = `The agent does not know the model it was started with and has been idle for ${minutes} min.`;
+    explanation = 'That model is paused. Change the model in the agent profile, then lift the pause under Target, or run: agent unblock --name <profile>';
   } else {
     summary = `The agent looks stopped: the host has seen it idle for ${minutes} min and this step is not finished.`;
     explanation = 'It may have hit an error or a usage limit. Cancelling lets you send the step again.';
@@ -1910,15 +1913,25 @@ function acceptanceLine(item, check) {
   if (status === 'accepted') detail += ` (failed, exit ${check.exit})`;
   return { status, detail };
 }
-function modelChoiceText(attempt) { return attempt.model_choice ? `Model: ${attempt.model_choice.reason}` : null; }
+function modelChoiceText(attempt) {
+  if (attempt.model_choice) return `Model: ${attempt.model_choice.reason}`;
+  return attempt.actual_model ? `Ran on ${attempt.actual_model}` : null;
+}
+// What a send can be limited to: any listed model, one family (the first word of the id), or one model.
+function modelLockChoices(item) {
+  const models = item?.tiers && Array.isArray(item.models) ? item.models : [];
+  const families = [...new Set(models.map((id) => id.split('-')[0]))].filter((family) => !models.includes(family));
+  return [['', 'Any listed model'], ...families.map((family) => [family, `Only ${family}`]), ...models.map((id) => [id, `Only ${id}`])];
+}
 function defaultIsolation(role, hasBoardDiff) {
   if (role === 'verifier' && hasBoardDiff) return 'head_with_diffs';
   return role === 'implementer' ? 'head' : 'none';
 }
-function dispatchTarget(selected, isolation, tier) {
+function dispatchTarget(selected, isolation, tier, model) {
   if (selected.kind === 'profile') {
     const target = { adapter: selected.adapter, session_ref: selected.session_ref, isolation };
     if (selected.tiers && tier) target.tier = tier;
+    if (selected.tiers && model) target.model = model;
     return target;
   }
   return { adapter: selected.adapter, session_ref: selected.session_ref, expect: selected.expect };
@@ -1941,7 +1954,7 @@ function renderPaused(items, chosen) {
   }));
 }
 // Decision options summary
-function decisionOptionsText(chosen, isolation, tier, inputCount) {
+function decisionOptionsText(chosen, isolation, tier, inputCount, model) {
   const worktrees = {
     head: 'own copy of last commit',
     working_tree: 'own copy with uncommitted edits',
@@ -1953,7 +1966,7 @@ function decisionOptionsText(chosen, isolation, tier, inputCount) {
   return [
     label || 'No target',
     isolation ? worktrees[isolation] : null,
-    tier ? `model ${models[tier]}` : null,
+    tier ? `model ${models[tier]}${model ? `, only ${model}` : ''}` : null,
     inputCount ? `${inputCount} files` : 'no files',
   ].filter(Boolean).join(' · ');
 }
@@ -2008,15 +2021,22 @@ function renderDecision(data, targetData, registerStepSelection = () => {}, step
   const isolation = h('select', { id: 'decision-isolation' }, ISOLATION_MODES.map(([value, text]) => h('option', { value, text })));
   const isolationRow = h('div', { hidden: true }, h('label', { htmlFor: 'decision-isolation', text: 'Worktree' }), isolation);
   const tier = h('select', { id: 'decision-tier' }, TIER_CHOICES.map(([value, text]) => h('option', { value, text })));
-  const selects = [step, target, isolation, tier];
+  const model = h('select', { id: 'decision-model' });
+  const selects = [step, target, isolation, tier, model];
   const remember = (fields) => selections.set(id, { ...selections.get(id), ...fields });
   const tierRow = h('div', { hidden: true }, h('label', { htmlFor: 'decision-tier', text: 'Model' }), tier);
+  const modelRow = h('div', { hidden: true }, h('label', { htmlFor: 'decision-model', text: 'Limit to' }), model);
   const pauseBox = h('div');
   const quotaBox = h('div', {});
   const syncIsolation = () => {
     const chosen = selectedTarget();
     isolationRow.hidden = chosen?.kind !== 'profile';
     tierRow.hidden = !(chosen?.kind === 'profile' && chosen.tiers);
+    modelRow.hidden = tierRow.hidden;
+    const locks = modelLockChoices(chosen);
+    const wanted = selections.get(id)?.model || '';
+    model.replaceChildren(...locks.map(([value, text]) => h('option', { value, text })));
+    model.value = locks.some(([value]) => value === wanted) ? wanted : '';
     quotaBox.replaceChildren(...quotaLines(chosen || {}).map((line) => h('p', { className: 'note', text: line })));
   };
   const syncPaused = () => {
@@ -2045,13 +2065,13 @@ function renderDecision(data, targetData, registerStepSelection = () => {}, step
   const optionsText = h('span', { className: 'decision-options-text' });
   const options = h('details', { className: 'decision-options' },
     h('summary', {}, h('span', { text: 'Options' }), ' · ', optionsText),
-    h('div', { className: 'decision-option-fields' }, isolationRow, tierRow, inputsRow, pauseBox, quotaBox));
+    h('div', { className: 'decision-option-fields' }, isolationRow, tierRow, modelRow, inputsRow, pauseBox, quotaBox));
   options.open = Boolean(selections.get(id)?.optionsOpen);
   options.addEventListener('toggle', () => remember({ optionsOpen: options.open }));
   const syncOptions = () => {
     optionsText.textContent = decisionOptionsText(selectedTarget(),
       isolationRow.hidden ? null : isolation.value, tierRow.hidden ? null : tier.value,
-      inputBoxes.filter(({ box }) => box.checked).length);
+      inputBoxes.filter(({ box }) => box.checked).length, tierRow.hidden ? '' : model.value);
   };
   const save = h('button', { type: 'button', text: 'Save only' });
   const send = h('button', { type: 'button', className: 'primary', text: 'Save and send', disabled: true });
@@ -2133,6 +2153,11 @@ function renderDecision(data, targetData, registerStepSelection = () => {}, step
     syncSelectTitle(tier);
     syncOptions();
   });
+  model.addEventListener('change', () => {
+    remember({ model: model.value });
+    syncSelectTitle(model);
+    syncOptions();
+  });
   syncIsolation();
   syncPaused();
   syncInputs();
@@ -2144,7 +2169,7 @@ function renderDecision(data, targetData, registerStepSelection = () => {}, step
     submitting = true;
     update();
     try {
-      await submitDecision(dispatch, data, textarea, step, target, isolation, tier, inputBoxes, selectedRole());
+      await submitDecision(dispatch, data, textarea, step, target, isolation, tier, inputBoxes, selectedRole(), model);
     } finally {
       submitting = false;
       update();
@@ -2162,14 +2187,14 @@ function renderDecision(data, targetData, registerStepSelection = () => {}, step
       h('div', { className: 'composer-footer' }, h('p', { className: 'note', text: 'Only Save and send starts an agent.' }),
         h('div', { className: 'actions' }, save, send))));
 }
-async function submitDecision(dispatch, data, textarea, step, target, isolation, tier, inputBoxes = [], role) {
+async function submitDecision(dispatch, data, textarea, step, target, isolation, tier, inputBoxes = [], role, model) {
   const isUserStep = role === 'user';
   if (dispatch && isUserStep) return;
   const payload = { text: textarea.value, expected_revision: data.task.revision, viewed_artifacts: data.artifacts.map((item) => ({ artifact_id: item.artifact_id, version: item.latest_version })) };
   if (dispatch) {
     const selected = targets[Number(target.value)];
     payload.step_id = step.value;
-    payload.target = dispatchTarget(selected, isolation.value, tier.value);
+    payload.target = dispatchTarget(selected, isolation.value, tier.value, model?.value);
     payload.inputs = inputBoxes.filter((entry) => entry.box.checked).map((entry) => ({ artifact_id: entry.artifact.artifact_id, version: entry.artifact.latest_version }));
   } else if (isUserStep && step.value) {
     payload.step_id = step.value;

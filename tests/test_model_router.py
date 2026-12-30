@@ -3,7 +3,7 @@ from datetime import datetime, timezone
 
 import support  # noqa: F401  (first: puts this checkout's src on the import path)
 from agent_handoff.agent_quota import ModelCatalog, parse_usage
-from agent_handoff.model_router import NoModelAvailable, RouterConfig, choose_model
+from agent_handoff.model_router import NoModelAvailable, RouterConfig, choose_model, keep_only
 from test_agent_quota import MODELS, USAGE
 
 NOW = datetime(2026, 11, 30, 9, 0, tzinfo=timezone.utc)
@@ -132,6 +132,36 @@ class ChooseModelTest(unittest.TestCase):
                 choose_model(CONFIG, role="recorder", tier="strong", snapshot=SNAPSHOT, catalog=unreadable,
                              blocked=set(), now=NOW, allow_unknown=False)
             self.assertEqual(str(raised.exception), "no strong model has quota left")
+
+
+class KeepOnlyTest(unittest.TestCase):
+    def test_a_family_keeps_its_models_in_their_tiers_and_ranks(self):
+        config = RouterConfig(tiers={"strong": [["gemini-4-neon-high", "claude-opus-5-5-high"], ["gemini-4-carbon-high"]],
+                                     "fast": [["claude-sonnet-5-5-low"]]}, role_tiers={"planner": "strong"})
+        kept = keep_only(config, "gemini", CATALOG)
+        self.assertEqual(kept.tiers, {"strong": [["gemini-4-neon-high"], ["gemini-4-carbon-high"]]})
+        self.assertEqual(kept.role_tiers, {"planner": "strong"})
+
+    def test_a_locked_family_never_falls_over_to_another_one(self):
+        spent = parse_usage(USAGE.replace("0.971", "0.04"))
+        self.assertEqual(pick("verifier", snapshot=spent).model, "claude-opus-5-5-high")
+        with self.assertRaises(NoModelAvailable):
+            pick("verifier", snapshot=spent, config=keep_only(CONFIG, "gemini", CATALOG))
+
+    def test_a_prefix_only_matches_whole_words_of_the_id(self):
+        with self.assertRaises(NoModelAvailable):
+            keep_only(CONFIG, "gem", CATALOG)
+
+    def test_an_exact_id_is_used_for_every_role_even_when_only_the_account_lists_it(self):
+        config = RouterConfig(tiers={"strong": [["gemini-4-neon-high"]], "balanced": [["gemini-4-hydrogen-low"]]},
+                              role_tiers=CONFIG.role_tiers)
+        kept = keep_only(config, "claude-opus-5-5-high", CATALOG)
+        self.assertEqual(pick("implementer", config=kept).model, "claude-opus-5-5-high")
+
+    def test_a_name_nobody_offers_is_refused_by_name(self):
+        with self.assertRaises(NoModelAvailable) as raised:
+            keep_only(CONFIG, "claude-opus-9", CATALOG)
+        self.assertIn("claude-opus-9", str(raised.exception))
 
 
 if __name__ == "__main__":

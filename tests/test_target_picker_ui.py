@@ -30,6 +30,10 @@ process.stdout.write(JSON.stringify({
   blindLines: quotaLines(blind),
   plainLines: quotaLines(profile),
   tieredTarget: dispatchTarget(tiered, 'head', 'strong'),
+  lockedTarget: dispatchTarget(tiered, 'head', 'auto', 'gemini'),
+  plainLocked: dispatchTarget(profile, 'head', 'auto', 'gemini'),
+  lockChoices: modelLockChoices({ ...tiered, models: ['gemini-4-neon-high', 'gemini-helium-low', 'claude-opus-5-5-high'] }).map((c) => c[0]),
+  actual: modelChoiceText({ model_choice: null, actual_model: 'claude-sonnet-5-6' }),
   plainTarget: dispatchTarget(profile, 'head', 'strong'),
   tiers: TIER_CHOICES.map((c) => c[0]),
   choiceText: modelChoiceText({ model_choice: { model: 'm', reason: 'm: Gemini Models has 97% left' } }),
@@ -95,6 +99,16 @@ class TargetPickerBehaviourTest(unittest.TestCase):
         self.assertIn("Claude and GPT models: week 48% · 5h 96%", lines[1])
         self.assertIn("not readable", self.out["blindLines"][0])
         self.assertEqual(self.out["plainLines"], [])  # a profile without tiers has nothing to route by
+
+    def test_a_send_can_be_locked_to_a_family_or_a_model(self):
+        self.assertEqual(self.out["lockedTarget"]["model"], "gemini")
+        self.assertNotIn("model", self.out["tieredTarget"])
+        self.assertNotIn("model", self.out["plainLocked"])
+        self.assertEqual(self.out["lockChoices"], ["", "gemini", "claude", "gemini-4-neon-high", "gemini-helium-low",
+                                                   "claude-opus-5-5-high"])
+
+    def test_the_model_that_really_ran_is_shown(self):
+        self.assertEqual(self.out["actual"], "Ran on claude-sonnet-5-6")
 
     def test_a_tiered_profile_sends_its_tier_and_a_plain_one_does_not(self):
         self.assertEqual(self.out["tieredTarget"], {"adapter": "orca-orchestration", "session_ref": "agy", "isolation": "head", "tier": "strong"})
