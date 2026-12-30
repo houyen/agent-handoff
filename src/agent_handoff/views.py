@@ -313,7 +313,9 @@ def derive_status(conn: sqlite3.Connection, task_id: str, board: Board | None = 
                 done_steps += 1
                 step_states.append("done")
         elif state == "unknown_sent":
-            reasons.append(f"step {position}: not sure it was sent")
+            screen = intents.blocked_screen(intents.inbox_info(conn, latest["attempt_id"], state))
+            reasons.append(f"step {position}: the agent has not started: answer the {screen} in its Orca terminal"
+                           if screen else f"step {position}: not sure it was sent")
             step_states.append("attention")
         elif state in ("failed", "cancelled"):
             reasons.append(f"step {position}: {state}")

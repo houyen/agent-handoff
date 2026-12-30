@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 import sqlite3
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -791,16 +792,19 @@ def attempt_view(conn: sqlite3.Connection, attempt_id: str) -> dict:
             messages = [message for message in messages if not is_pause(message)]
             stalled = None
     checks = check_info(conn, attempt_id, row["step_id"], row["state"], bool(acceptance))
+    label, primary_action = display.label, display.primary_action
+    if row["state"] == "unknown_sent" and blocked_screen(messages):
+        label, primary_action = "Needs you in its terminal", None  # sending again would stop at the same screen
     return {
         "attempt_id": row["attempt_id"],
         "intent_key": row["intent_key"],
         "number": row["number"],
         "state": row["state"],
-        "label": "Failed, result accepted" if accepted else display.label,
+        "label": "Failed, result accepted" if accepted else label,
         "result_accepted": accepted,
         "quota_after": quota_after,
         "can_accept_result": current_failure and accepted is None,
-        "primary_action": display.primary_action,
+        "primary_action": primary_action,
         "can_resend": display.can_resend,
         "request_id": row["request_id"],
         "claimed_by": row["claimed_by"],
@@ -947,6 +951,20 @@ def is_pause(message: dict) -> bool:
     """The host reports a worker that ended its turn with the task still open. That is a pause, not an error:
     the agent may be waiting on purpose. A lost or failed worker arrives with another subject."""
     return message.get("type") == "escalation" and str(message.get("subject") or "").strip() == PAUSED_SUBJECT
+
+
+BLOCKED_START_SUBJECT = "Worker needs a person before it can start"
+_BLOCKED_SCREEN = re.compile(r"its agent is showing an? ([^.\n]{1,60})\.")
+
+
+def blocked_screen(messages: list[dict]) -> str | None:
+    """What an agent shows before it can take the brief, such as a trust prompt. The host typed nothing yet, and only
+    the user may answer. None when no message says so."""
+    for message in messages:
+        if message.get("type") == "escalation" and str(message.get("subject") or "").strip() == BLOCKED_START_SUBJECT:
+            found = _BLOCKED_SCREEN.search(str(message.get("body") or ""))
+            return found.group(1) if found else "question"
+    return None
 
 
 def inbox_info(conn: sqlite3.Connection, attempt_id: str, attempt_state: str) -> list[dict]:

@@ -149,6 +149,8 @@ class ContextPrompt:
             lines.append("Acceptance criteria:")
             lines += [
                 f"- {item['text']} [machine: the board runs `{shlex.join(item['run'])}` after you finish]" if item.get("run")
+                # A verifier read "[human]" as "not for you to judge" and answered inconclusive.
+                else f"- {item['text']}" if step["role"] == "verifier"
                 else f"- {item['text']} [{item['check']}]"
                 for item in step["acceptance"]
             ]

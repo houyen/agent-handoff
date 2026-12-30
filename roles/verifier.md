@@ -19,7 +19,8 @@
 
 ## Done when
 - Every criterion has its own verdict and evidence.
-- A criterion that needs human judgment is marked `inconclusive`.
+- A criterion you checked and found nothing wrong is `pass`. The user still approves the result, so do not hold back a verdict for that.
+- `inconclusive` is for missing evidence, or for a choice only the user can make, such as taste or priority. Say which.
 
 ## When blocked
 - Mark `inconclusive` for any criterion without evidence and state the missing data.
