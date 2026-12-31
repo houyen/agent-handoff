@@ -18,6 +18,7 @@ class StepEditUiTest(unittest.TestCase):
             + extract("function reasonStatus(", "async function openDetail")
             + extract("function drawerDisclosure", "function renderStalled")
             + extract("function targetUnavailable(item)", "function renderComments(")
+            + extract("function setFieldError(", "function formErrorField(")
         )
         prelude = r"""
 const create = document.createElement;
@@ -123,6 +124,8 @@ for (const [capabilities, expected] of [
   buttons(row).find((item) => item !== toggle && item.textContent === 'Edit details').listeners.click();
   await submit(row);
   assert.equal(calls.length, 0);
+  assert.equal(drawerRefresh.editors.size, 0);
+  click(row, 'Edit details');
   all(row, (item) => item.tagName === 'select')[0].value = 'verifier';
   nextError = new Error('Server rejected this edit');
   await submit(row);
@@ -205,6 +208,41 @@ for (const [capabilities, expected] of [
   assert.deepEqual(reloads, ['T-1', 'board', 'T-1', 'board', 'T-1', 'board']);
   assert.equal(messages.length, 3);
 })().catch((error) => { console.error(error); process.exitCode = 1; });
+""")
+
+    def test_saving_a_blank_or_unchanged_title_always_answers(self):
+        self.run_node(r"""
+(async () => {
+  renderDetail(dataFor(), { available: true });
+  const options = find($('detail-content'), (node) => node.attrs?.id === 'card-options');
+  const row = renderStep(step(full));
+  for (const [area, open, original] of [[options, 'Rename', 'Original'], [row, 'Edit', 'Review draft']]) {
+    if (area === options) area.open = true;
+    click(area, open);
+    if (area === row) click(area, 'Edit details');
+    input(area).value = '   ';
+    await submit(area);
+    assert.match(area.textContent, /Enter a title/);
+    assert.equal(input(area).attrs['aria-invalid'], 'true');
+    assert.equal(document.activeElement, input(area));
+    input(area).value = ` ${original} `;
+    await submit(area);
+    assert.equal(input(area), undefined, 'nothing to save: the editor closes');
+  }
+  assert.equal(calls.length, 0);
+})().catch((error) => { console.error(error); process.exitCode = 1; });
+""")
+
+    def test_history_lists_attempts_of_earlier_sends_first(self):
+        self.run_node(r"""
+renderDetail(dataFor([step(full, {
+  earlier_attempts: [{ attempt_id: 'AT-4', state: 'succeeded', label: 'Done' }],
+  intent: { attempts: [{ attempt_id: 'AT-7', number: 1, state: 'running', label: 'Running' }] },
+})]), { available: true });
+const rows = all($('detail-content'), (node) => byClass(node, 'history-row')).map((node) => node.textContent);
+assert.equal(rows.length, 2);
+assert.match(rows[0], /Attempt 1 · AT-4.*Done/);
+assert.match(rows[1], /Attempt 2 · AT-7.*Running/);
 """)
 
     def test_voided_rows_keep_history_but_never_drive_progress_or_selection(self):

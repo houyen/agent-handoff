@@ -59,6 +59,33 @@ const findAll = (node, predicate, out = []) => {
         )
         self.assertEqual(result.returncode, 0, result.stderr)
 
+    def test_an_untouched_template_follows_the_step_and_typed_text_stays(self):
+        self.run_node(r"""
+targets = [{ session_ref: 'agent-1', label: 'agent-1', expect: {} }];
+const node = renderDecision({ task: { task_id: 'T-1', revision: 1 }, artifacts: [], steps: [
+  { step_id: 'S1', position: 1, title: 'Outline', role: 'planner' },
+  { step_id: 'S2', position: 2, title: 'Build', role: 'implementer' },
+  { step_id: 'S3', position: 3, title: 'Choose', role: 'user' },
+] }, { available: true });
+const text = find(node, (n) => n.attrs?.id === 'decision-text');
+const pick = find(node, (n) => n.attrs?.id === 'decision-step');
+const choose = (value) => { pick.value = value; pick.listeners.change(); };
+choose('S1');
+assert.match(text.value, /^Plan: Outline/);
+choose('S2');
+assert.match(text.value, /^Do: Build/);
+assert.equal(drafts.get('T-1'), text.value);
+choose('S3');
+assert.equal(text.value, '');
+assert.equal(drafts.get('T-1'), '');
+choose('S2');
+text.value += ' Mine.';
+text.listeners.input();
+const typed = text.value;
+choose('S1');
+assert.equal(text.value, typed);
+""")
+
     def test_defaults_role_switching_hostile_names_and_overrides(self):
         self.run_node(r"""
 targets = [{ adapter: 'fake', session_ref: 'agent-1', label: 'agent-1', agent: 'codex', worktree_label: 'repo', expect: { agent: 'codex' } }];

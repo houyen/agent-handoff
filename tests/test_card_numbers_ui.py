@@ -78,7 +78,7 @@ class CardNumbersSourceTest(unittest.TestCase):
         source = APP_JS.read_text(encoding="utf-8")
         detail = extract(source, "function drawerDisclosure(", "function nullNode(")
         history_row = extract(detail, "className: 'history-row'", "const history =")
-        self.assertIn("Attempt ${attempt.number} · ${attempt.attempt_id}", history_row)
+        self.assertIn("Attempt ${index + 1} · ${attempt.attempt_id}", history_row)
 
 
 class CardNumbersSearchTest(TempDirTestCase):

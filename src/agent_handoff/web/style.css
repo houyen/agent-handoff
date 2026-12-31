@@ -516,6 +516,7 @@ button, input, select, textarea {
 
 .status-line, .status-badge, .status-icon { color: var(--status); }
 .status-line { font-size: 13px; }
+.status-badge { display: inline-flex; }
 .status-icon { flex: 0 0 14px; text-align: center; font-weight: 700; }
 
 .reasons {

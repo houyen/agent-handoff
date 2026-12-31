@@ -380,11 +380,13 @@ def board_overview(
     names = {r["repo_id"]: r["display_name"] for r in repos}
     columns: dict[str, list[dict]] = {name: [] for name in COLUMNS}
     needle = (query or "").strip().lower()
+    needs_user = 0  # before the search: it must not say that nothing waits for the user
     rows = conn.execute("SELECT * FROM tasks ORDER BY updated_at DESC, seq DESC").fetchall()
     for task in rows:
         if repo_id and task["repo_id"] != repo_id:
             continue
         derived = derive_status(conn, task["task_id"], board)
+        needs_user += derived["status"] == "needs_user"
         if needs_user_only and derived["status"] != "needs_user":
             continue
         haystack = " ".join([task["title"], task["task_id"], names.get(task["repo_id"], ""), *derived["reasons"]]).lower()
@@ -422,6 +424,7 @@ def board_overview(
         "repos": repos,
         "columns": columns,
         "counts": {name: len(cards) for name, cards in columns.items()},
+        "needs_user_total": needs_user,
     }
 
 
@@ -464,9 +467,18 @@ def card_detail(board: Board, task_id: str) -> dict:
         newest_attempt = intents.latest_step_attempt(conn, step["step_id"])
         if newest_attempt is not None and (latest["status"] != "waiting" or newest_attempt["state"] == "failed"):
             latest = newest_attempt
+        earlier = conn.execute(
+            "SELECT a.attempt_id FROM attempts a JOIN dispatch_intents i ON i.intent_key = a.intent_key"
+            " WHERE i.step_id = ? AND i.intent_key != ? ORDER BY a.seq",
+            (step["step_id"], latest["intent_key"]),
+        ).fetchall() if latest else []
         steps.append({
             **step,
             "intent": intents.intent_view(conn, latest["intent_key"]) if latest else None,
+            "earlier_attempts": [  # of sends before the one in `intent`
+                {key: view[key] for key in ("attempt_id", "state", "label")}
+                for view in (intents.attempt_view(conn, row["attempt_id"]) for row in earlier)
+            ],
             "done": _step_done(conn, step["step_id"]),
             "edit": capabilities[step["step_id"]],
             "peer_usage": peers.usage(conn, step["step_id"]) if step["peer_step_id"] else None,

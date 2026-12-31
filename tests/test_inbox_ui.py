@@ -77,6 +77,21 @@ assert.deepEqual(attemptStatus({ state: 'running', label: 'Running', messages: [
 assert.deepEqual(attemptStatus({ state: 'running', label: 'Running', messages: [{ type: 'escalation' }] }), ['attention', 'Escalation']);
 """)
 
+    def test_a_screen_before_the_start_is_answered_in_the_terminal_not_here(self):
+        self.run_node(r"""
+const message = { message_id: 'm1', type: 'escalation', subject: 'Worker needs a person before it can start', body: 'Trust this repository?' };
+const waiting = { attempt_id: 'AT-1', state: 'unknown_sent', label: 'Needs you in its terminal', messages: [message] };
+assert.deepEqual(attemptStatus(waiting), ['attention', 'Needs you in its terminal']);
+const node = renderMessages(waiting);
+assert.match(node.textContent, /Needs you in its terminal/);
+assert.match(node.textContent, /Trust this repository/);
+assert.doesNotMatch(node.textContent, /Escalation|Send reply/);
+assert.equal(find(node, (n) => n.tagName === 'textarea'), undefined);
+assert.deepEqual(reasonStatus('step 1: the agent has not started: answer the question in its Orca terminal'), ['attention', 'Agent not started']);
+// Once the agent works, the same notice can only be cleared by a reply.
+assert.ok(find(renderMessages({ ...waiting, state: 'running' }), (n) => n.tagName === 'textarea'));
+""")
+
     def test_render_messages_escapes_html_submits_reply_and_handles_errors(self):
         self.run_node(r"""
 (async () => {

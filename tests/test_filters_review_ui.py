@@ -42,7 +42,7 @@ const calls = [];
 const api = async (path) => {
   calls.push(path);
   const visible = path === '/api/board?' || path === '/api/board';
-  return { counts: { ready: Number(visible && !empty), needs_user: 0 },
+  return { counts: { ready: Number(visible && !empty), needs_user: 0 }, needs_user_total: 2,
     repos: [{ repo_id: 'R-1', display_name: 'Current repo' }], columns: { ready: visible && !empty ? [{}] : [] } };
 };
 async function test() {
@@ -53,6 +53,8 @@ async function test() {
     assert.ok($('active-filters').textContent.includes(text));
   }
   assert.equal($('no-filter-matches').hidden, false);
+  assert.equal($('needs-count').textContent, '2');
+  assert.equal(document.title, '(2) agent-handoff');
   assert.equal($('board').children.length, 0);
   clear.focus();
   await refreshBoard();

@@ -223,8 +223,8 @@ async function refreshBoard() {
     $('no-filter-matches').hidden = !filteredEmpty;
     const filterText = activeFilters.length ? `Filters: ${activeFilters.join(' · ')}` : '';
     if ($('active-filters').textContent !== filterText) $('active-filters').textContent = filterText;
-    $('needs-count').textContent = data.counts.needs_user;
-    document.title = data.counts.needs_user > 0 ? `(${data.counts.needs_user}) agent-handoff` : 'agent-handoff';
+    $('needs-count').textContent = data.needs_user_total;
+    document.title = data.needs_user_total > 0 ? `(${data.needs_user_total}) agent-handoff` : 'agent-handoff';
     hiddenCardToggles.clear();
     const nodes = filteredEmpty || emptyBoard ? [] : columns.map(([key, title, tone]) => {
       const cards = data.columns[key] || [];
@@ -487,6 +487,7 @@ function reasonStatus(reason) {
   if (/stopped without finishing/i.test(reason)) return ['stalled', 'Agent stopped'];
   if (/agent question/i.test(reason)) return ['attention', 'Question'];
   if (/agent paused/i.test(reason)) return ['attention', 'Agent paused'];
+  if (/agent has not started/i.test(reason)) return ['attention', 'Agent not started'];
   if (/used all its \d+ messages/i.test(reason)) return ['attention', 'More messages?'];
   if (/agent escalation/i.test(reason)) return ['attention', 'Escalation'];
   if (/: failed$|: cancelled$/i.test(reason)) return ['failed', /failed$/i.test(reason) ? 'Attempt failed' : 'Attempt cancelled'];
@@ -510,6 +511,7 @@ function attemptStatus(attempt) {
   if (!attempt) return ['waiting', 'Waiting to start'];
   if (attempt.result_accepted) return ['done', 'Failed, result accepted'];
   if (attempt.state === 'queued' && attempt.held) return ['waiting', holdLabel(attempt.held)];
+  if (attempt.messages?.some((msg) => isBlockedStart(attempt, msg))) return ['attention', BLOCKED_START_LABEL];
   if (attempt.messages?.length) {
     if (attempt.messages.some((msg) => msg.type === 'question')) return ['attention', 'Question'];
     if (!attempt.stalled) return ['attention', attempt.messages.every(isPause) ? 'Agent paused' : 'Escalation'];
@@ -542,6 +544,13 @@ function holdLabel({ reason, until }) {
 const PAUSED_SUBJECT = 'Worker stopped without reporting';
 function isPause(message) {
   return message?.type === 'escalation' && (message.subject || '').trim() === PAUSED_SUBJECT;
+}
+// The agent shows a prompt of its own before it can take the brief. Only its terminal can answer that, not a reply here.
+const BLOCKED_START_SUBJECT = 'Worker needs a person before it can start';
+const BLOCKED_START_LABEL = 'Needs you in its terminal';
+function isBlockedStart(attempt, message) {
+  return attempt?.state === 'unknown_sent' && message?.type === 'escalation'
+    && (message.subject || '').trim() === BLOCKED_START_SUBJECT;
 }
 function statusIcon(tone, className = 'status-icon') {
   return h('span', { className: `${className} tone-${tone}`, 'aria-hidden': 'true', text: statusIcons[tone] });
@@ -801,10 +810,11 @@ function renderDetail(data, targetData, banner, activeSteps = liveSteps(data), r
       () => !activeSteps.length || drawer?.addStep.hasDraft?.()));
   const peerThread = data.peer_messages?.length ? drawerDisclosure(drawer?.folds, 'peer-messages',
     `Messages between steps (${data.peer_messages.length})`, renderPeerMessages(data.peer_messages, steps)) : null;
-  const historyGroups = steps.filter((step) => step.intent?.attempts?.length).map((step) =>
+  const stepAttempts = (step) => [...(step.earlier_attempts || []), ...(step.intent?.attempts || [])];
+  const historyGroups = steps.filter((step) => stepAttempts(step).length).map((step) =>
     h('div', { className: 'history-group' }, h('h4', { text: step.title }),
-      step.intent.attempts.map((attempt) => h('p', { className: 'history-row' },
-        h('span', { className: 'meta', text: `Attempt ${attempt.number} · ${attempt.attempt_id}` }),
+      stepAttempts(step).map((attempt, index) => h('p', { className: 'history-row' },
+        h('span', { className: 'meta', text: `Attempt ${index + 1} · ${attempt.attempt_id}` }),
         statusLabel(attemptStatus(attempt), 'status-badge')))));
   const history = drawerDisclosure(drawer?.folds, 'attempt-history', 'Attempt history',
     historyGroups.length ? historyGroups : h('p', { className: 'empty', text: 'No attempts yet' }));
@@ -838,14 +848,15 @@ function renderRename(task, state = {}) {
   const showEditor = (value, focus) => {
     const title = h('input', { id: 'rename-card-title', type: 'text', value, required: true });
     state.input = title;
-    const { form } = drawerMutationForm([h('label', { className: 'field' }, 'Card title', title)],
+    const field = titleField(title, 'rename-card-title-error');
+    const { form } = drawerMutationForm([h('label', { className: 'field' }, 'Card title', title), field[1]],
       () => {
-        const value = title.value.trim();
-        if (value && value !== task.title) {
-          return postDrawerChange(task.task_id, 'rename', { title: value }, 'Card renamed', () => {
-            state.input = null;
-          });
-        }
+        const value = enteredTitle(field);
+        if (!value) return;
+        if (value === task.title) return 'unchanged';
+        return postDrawerChange(task.task_id, 'rename', { title: value }, 'Card renamed', () => {
+          state.input = null;
+        });
       },
       () => { state.input = null; container.replaceChildren(rename); rename.focus(); });
     container.replaceChildren(form);
@@ -888,6 +899,9 @@ function nextAction(data, steps = liveSteps(data).map(stepProgress)) {
     return result(`Send step ${partner.step.position} too: the step it works with has started`, 'send', partner.step);
   }
   const asking = steps.find(({ message }) => message);
+  if (asking && isBlockedStart(asking.attempt, asking.message)) {
+    return result(`Step ${asking.step.position}: answer the agent in its Orca terminal`, 'show', asking.step);
+  }
   if (asking) return result(`Step ${asking.step.position}: ${isPause(asking.message) ? 'the agent paused, reply to continue' : 'the agent is asking you'}`, 'answer', asking.step, asking.message.message_id);
   const stopped = steps.find(({ attempt }) => attempt?.stalled || attempt?.primary_action === 'reconcile');
   if (stopped) return result(`Step ${stopped.step.position}: ${stopped.attempt.stalled ? 'the agent stopped' : 'check before sending again'}`, 'show', stopped.step);
@@ -1277,14 +1291,16 @@ function renderStepEdit(step, taskId, steps) {
     const title = h('input', { type: 'text', value: step.title, required: true });
     const role = edit.full ? h('select', {}, stepRoles.map((value) => h('option', { value, text: value }))) : null;
     if (role) role.value = step.role;
-    showForm([h('label', { className: 'field' }, 'Step title', title),
+    const field = titleField(title, `edit-title-error-${step.step_id}`);
+    showForm([h('label', { className: 'field' }, 'Step title', title), field[1],
       role ? h('label', { className: 'field' }, 'Role', role) : null], () => {
-      const value = title.value.trim();
+      const value = enteredTitle(field);
       if (!value) return;
       const payload = {};
       if (value !== step.title) payload.title = value;
       if (role && role.value !== step.role) payload.role = role.value;
-      if (Object.keys(payload).length) return postDrawerChange(taskId, `${path}/update`, payload, 'Step updated');
+      if (!Object.keys(payload).length) return 'unchanged';
+      return postDrawerChange(taskId, `${path}/update`, payload, 'Step updated');
     }, editDetails, title);
   } });
   const move = (direction) => h('button', { type: 'button', className: 'secondary', text: `Move ${direction}`,
@@ -1325,16 +1341,29 @@ function renderStepEdit(step, taskId, steps) {
   return h('div', { className: 'step-edit' }, toggle, options, editor);
 }
 
+function titleField(input, errorId) {
+  input.setAttribute('aria-describedby', errorId);
+  return [input, h('p', { id: errorId, className: 'field-error', role: 'alert' })];
+}
+function enteredTitle(field) {
+  const value = field[0].value.trim();
+  setFieldError(field, value ? '' : 'Enter a title.');
+  return value;
+}
+// `submit` returns 'unchanged' when there is nothing to save: the form then closes as Cancel would.
 function drawerMutationForm(fields, submit, close, confirm = false) {
   const editors = drawerRefresh?.editors;
   const run = async () => {
     if (group.disabled) return;
     group.disabled = true;
+    let outcome;
     try {
-      if (await submit()) editors?.delete(form);
+      outcome = await submit();
+      if (outcome) editors?.delete(form);
     } finally {
       group.disabled = false;
     }
+    if (outcome === 'unchanged') close();
   };
   const save = confirm ? h('button', { type: 'button', className: 'danger', text: 'Confirm remove', onclick: run })
     : h('button', { type: 'submit', className: 'primary', text: 'Save' });
@@ -1638,7 +1667,8 @@ function renderMessages(attempt, replies = new Map()) {
   const items = (attempt.messages || []).map((msg) => {
     const isEscalation = msg.type === 'escalation';
     const paused = isPause(msg);
-    const label = paused ? 'Agent paused' : isEscalation ? 'Escalation' : 'Question';
+    const blocked = isBlockedStart(attempt, msg);
+    const label = blocked ? BLOCKED_START_LABEL : paused ? 'Agent paused' : isEscalation ? 'Escalation' : 'Question';
     const textarea = h('textarea', {
       id: `reply-${msg.message_id}`,
       className: 'message-reply-input',
@@ -1663,7 +1693,7 @@ function renderMessages(attempt, replies = new Map()) {
         msg.subject ? h('strong', { className: 'message-subject', text: paused ? 'The agent ended its turn, no result yet' : msg.subject }) : null,
         msg.created_at ? h('span', { className: 'meta', text: msg.created_at }) : null),
       msg.body ? h('p', { className: 'message-body', text: msg.body }) : null,
-      h('div', { className: 'message-reply' },
+      blocked ? null : h('div', { className: 'message-reply' },
         textarea,
         h('div', { className: 'actions' }, send)));
   });
@@ -2116,9 +2146,11 @@ function renderDecision(data, targetData, registerStepSelection = () => {}, step
   };
   // Apply the same defaults for the step picker and the drawer shortcuts.
   const syncStep = () => {
-    if (!textarea.value && step.value !== (selections.get(id)?.step || '')) {
+    // Text that is still some step's template was never edited, so it follows the chosen step.
+    const untouched = !textarea.value || steps.some((item) => instructionTemplate(item) === textarea.value);
+    if (untouched && step.value !== (selections.get(id)?.step || '')) {
       textarea.value = instructionTemplate(selectedStep());
-      if (textarea.value) storeDraft();
+      storeDraft();
     }
     isolation.value = defaultFor();
     remember({ step: step.value, isolation: isolation.value });

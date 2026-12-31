@@ -150,6 +150,13 @@ assert.equal(document.activeElement.tagName, 'textarea');
 assert.ok(byClass(document.activeElement, 'message-reply-input'));
 assert.equal(document.activeElement.scrolled, true);
 
+draw(step(1, 'implementer', { state: 'unknown_sent', messages: [{ type: 'escalation', message_id: 'M-2',
+  subject: 'Worker needs a person before it can start' }] }));
+assert.match(next().textContent, /Step 1: answer the agent in its Orca terminal/);
+assert.equal(button(next(), 'Answer'), undefined);
+button(next(), 'Show').listeners.click();
+assert.equal(block(1).scrolled, true);
+
 draw(step(1, 'implementer', { state: 'unknown_sent', primary_action: 'reconcile' }));
 button(next(), 'Show').listeners.click();
 assert.equal(block(1).scrolled, true);
@@ -442,7 +449,7 @@ const response = (result) => ({ ok: true, json: async () => ({ ok: true, result 
 const fetch = async (path) => {
   if (path.startsWith('/api/board')) {
     const visible = !hiddenByFilter || path === '/api/board';
-    return response({ counts: { ready: Number(visible), needs_user: needsCount }, repos: [],
+    return response({ counts: { ready: Number(visible), needs_user: 0 }, needs_user_total: needsCount, repos: [],
       columns: { ready: visible ? [card] : [] } });
   }
   if (path === '/api/targets') return response({ targets: [] });

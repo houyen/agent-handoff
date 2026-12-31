@@ -42,6 +42,20 @@ class CardProgressTest(base.DispatchBase):
         self.assertEqual(self.card()["step_states"], ["stalled", "waiting", "waiting", "waiting"])
         self.assertEqual(self.card()["reasons"], ["step 1: the agent stopped without finishing"])
 
+    def test_a_step_sent_again_keeps_its_earlier_attempts(self):
+        first = self.send(self.step)
+        self.board.complete_attempt(first, "succeeded", {"via": "test"})
+        second = self.send(self.step, target={**base.TARGET, "session_ref": "another"})
+        step = views.card_detail(self.board, self.task)["steps"][0]
+        self.assertEqual([a["attempt_id"] for a in step["intent"]["attempts"]], [second])
+        self.assertEqual([(a["attempt_id"], a["label"]) for a in step["earlier_attempts"]], [(first, "Done")])
+
+    def test_a_search_does_not_change_how_many_cards_need_the_user(self):
+        self.board.complete_attempt(self.send(self.step), "failed", {"via": "test"})
+        found = views.board_overview(self.board, query="no such card")
+        self.assertEqual((found["counts"]["needs_user"], found["needs_user_total"]), (0, 1))
+        self.assertEqual(views.board_overview(self.board, repo_id="other")["needs_user_total"], 0)
+
     def test_a_new_card_stays_ready_until_its_later_user_step_is_due(self):
         self.board.add_step(self.task, "approve release", "user")
         card = self.card()
