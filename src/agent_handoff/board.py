@@ -615,13 +615,16 @@ class Board:
         def operation() -> dict:
             conn = self.store.conn
             now = utc_now()
+            stored_name = artifact_name
+            if kind == "verdict" and attempt_id is not None:
+                stored_name = self._verdict_name(conn, task_id, artifact_name, attempt_id)
             row = conn.execute(
-                "SELECT artifact_id FROM artifacts WHERE task_id = ? AND name = ?", (task_id, artifact_name)
+                "SELECT artifact_id FROM artifacts WHERE task_id = ? AND name = ?", (task_id, stored_name)
             ).fetchone()
             if row is None:
                 cursor = conn.execute(
                     "INSERT INTO artifacts (artifact_id, task_id, name, kind, created_at) VALUES ('', ?, ?, ?, ?)",
-                    (task_id, artifact_name, kind, now),
+                    (task_id, stored_name, kind, now),
                 )
                 artifact_id = f"A-{cursor.lastrowid}"
                 conn.execute("UPDATE artifacts SET artifact_id = ? WHERE seq = ?", (artifact_id, cursor.lastrowid))
@@ -672,7 +675,7 @@ class Board:
                     conn,
                     task_id=task_id,
                     artifact_id=artifact_id,
-                    artifact_name=artifact_name,
+                    artifact_name=stored_name,
                     version=version,
                     attempt_id=attempt_id,
                     previous_attempt_id=latest_attempt_id,
@@ -690,9 +693,32 @@ class Board:
                 "sha256": blob.sha256,
                 "size_bytes": blob.size_bytes,
                 "attempt_id": attempt_id,
+                **({"name": stored_name} if stored_name != artifact_name else {}),
             }
 
         return self.store.run_idempotent(event_id, "artifact.add", operation)
+
+    @staticmethod
+    def _verdict_name(conn, task_id: str, name: str, attempt_id: str) -> str:
+        """The name a verdict is kept under. A card judges only the newest version of each verdict, so a verdict saved
+        as a new version of another step's verdict would hide that one, and under another kind of file it would not
+        count at all. In both cases it gets the step in its name."""
+        latest = conn.execute(
+            "SELECT a.kind, i.step_id FROM artifacts a JOIN artifact_versions v ON v.artifact_id = a.artifact_id"
+            " LEFT JOIN attempts t ON t.attempt_id = v.attempt_id"
+            " LEFT JOIN dispatch_intents i ON i.intent_key = t.intent_key"
+            " WHERE a.task_id = ? AND a.name = ? ORDER BY v.version DESC LIMIT 1",
+            (task_id, name),
+        ).fetchone()
+        if latest is None:
+            return name
+        step_id = conn.execute(
+            "SELECT i.step_id FROM attempts t JOIN dispatch_intents i ON i.intent_key = t.intent_key"
+            " WHERE t.attempt_id = ?", (attempt_id,)).fetchone()["step_id"]
+        if latest["kind"] == "verdict" and latest["step_id"] in (None, step_id):
+            return name
+        path = Path(name)
+        return f"{path.stem}-{step_id.rsplit('.', 1)[-1]}{path.suffix}"
 
     def _maybe_warn_artifact_collision(
         self,
