@@ -131,13 +131,15 @@ def seed_demo(home: Path | str) -> dict:
         plan_file = seed_files / "rollout-plan.md"
         plan_file.write_text(_DEMO_PLAN, encoding="utf-8")
         artifact_ids.append(
-            board.add_artifact(t_review, plan_file, "plan", name="rollout-plan.md", created_by="demo-planner")["artifact_id"]
+            board.add_artifact(t_review, plan_file, "plan", name="rollout-plan.md", created_by="demo-planner",
+                               attempt_id=rev_intent["attempt_ids"][0])["artifact_id"]
         )
 
         csv_file = seed_files / "metrics.csv"
         csv_file.write_text(_DEMO_CSV, encoding="utf-8")
         artifact_ids.append(
-            board.add_artifact(t_review, csv_file, "data_file", name="metrics.csv", created_by="demo-planner")["artifact_id"]
+            board.add_artifact(t_review, csv_file, "data_file", name="metrics.csv", created_by="demo-planner",
+                               attempt_id=rev_intent["attempt_ids"][0])["artifact_id"]
         )
         task_ids.append(t_review)
 
@@ -152,7 +154,8 @@ def seed_demo(home: Path | str) -> dict:
         diff_file = seed_files / "badge-contrast.diff"
         diff_file.write_text(_DEMO_DIFF, encoding="utf-8")
         artifact_ids.append(
-            board.add_artifact(t_done, diff_file, "diff", name="badge-contrast.diff", created_by="demo-implementer")["artifact_id"]
+            board.add_artifact(t_done, diff_file, "diff", name="badge-contrast.diff", created_by="demo-implementer",
+                               attempt_id=d1["attempt_ids"][0])["artifact_id"]
         )
 
         d2 = board.submit_intent(
@@ -168,7 +171,8 @@ def seed_demo(home: Path | str) -> dict:
         verdict_file = seed_files / "verdict.md"
         verdict_file.write_text(_DEMO_VERDICT, encoding="utf-8")
         artifact_ids.append(
-            board.add_artifact(t_done, verdict_file, "verdict", name="verdict.md", created_by="demo-verifier")["artifact_id"]
+            board.add_artifact(t_done, verdict_file, "verdict", name="verdict.md", created_by="demo-verifier",
+                               attempt_id=d2["attempt_ids"][0])["artifact_id"]
         )
         task_ids.append(t_done)
 

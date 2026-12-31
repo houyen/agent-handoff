@@ -79,6 +79,9 @@ class BoardDrawerTopbarUiTest(unittest.TestCase):
   await openDetail('T-1', 'Example');
   const fold = (label) => find(panel, (node) => node.tagName === 'details' &&
     node.children[0]?.textContent === label);
+  assert.equal(fold('More')?.open, false);
+  for (const label of ['Comment', 'Card options', 'Attempt history'])
+    assert.ok(find(fold('More'), (node) => node === fold(label)), label);
   for (const label of ['Add step', 'Decision', 'Comment', 'Card options', 'Attempt history'])
     assert.equal(fold(label)?.open, false, label);
   const visible = (node) => node.hidden ? [] : [
@@ -111,6 +114,7 @@ class BoardDrawerTopbarUiTest(unittest.TestCase):
   assert.equal(fold('Attempt history').open, true);
   assert.equal(get('decision-text').value, 'Revised instructions');
   assert.equal(get('comment-text').value, 'Unsent comment');
+  assert.equal(fold('More').open, true);
   assert.equal(get('rename-card-title').value, 'Unsent title');
   assert.equal(fold('Card options').open, true);
   assert.equal(get('add-step-acceptance').value, 'Unsent criterion');

@@ -341,6 +341,7 @@ class DemoTests(TempDirTestCase):
                 any(a["name"].lower().endswith(".csv") for a in all_artifacts),
                 f"expected a CSV artifact, got {all_artifacts}",
             )
+            self.assertTrue(all(a["attempt_id"] for a in all_artifacts), "each file shows under the step that made it")
             for art in all_artifacts:
                 self.assertEqual(art["health"], "ok")
 

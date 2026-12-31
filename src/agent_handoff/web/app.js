@@ -761,14 +761,12 @@ function renderDetail(data, targetData, banner, activeSteps = liveSteps(data), r
   $('detail-title').textContent = task.title;
   $('detail-title').title = task.title;
   $('detail-meta').replaceChildren(h('span', { className: 'id-chip', text: task.task_id }),
-    statusLabel(taskStatus(task.status, task.reasons), 'status-badge'));
+    statusLabel(taskStatus(task.status), 'status-badge'));
   const repo = repoChip(task.repo_name);
   if (repo) $('detail-meta').append(repo);
   const verdicts = reviewVerdicts(data);
   const verdictReasons = new Set(verdicts.map((artifact) => artifact.verdict_reason));
   const otherReasons = (task.reasons || []).filter((reason) => !verdictReasons.has(reason));
-  const attention = otherReasons.length ? h('section', { className: 'attention-summary' },
-    h('h3', {}, statusIcon('attention'), 'Needs your attention'), reasonList(otherReasons)) : null;
   let selectStep;
   let hasDecisionDraft = () => false;
   const decision = renderDecision(data, targetData, (select, hasDraft) => {
@@ -782,7 +780,7 @@ function renderDetail(data, targetData, banner, activeSteps = liveSteps(data), r
   const progress = activeSteps.map(stepProgress);
   const nextActionInfo = nextAction(data, progress);
   const next = !task.closure && (!verdicts.length || otherReasons.length)
-    ? renderNextAction(nextActionInfo, activeSteps, chooseStep) : null;
+    ? renderNextAction(nextActionInfo, activeSteps, chooseStep, otherReasons) : null;
   const closure = task.closure ? h('p', { className: 'note', text: `Closed: ${task.closure.note}` }) : null;
   const review = verdicts.length ? renderReviewBlock(verdicts, activeSteps, chooseStep, reviewState) : null;
   const nextCard = !review && reviewState.next;
@@ -804,7 +802,8 @@ function renderDetail(data, targetData, banner, activeSteps = liveSteps(data), r
       const fold = done && attempt?.state === 'succeeded' && !attempt.messages?.length
         && !attempt.stalled && attempt.primary_action !== 'reconcile';
       return renderStep(step, label ? () => chooseStep(step.step_id) : null, label,
-        resultsByStep.get(step.step_id), fold ? openSteps : null, data, drawer?.replies);
+        resultsByStep.get(step.step_id), fold ? openSteps : null, data, drawer?.replies,
+        next && nextActionInfo.stepId === step.step_id ? nextActionInfo.kind : null);
     })) : h('p', { className: 'empty', text: 'No steps yet' }),
     task.closure ? null : drawerDisclosure(drawer?.folds, 'add-step', 'Add step', renderAddStep(task.task_id, data.checks, drawer?.addStep),
       () => !activeSteps.length || drawer?.addStep.hasDraft?.()));
@@ -818,17 +817,23 @@ function renderDetail(data, targetData, banner, activeSteps = liveSteps(data), r
         statusLabel(attemptStatus(attempt), 'status-badge')))));
   const history = drawerDisclosure(drawer?.folds, 'attempt-history', 'Attempt history',
     historyGroups.length ? historyGroups : h('p', { className: 'empty', text: 'No attempts yet' }));
-  const artifactSection = h('section', {}, h('h3', { text: 'Artifacts' }),
-    unlinked.length ? unlinked.map((artifact) => renderArtifact(artifact, data)) : h('p', { className: 'empty', text: 'No artifacts yet' }));
+  const artifactSection = unlinked.length ? h('section', {}, h('h3', { text: resultsByStep.size ? 'Other files' : 'Files' }),
+    unlinked.map((artifact) => renderArtifact(artifact, data))) : null;
+  const hasComment = () => Boolean(drawer?.comment.input?.value);
+  const hasRename = () => Boolean(drawer?.rename.input);
   const comment = drawerDisclosure(drawer?.folds, 'comment', 'Comment', renderComments(task.task_id, comments, drawer?.comment),
-    () => Boolean(drawer?.comment.input?.value));
+    hasComment);
   const cardOptions = drawerDisclosure(drawer?.folds, 'card-options', 'Card options', renderRename(task, drawer?.rename),
-    () => Boolean(drawer?.rename.input));
+    hasRename);
+  const more = drawerDisclosure(drawer?.folds, 'more',
+    comments?.length ? `More · ${comments.length} comment${comments.length === 1 ? '' : 's'}` : 'More',
+    [comment, cardOptions, history], () => hasComment() || hasRename());
+  const focusOptions = () => $(more.open ? 'card-options-summary' : 'more-summary').focus({ preventScroll: true });
   const decisionFold = task.closure ? null
     : drawerDisclosure(drawer?.folds, 'decision-fold', 'Decision', decision, hasDecisionDraft);
   const restoreFocus = panel.contains(active);
   panel.replaceChildren(...[review, nextReview, next, banner ? h('p', { className: 'alert', role: 'alert', text: banner }) : null,
-    closure, attention, stepSection, peerThread, decisionFold, artifactSection, comment, cardOptions, history].filter(Boolean));
+    closure, stepSection, artifactSection, peerThread, decisionFold, more].filter(Boolean));
   const decisionJump = $('decision-jump');
   decisionJump.hidden = Boolean(task.closure);
   const moveAction = drawer?.moveAction;
@@ -836,9 +841,9 @@ function renderDetail(data, targetData, banner, activeSteps = liveSteps(data), r
   if (!moveAction && (restoreFocus || (active === document.body && $('detail').open))) {
     const replacement = active.id && $(active.id);
     if (replacement && !replacement.disabled && !replacement.hidden) replacement.focus({ preventScroll: true });
-    else if (active.id?.startsWith('move-card')) $('card-options-summary').focus({ preventScroll: true });
+    else if (active.id?.startsWith('move-card')) focusOptions();
     else if (nextReview) nextReview.focus();
-    else if (task.closure) $('card-options-summary').focus({ preventScroll: true });
+    else if (task.closure) focusOptions();
     else decisionJump.focus({ preventScroll: true });
   }
 }
@@ -938,18 +943,18 @@ function nextAction(data, steps = liveSteps(data).map(stepProgress)) {
 // Step results and finished step disclosures
 const openFinishedSteps = new Map();
 function stepResults(steps, artifacts) {
-  const stepByArtifact = new Map();
+  const stepByArtifact = new Map(), stepByAttempt = new Map();
   for (const step of steps) {
-    for (const attempt of step.intent?.attempts || []) {
+    for (const attempt of [...(step.earlier_attempts || []), ...(step.intent?.attempts || [])]) {
+      stepByAttempt.set(attempt.attempt_id, step.step_id);
       const id = attempt.worktree?.diff_artifact_id;
       if (id) stepByArtifact.set(id, step.step_id);
     }
   }
-  // The task payload only identifies the producing attempt for captured worktree diffs.
   const resultsByStep = new Map();
   const unlinked = [];
   for (const artifact of artifacts) {
-    const stepId = stepByArtifact.get(artifact.artifact_id);
+    const stepId = stepByAttempt.get(artifact.attempt_id) || stepByArtifact.get(artifact.artifact_id);
     if (!stepId) unlinked.push(artifact);
     else {
       if (!resultsByStep.has(stepId)) resultsByStep.set(stepId, []);
@@ -970,7 +975,12 @@ function focusDrawerField(fieldId, sectionId = fieldId) {
   field?.focus({ preventScroll: true });
 }
 
-function renderNextAction(action, steps, chooseStep) {
+function renderNextAction(action, steps, chooseStep, reasons = []) {
+  // The step's own reason says more than the general line, so it takes its place instead of repeating it below.
+  const position = steps.find((step) => step.step_id === action.stepId)?.position;
+  const own = action.kind === 'send' ? undefined : reasons.find((reason) => reason.startsWith(`step ${position}: `));
+  const others = reasons.filter((reason) => reason !== own);
+  const text = own && action.kind !== 'done' ? own.replace(/^step /, 'Step ') : action.text;
   const labels = {
     answer: 'Answer', show: 'Show', retry: 'Send again', done: 'Mark done', add: 'Add step',
     send: `Send step ${steps.find((step) => step.step_id === action.stepId)?.position}`,
@@ -990,8 +1000,9 @@ function renderNextAction(action, steps, chooseStep) {
   };
   const button = action.kind ? h('button', { id: 'drawer-next-action', type: 'button', className: 'secondary',
     text: labels[action.kind], onclick: handlers[action.kind] }) : null;
-  return h('div', { className: 'drawer-next' }, h('div', {},
-    h('span', { className: 'drawer-next-label', text: 'Next' }), h('p', { text: action.text })), button);
+  return h('div', { className: `drawer-next${reasons.length ? ' attention-summary' : ''}` }, h('div', {},
+    h('span', { className: 'drawer-next-label', text: 'Next' }), h('p', { text })), button,
+  others.length ? reasonList(others) : null);
 }
 
 function reviewVerdicts(data) {
@@ -1089,7 +1100,7 @@ function renderPeerOverlaps(overlaps, steps = []) {
 }
 
 function nullNode() { return document.createTextNode(''); }
-function renderStep(step, chooseStep, sendLabel, results = [], openSteps = null, cardData, replies) {
+function renderStep(step, chooseStep, sendLabel, results = [], openSteps = null, cardData, replies, nextKind = null) {
   const id = `step-${step.step_id}`;
   const number = h('span', { className: 'step-number', text: `${step.position}.` });
   if (step.voided_at) {
@@ -1180,13 +1191,16 @@ function renderStep(step, chooseStep, sendLabel, results = [], openSteps = null,
     if (latest.session) children.push(renderSession(latest));
     if (latest.worktree) children.push(renderWorktree(latest));
   }
-  const resendButton = latest?.can_resend && !cardData?.task?.closure
+  // The Next line already offers the same button for this step.
+  if (nextKind === 'send') sendLabel = null;
+  const resendButton = latest?.can_resend && !cardData?.task?.closure && nextKind !== 'retry'
     ? h('button', { type: 'button', text: 'Send again', onclick: () => resend(step.intent.intent_key, false, resendButton) })
     : null;
   const accept = latest?.can_accept_result ? acceptResultControls(latest.attempt_id, step.step_id) : null;
   if (resendButton || sendLabel || accept) children.push(h('div', { className: 'actions' }, resendButton, accept,
     sendLabel ? h('button', { type: 'button', className: 'secondary', text: sendLabel, onclick: chooseStep }) : null));
-  const content = h('div', { className: 'step-content' }, children, results.map((artifact) => renderArtifact(artifact, cardData)));
+  const files = results.map((artifact) => renderArtifact(artifact, cardData));
+  const content = h('div', { className: 'step-content' }, children);
   const body = openSteps ? h('details', { className: 'step-disclosure' },
     h('summary', { id: `step-summary-${step.step_id}` }, number, ' ', step.title, ' ', statusLabel(latest?.result_accepted ? status : ['done', 'Done'], 'status-badge')),
     content) : content;
@@ -1198,7 +1212,8 @@ function renderStep(step, chooseStep, sendLabel, results = [], openSteps = null,
     });
   }
   return h('li', { id, className: 'step' }, statusIcon(status[0], 'timeline-node'),
-    step.edit ? h('div', { className: 'step-content' }, body, renderStepEdit(step, cardData?.task?.task_id || currentId, cardData?.steps)) : body);
+    h('div', { className: `step-content${step.edit ? ' step-editable' : ''}` }, body, files,
+      step.edit ? renderStepEdit(step, cardData?.task?.task_id || currentId, cardData?.steps) : null));
 }
 async function postUserStepDone(taskId, stepId) {
   const key = `step-done:${taskId}:${stepId}`;
@@ -1268,11 +1283,12 @@ function renderStepEdit(step, taskId, steps) {
   const edit = step.edit;
   const path = `steps/${encodeURIComponent(step.step_id)}`;
   const id = `step-actions-${step.step_id}`;
-  const toggle = h('button', { id: `edit-${step.step_id}`, type: 'button', className: 'secondary',
+  const toggle = h('button', { id: `edit-${step.step_id}`, type: 'button', className: 'secondary step-edit-toggle',
     text: 'Edit', 'aria-label': `Edit step ${step.position}`, 'aria-expanded': 'false', 'aria-controls': id,
     onclick: () => {
       options.hidden = !options.hidden;
       toggle.setAttribute('aria-expanded', String(!options.hidden));
+      if (!options.hidden) options.scrollIntoView?.({ block: 'nearest' });
     } });
   const editor = h('div');
   const showForm = (fields, submit, opener, focus, confirm = false) => {

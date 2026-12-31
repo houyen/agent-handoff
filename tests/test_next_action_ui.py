@@ -113,17 +113,16 @@ failedStep.intent.intent_key = 'I-3';
 draw(step(1, 'implementer'), step(2, 'implementer'), failedStep, step(4, 'user'));
 assert.equal(next().children[0].children[0].textContent, 'Next');
 assert.match(next().textContent, /Step 3 failed/);
-assert.match(panel.children[1].textContent, /Needs your attention/);
+assert.ok(byClass(next(), 'attention-summary'));
 assert.ok(button(block(1), 'Send step 1'));
 assert.equal(button(block(2), 'Send step 2'), undefined);
-assert.ok(button(block(3), 'Send again'));
+assert.equal(button(block(3), 'Send again'), undefined, 'the Next line offers it');
 assert.ok(button(block(3), 'Change instructions'));
 assert.equal(button(block(4), 'Send step 4'), undefined);
 
-// Send again keeps its one-click meaning: resend the last instructions, from the step or the Next line.
-button(block(3), 'Send again').listeners.click();
+// Send again keeps its one-click meaning: resend the last instructions.
 button(next(), 'Send again').listeners.click();
-assert.deepEqual(resends.map((args) => args.slice(0, 2)), [['I-3', false], ['I-3', false]]);
+assert.deepEqual(resends.map((args) => args.slice(0, 2)), [['I-3', false]]);
 
 const target = $('decision-target');
 target.value = '0';
@@ -167,6 +166,7 @@ button(next(), 'Add step').listeners.click();
 assert.equal(document.activeElement, $('add-step-title'));
 
 draw(step(1, 'implementer'));
+assert.equal(button(block(1), 'Send step 1'), undefined, 'the Next line offers it');
 button(next(), 'Send step 1').listeners.click();
 assert.equal(document.activeElement, $('decision-text'));
 assert.deepEqual(calls, []);
@@ -340,6 +340,28 @@ assert.equal(field('target').value, '1');
 """,
         )
 
+    def test_the_next_line_gives_the_reason_of_its_step_once_and_lists_the_others(self):
+        self.run_node(
+            extract("const statusIcons =", "const liveTimers =") + extract("function reasonStatus(", "async function openDetail")
+            + extract("function renderNextAction", "function reviewVerdicts"),
+            r"""
+const steps = [{ step_id: 'S-1', position: 1 }, { step_id: 'S-2', position: 2 }];
+const line = (action, reasons) => renderNextAction({ stepId: 'S-1', messageId: null, ...action }, steps, () => {}, reasons);
+let node = line({ kind: 'show', text: 'Step 1: the agent stopped' },
+  ['step 1: the agent hit a usage limit', 'step 2: check failed: tests']);
+assert.match(node.textContent, /Step 1: the agent hit a usage limit/);
+assert.doesNotMatch(node.textContent, /the agent stopped/);
+assert.match(node.textContent, /Step 2: check failed: tests/);
+assert.equal(node.textContent.split('usage limit').length, 2);
+node = line({ kind: 'done', text: 'Step 1 is yours: Choose' }, ['step 1: a decision is needed']);
+assert.match(node.textContent, /Step 1 is yours: Choose/);
+assert.doesNotMatch(node.textContent, /a decision is needed/);
+node = line({ kind: 'send', text: 'Next: step 1, Build' }, ['artifact x v1 is missing']);
+assert.match(node.textContent, /Next: step 1, Build.*artifact x v1 is missing/);
+assert.equal(byClass(line({ kind: 'send', text: 'x' }, []), 'attention-summary'), false);
+""",
+        )
+
     def test_step_results_use_attempt_links_and_finished_steps_remember_open_state_per_card(self):
         self.run_node(
             extract("// The host sends this subject", "function statusIcon") + extract("function drawerDisclosure", "function renderStalled")
@@ -367,12 +389,15 @@ const steps = [
   step(6, 'succeeded', { checks: [{ status: 'pending' }] }),
   { step_id: 'S-7', position: 7, title: 'User decision', role: 'user' },
 ];
+steps[0].earlier_attempts = [{ attempt_id: 'AT-9', state: 'succeeded', label: 'Done' }];
 steps[0].intent.attempts.unshift({ attempt_id: 'AT-0', state: 'failed', worktree: { diff_artifact_id: 'A-1' } });
 steps[1].intent.attempts[0].worktree = { diff_artifact_id: 'A-2' };
 const artifact = (id, name, created_by) => ({ artifact_id: id, name, created_by, kind: 'diff',
   latest_version: 1, actions: ['open_text', 'download'] });
 const artifacts = [artifact('A-1', 'saved.diff', 'board'), artifact('A-2', 'running.diff', 'board'),
-  artifact('A-3', 'notes.md', 'user'), artifact('A-4', 'unlinked.diff', 'AT-1')];
+  artifact('A-3', 'notes.md', 'user'), artifact('A-4', 'unlinked.diff', 'AT-1'),
+  { ...artifact('A-5', 'report.md', 'agent'), attempt_id: 'AT-3' },
+  { ...artifact('A-6', 'first.md', 'agent'), attempt_id: 'AT-9' }];
 const draw = (id = 'T-1') => renderDetail({ task: { task_id: id }, steps, artifacts, comments: [] }, {}, '');
 const block = (n) => find(panel, (node) => node.attrs?.id === 'step-S-' + n);
 const disclosure = (n) => find(block(n), (node) => node.tagName === 'details');
@@ -385,12 +410,14 @@ draw();
 assert.equal(disclosure(1).open, false);
 assert.match(disclosure(1).children[0].textContent, /1\..*Step 1.*Done/);
 for (const n of [2, 3, 4, 5, 6, 7]) assert.equal(disclosure(n), undefined, 'open step ' + n);
-assert.deepEqual(displayedFiles(block(1)), ['saved.diff']);
+assert.deepEqual(displayedFiles(block(1)), ['saved.diff', 'first.md']);
+assert.deepEqual(displayedFiles(disclosure(1)), [], 'files stay in view while the finished step is folded');
+assert.deepEqual(displayedFiles(block(3)), ['report.md']);
 assert.deepEqual(displayedFiles(block(2)), ['running.diff']);
 for (const text of ['Preview', 'Download']) {
   assert.ok(find(block(1), (node) => node.tagName === 'button' && node.textContent === text));
 }
-const globalArtifacts = find(panel, (node) => node.tagName === 'section' && node.children[0].textContent === 'Artifacts');
+const globalArtifacts = find(panel, (node) => node.tagName === 'section' && node.children[0].textContent === 'Other files');
 assert.deepEqual(displayedFiles(globalArtifacts), ['notes.md', 'unlinked.diff']);
 disclosure(1).open = true;
 disclosure(1).listeners.toggle();
