@@ -425,6 +425,8 @@ def _add_board_parser(groups: argparse._SubParsersAction) -> None:
     wait.add_argument("--attempt", required=True)
     wait.add_argument("--timeout", type=float, default=1800.0, help="seconds to wait before timing out (default: 1800)")
     wait.add_argument("--interval", type=float, default=10.0, help="seconds between polls (default: 10)")
+    wait.add_argument("--seen", action="append", default=[], metavar="MESSAGE_ID",
+                      help="a message you already acted on: keep waiting past it (repeatable)")
     _add_board_common_args(wait)
 
     quota = board_groups.add_parser("quota", help="show account quota or wait for an account to have room")
@@ -589,7 +591,8 @@ def _run_board(args: argparse.Namespace) -> dict | bytes:
     if args.board_group == "withdraw":
         return board_client.withdraw_attempt(args.url, args.home, args.attempt)
     if args.board_group == "wait":
-        return board_client.wait_attempt(args.url, args.home, args.attempt, timeout=args.timeout, interval=args.interval)
+        return board_client.wait_attempt(args.url, args.home, args.attempt, timeout=args.timeout, interval=args.interval,
+                                         seen=args.seen)
     if args.board_group == "quota":
         return board_client.quota(
             args.url, args.home, account=args.account, wait=args.wait, timeout=args.timeout,

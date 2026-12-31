@@ -15,7 +15,7 @@ import time
 from datetime import datetime, timezone
 from uuid import uuid4
 from pathlib import Path
-from typing import Callable
+from typing import Callable, Collection
 from urllib.parse import quote
 
 from . import board_signin
@@ -299,9 +299,12 @@ def wait_attempt(
     *,
     timeout: float = DEFAULT_WAIT_TIMEOUT,
     interval: float = DEFAULT_WAIT_INTERVAL,
+    seen: Collection[str] = (),
     clock: Callable[[], float] = time.monotonic,
     sleep: Callable[[float], None] = time.sleep,
 ) -> dict:
+    """Wait until the attempt ends or needs someone. `seen` lists messages the caller already acted on: they no longer
+    end the wait, and neither does an unsure send, which such a message explains (an agent at a trust prompt)."""
     if timeout < 0:
         raise InvalidInput("--timeout must be at least 0")
     if interval <= 0:
@@ -311,10 +314,14 @@ def wait_attempt(
     deadline = clock() + timeout
     while True:
         view = _result(_call("GET", base, token, path, client="cli")[0])
-        if view.get("state") in WAIT_TERMINAL_STATES:
+        state = view.get("state")
+        if state in WAIT_TERMINAL_STATES and state != "unknown_sent":
             return {**view, "reason": "finished"}
-        if view.get("messages"):
-            return {**view, "reason": "needs_reply"}
+        new = [message.get("message_id") for message in view.get("messages") or [] if message.get("message_id") not in seen]
+        if new:
+            return {**view, "reason": "needs_reply", "new_messages": new}
+        if state == "unknown_sent" and not seen:
+            return {**view, "reason": "finished"}
         remaining = deadline - clock()
         if remaining <= 0:
             return {**view, "reason": "timeout"}

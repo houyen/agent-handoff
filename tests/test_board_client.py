@@ -719,7 +719,7 @@ class BoardWaitClockTest(TempDirTestCase):
         super().setUp()
         self.token = board_signin.load_or_create(self.home)
 
-    def _run_wait(self, responses: list[dict], *, timeout: float = 30.0, interval: float = 10.0):
+    def _run_wait(self, responses: list[dict], *, timeout: float = 30.0, interval: float = 10.0, **options):
         from agent_handoff import board_client
 
         clock = FakeClock()
@@ -740,6 +740,7 @@ class BoardWaitClockTest(TempDirTestCase):
                 interval=interval,
                 clock=clock.monotonic,
                 sleep=clock.sleep,
+                **options,
             )
         return result, clock, calls
 
@@ -772,6 +773,41 @@ class BoardWaitClockTest(TempDirTestCase):
             self.assertEqual(result["reason"], "needs_reply")
             self.assertEqual(result["messages"], [msg])
             self.assertEqual(clock.sleeps, [10])
+
+    def test_wait_reports_an_open_message_before_an_unsure_send(self):
+        msg = {"message_id": "m-1", "type": "escalation", "body": "answer the trust prompt"}
+        result, clock, _ = self._run_wait([{"attempt_id": "AT-7", "state": "unknown_sent", "messages": [msg]}])
+        self.assertEqual((result["reason"], clock.sleeps), ("needs_reply", []))
+
+    def test_wait_passes_over_seen_messages_and_the_unsure_send_they_explain(self):
+        seen = {"message_id": "m-1", "type": "escalation", "body": "answer the trust prompt"}
+        new = {"message_id": "m-2", "type": "question", "body": "Which branch?"}
+        waiting = {"attempt_id": "AT-7", "state": "unknown_sent", "messages": [seen]}
+        cleared = {"attempt_id": "AT-7", "state": "unknown_sent", "messages": []}  # inbox and state update apart
+        running = {"attempt_id": "AT-7", "state": "running", "messages": [seen]}
+
+        done = {"attempt_id": "AT-7", "state": "succeeded", "messages": []}
+        result, clock, _ = self._run_wait([waiting, cleared, running, done], timeout=100, seen=["m-1"])
+        self.assertEqual((result["reason"], result["state"], len(clock.sleeps)), ("finished", "succeeded", 3))
+
+        asked = {**running, "messages": [seen, new]}
+        result, clock, _ = self._run_wait([running, asked], timeout=100, seen=["m-1"])
+        self.assertEqual((result["reason"], len(clock.sleeps)), ("needs_reply", 1))
+        self.assertEqual(result["new_messages"], ["m-2"])
+
+    def test_wait_with_a_seen_message_still_times_out(self):
+        seen = {"message_id": "m-1", "type": "question", "body": "?"}
+        result, _, _ = self._run_wait(
+            [{"attempt_id": "AT-7", "state": "running", "messages": [seen]}] * 3, timeout=20, seen=["m-1"])
+        self.assertEqual(result["reason"], "timeout")
+
+    def test_the_command_line_passes_every_seen_message(self):
+        from agent_handoff import board_client
+
+        with mock.patch.object(board_client, "wait_attempt", return_value={"reason": "finished"}) as wait:
+            with mock.patch("builtins.print"):
+                cli.main(["--home", str(self.home), "board", "wait", "--attempt", "AT-7", "--seen", "m-1", "--seen", "m-2"])
+        self.assertEqual(wait.call_args.kwargs["seen"], ["m-1", "m-2"])
 
     def test_wait_returns_timeout_and_cli_exits_3(self):
         running = {"attempt_id": "AT-7", "state": "running", "messages": []}
