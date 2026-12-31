@@ -113,6 +113,12 @@ def preview_untracked(worktree, exclusions) -> dict:
     )
 
 
+def ignored_files(worktree) -> list[str]:
+    """Return sorted repo-relative POSIX paths of ignored, untracked files. Collapsed folders keep their trailing `/`."""
+    raw = _git(worktree, "ls-files", "--others", "--ignored", "--exclude-standard", "--directory", "-z")
+    return sorted(_path_names(raw))
+
+
 def snapshot_tree(worktree, left_out: list | None = None, *, untracked: list[str] | None = None,
                   exclude: list[str] | None = None, base_commit: str | None = None) -> str:
     """Capture the whole working state as a git tree.

@@ -1571,15 +1571,44 @@ function renderWorktree(attempt) {
   return block;
 }
 async function removeWorktree(attemptId, button) {
+  return submitWorktreeRemove(attemptId, button, {});
+}
+async function submitWorktreeRemove(attemptId, button, payload) {
   button.disabled = true;
   try {
-    await api(`/api/attempts/${encodeURIComponent(attemptId)}/worktree/remove`, { method: 'POST', body: JSON.stringify({}) });
+    await api(`/api/attempts/${encodeURIComponent(attemptId)}/worktree/remove`, {
+      method: 'POST', quiet: true, body: JSON.stringify(payload),
+    });
     await loadDetail(currentId); live('Working copy removed');
   } catch (error) {
+    if (error.code === 'worktree_ignored_files' && !payload.discard_ignored) {
+      button.disabled = false;
+      showIgnoredFilesChoice(attemptId, button, error.message);
+      return;
+    }
+    live(`Could not remove the working copy: ${error.message}`, { persistent: true });
     // The working copy changed or can no longer be removed: show the server's reason with the real state.
     if (error.code === 'worktree_changed' || error.code === 'worktree_not_removable') await loadDetail(currentId, error.message);
     else button.disabled = false;
   }
+}
+function showIgnoredFilesChoice(attemptId, button, message) {
+  const host = button.parentNode;
+  if (!host) return;
+  if (button._ignoredNotice && button._ignoredNotice.parentNode === host) {
+    host.removeChild(button._ignoredNotice);
+  }
+  const discard = h('button', {
+    type: 'button',
+    className: 'danger',
+    text: 'Remove and discard these files',
+    onclick: () => submitWorktreeRemove(attemptId, discard, { discard_ignored: true }),
+  });
+  const notice = h('div', { className: 'worktree-ignored' },
+    h('p', { className: 'note', role: 'alert', text: message }),
+    discard);
+  button._ignoredNotice = notice;
+  host.append(notice);
 }
 
 // Round 3 attempt controls and check output

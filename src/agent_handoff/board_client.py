@@ -439,10 +439,12 @@ def remove_worktree(
     home: Path | str,
     attempt_id: str,
     *,
+    discard_ignored: bool = False,
     event_id: str | None = None,
 ) -> dict:
     path = f"/api/attempts/{quote(attempt_id, safe='')}/worktree/remove"
-    return _post(url, home, "worktree-remove", path, {}, event_id=event_id)
+    body = {"discard_ignored": True} if discard_ignored else {}
+    return _post(url, home, "worktree-remove", path, body, event_id=event_id)
 
 
 def get_artifact(

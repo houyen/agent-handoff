@@ -373,7 +373,8 @@ class HostLockTest(ServiceCase):
 
         self.service._dispatcher_factory = factory
         with (patch("agent_handoff.worktree_manager.snapshot_tree", self.guarded(lambda _: "tree")),
-              patch("agent_handoff.worktree_manager.diff_between", self.guarded(diff))):
+              patch("agent_handoff.worktree_manager.diff_between", self.guarded(diff)),
+              patch("agent_handoff.worktree_manager.ignored_files", self.guarded(lambda _: []))):
             collect = self.start_blocked(self.service.collect_now)
             removing = self.worker.submit(self.result, "POST", f"/api/attempts/{attempt}/worktree/remove", {})
             try:
@@ -740,7 +741,8 @@ class HostLockTest(ServiceCase):
 
         self.service._dispatcher_factory = factory
         with patch("agent_handoff.worktree_manager.snapshot_tree", return_value="tree"), \
-             patch("agent_handoff.worktree_manager.diff_between", return_value=b"diff"):
+             patch("agent_handoff.worktree_manager.diff_between", return_value=b"diff"), \
+             patch("agent_handoff.worktree_manager.ignored_files", return_value=[]):
             self.service.collect_now()
             collect = self.start_blocked(self.service.collect_now)
             try:

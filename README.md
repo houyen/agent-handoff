@@ -212,6 +212,8 @@ agent-handoff board sessions cleanup          # preview leftover worker sessions
 
 A working copy is kept until its card is done, or while an agent still has an open question. A copy whose folder has gone missing is reported as missing; `board worktree remove` (or **Remove** in the web UI) clears its record.
 
+Files that Git ignores are not part of the saved changes. If a copy still holds some, such as a report in an ignored folder, it is not removed and the message lists them. Move out what you need, then use `board worktree remove --attempt AT-1 --discard-ignored` or **Remove and discard these files**. Caches, build output and files identical to your main checkout do not count.
+
 Writes use a deterministic `event_id` by default. `board check rerun --attempt AT-n --index I` and `board check accept --attempt AT-n --index I [--note TEXT]` use a fresh ID for each invocation and a zero-based criterion index. Use `--event-id` to replay the same action. `board wait` exits `0` when the attempt finishes or has an open agent message, and `3` on timeout. Custom machine acceptance commands remain CLI-only via `agent-handoff step add --accept-run`.
 
 Use `board quota` to read every account's remaining quota and reset times, or `board quota --account codex` for one account. `board quota --account codex --wait` polls until one quota group has at least 20% of its 5-hour window and 10% of its weekly window left (`--min-five-hour`, `--min-weekly`, `--interval`, `--timeout` change the defaults). On timeout it exits `3`, and `ready_at` gives the earliest reset that could free a group, or `null` when that is unknown.

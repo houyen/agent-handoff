@@ -166,7 +166,7 @@ class WorktreeUiBehaviourTest(unittest.TestCase):
     def test_other_errors_re_enable_the_button(self):
         outcome = self.result["remove"]["boom"]
         self.assertFalse(outcome["disabled"])
-        self.assertEqual([call[0] for call in outcome["calls"]], ["api"])
+        self.assertEqual(outcome["calls"][1:], [["live", "Could not remove the working copy: server says boom"]])
 
 
 if __name__ == "__main__":

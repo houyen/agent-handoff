@@ -19,6 +19,7 @@ import json
 import os
 import re
 import shutil
+import stat
 import subprocess
 import sys
 import time
@@ -38,7 +39,7 @@ from .worktree_git import (
     branch_commit, changed_paths,
     DiffApplyError, GitError, PatchTooLarge, apply_diffs_and_commit, commit_exists, commit_tree, delete_branch,
     diff_between, diff_snapshot_parent,
-    head_commit, oversize_paths, snapshot_tree, tree_without, untracked_summary,
+    head_commit, ignored_files, oversize_paths, snapshot_tree, tree_without, untracked_summary,
     worktree_add, worktree_list, worktree_prune, worktree_remove,
 )
 
@@ -56,10 +57,21 @@ GENERATED_LEFT_OUT_PREFIX = f"{LEFT_OUT_NOTE_PREFIX} (generated):"
 LEFT_OUT_NOTE_NAMES = 5
 CACHE_CLONE_TIMEOUT_S = 600.0
 CACHES_SETTING_PREFIX = "caches:"
+REBUILDABLE_IGNORED_SEGMENTS = frozenset({
+    "node_modules", ".venv", "venv", "__pycache__", ".pytest_cache",
+    ".mypy_cache", ".ruff_cache", ".tox", ".next", ".turbo", ".cache",
+    "dist", "build", "target", "coverage", ".DS_Store",
+    ".coverage", "htmlcov", ".hypothesis", ".eslintcache",
+})
+_COMPARE_CHUNK_BYTES = 64 * 1024
 
 
 class WorktreeChanged(BoardError):
     code = "worktree_changed"
+
+
+class WorktreeIgnoredFiles(BoardError):
+    code = "worktree_ignored_files"
 
 
 class WorktreeNotRemovable(BoardError):
@@ -115,6 +127,126 @@ def _generated_left_out_note(paths: list[str]) -> str:
     if len(paths) > LEFT_OUT_NOTE_NAMES:
         shown.append(f"and {len(paths) - LEFT_OUT_NOTE_NAMES} more")
     return f"{GENERATED_LEFT_OUT_PREFIX} {', '.join(shown)}"
+
+
+def _ignored_files_message(paths: list[str]) -> str:
+    shown = list(paths[:LEFT_OUT_NOTE_NAMES])
+    if len(paths) > LEFT_OUT_NOTE_NAMES:
+        shown.append(f"and {len(paths) - LEFT_OUT_NOTE_NAMES} more")
+    return (
+        "Git ignores these files so they were not saved with the card: "
+        f"{', '.join(shown)}. Move what you need out of the working copy, or remove it and discard them."
+    )
+
+
+def _is_rebuildable_ignored(path: str) -> bool:
+    if path.endswith((".pyc", ".tsbuildinfo", ".egg-info/")):
+        return True
+    parts = path.rstrip("/").split("/")
+    return any(part in REBUILDABLE_IGNORED_SEGMENTS for part in parts) or any(
+        part.endswith(".egg-info") for part in parts[:-1]
+    )
+
+
+def _is_under_provided_cache(path: str, provided: tuple[str, ...]) -> bool:
+    clean = path.rstrip("/")
+    return any(clean == cache or clean.startswith(cache + "/") for cache in provided)
+
+
+def _open_regular_nofollow(root: Path, rel: str) -> tuple[int, os.stat_result] | None:
+    """Open `root / rel` as a regular file without following any symlink along `rel`, or return None."""
+    current = root
+    parts = rel.split("/")
+    for part in parts[:-1]:
+        current = current / part
+        try:
+            st = os.lstat(current)
+        except OSError:
+            return None
+        if not stat.S_ISDIR(st.st_mode):
+            return None
+    target = current / parts[-1]
+    # O_NONBLOCK: opening a named pipe must not wait for a writer; the type is checked below.
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    try:
+        fd = os.open(target, flags)
+    except OSError:
+        return None
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            os.close(fd)
+            return None
+        return fd, st
+    except OSError:
+        os.close(fd)
+        return None
+
+
+def _files_identical_to_main(wt_root: Path, main_root: Path, rel: str) -> bool:
+    """True only when `wt_root / rel` and `main_root / rel` are regular files with identical bytes (no symlinks)."""
+    wt_opened = _open_regular_nofollow(wt_root, rel)
+    if wt_opened is None:
+        return False
+    wt_fd, wt_stat = wt_opened
+    main_opened = _open_regular_nofollow(main_root, rel)
+    if main_opened is None:
+        os.close(wt_fd)
+        return False
+    main_fd, main_stat = main_opened
+    with os.fdopen(wt_fd, "rb") as wt_file, os.fdopen(main_fd, "rb") as main_file:
+        if wt_stat.st_size != main_stat.st_size:
+            return False
+        try:
+            while True:
+                left = wt_file.read(_COMPARE_CHUNK_BYTES)
+                right = main_file.read(_COMPARE_CHUNK_BYTES)
+                if left != right:
+                    return False
+                if not left:
+                    return True
+        except OSError:
+            return False
+
+
+def _expand_ignored_dir(wt_root: Path, main_root: Path, rel_dir: str, provided: tuple[str, ...]) -> list[str]:
+    """Walk a collapsed ignored folder without following symlinks; return unsaved repo-relative paths inside it."""
+    clean_dir = rel_dir.rstrip("/")
+    try:
+        st = os.lstat(wt_root / clean_dir)
+    except OSError:
+        return [rel_dir]
+    if not stat.S_ISDIR(st.st_mode):
+        return [rel_dir]
+    unsaved: list[str] = []
+    stack = [clean_dir]
+    while stack:
+        current_rel = stack.pop()
+        try:
+            with os.scandir(wt_root / current_rel) as it:
+                entries = list(it)
+        except OSError:
+            unsaved.append(f"{current_rel}/")
+            continue
+        for entry in entries:
+            child_rel = f"{current_rel}/{entry.name}"
+            try:
+                is_link = entry.is_symlink()
+                is_dir = not is_link and entry.is_dir(follow_symlinks=False)
+            except OSError:
+                unsaved.append(child_rel)
+                continue
+            if is_dir:
+                dir_rel = f"{child_rel}/"
+                if _is_rebuildable_ignored(dir_rel) or _is_under_provided_cache(dir_rel, provided):
+                    continue
+                stack.append(child_rel)
+            else:
+                if _is_rebuildable_ignored(child_rel) or _is_under_provided_cache(child_rel, provided):
+                    continue
+                if is_link or not _files_identical_to_main(wt_root, main_root, child_rel):
+                    unsaved.append(child_rel)
+    return unsaved
 
 
 def _has_left_out_note(row: dict) -> bool:
@@ -777,8 +909,36 @@ class WorktreeManager:
         with self._board.store.transaction() as txn:
             return store.mark_unkept(txn, attempt_id)
 
+    def _unsaved_ignored(self, row: dict) -> list[str]:
+        wt_root = Path(row["path"])
+        main_root = Path(row["repo_path"])
+        report = cache_report(self._board.store.conn, row["attempt_id"])
+        provided = tuple(
+            entry["path"].strip("/")
+            for entry in (report or {}).get("provided", [])
+            if isinstance(entry, dict) and isinstance(entry.get("path"), str) and entry["path"].strip("/")
+        )
+        unsaved: list[str] = []
+        for rel in ignored_files(wt_root):
+            if _is_rebuildable_ignored(rel) or _is_under_provided_cache(rel, provided):
+                continue
+            if rel.endswith("/"):
+                unsaved.extend(_expand_ignored_dir(wt_root, main_root, rel, provided))
+            elif not _files_identical_to_main(wt_root, main_root, rel):
+                unsaved.append(rel)
+        return sorted(set(unsaved))  # git lists a file and its new untracked folder separately
+
+    def _check_unsaved_ignored(self, row: dict) -> None:
+        try:
+            ignored = self._unsaved_ignored(row)
+        except GitError as error:
+            raise WorktreeNotRemovable(f"cannot read the working copy: {str(error)[:160]}") from error
+        if ignored:
+            raise WorktreeIgnoredFiles(_ignored_files_message(ignored))
+
     def remove(self, attempt_id: str, force: bool = False, *,
-               eligible: Callable[[dict, dict], bool] | None = None) -> dict:
+               eligible: Callable[[dict, dict], bool] | None = None,
+               discard_ignored: bool = False) -> dict:
         """Remove the worktree if the attempt is finished and its saved changes are still exactly what is on disk."""
         conn = self._board.store.conn
         row = store.get(conn, attempt_id)
@@ -810,6 +970,9 @@ class WorktreeManager:
                 "The working copy changed after its changes were saved. They were saved again; "
                 "review the new diff, then remove it once more."
             )
+        if current is not None and not discard_ignored:
+            self._check_unsaved_ignored(row)
+
         def still_eligible():
             latest = store.get(conn, attempt_id)
             if latest != row:
@@ -824,6 +987,8 @@ class WorktreeManager:
             if not started:
                 raise WorktreeNotRemovable("the working copy is still needed or is already being removed")
             if current is not None:
+                if not discard_ignored and Path(row["path"]).is_dir():
+                    self._check_unsaved_ignored(row)
                 host.remove(row["path"])
             elif isinstance(host, GitWorktreeHost):
                 try:
@@ -908,6 +1073,9 @@ class WorktreeManager:
                         )
                     ))
                 on_hold(view, reason)
+            except WorktreeIgnoredFiles:
+                if not stopping():
+                    on_hold(view, "ignored files not saved")
             except (WorktreeChanged, WorktreeNotRemovable, TransportError, GitError, BoardError) as error:
                 # Try again on the next pass. Only the code is reported: the message can name a path on this machine.
                 if not stopping():

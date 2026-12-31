@@ -167,6 +167,8 @@ def build_parser() -> argparse.ArgumentParser:
     worktree = groups.add_parser("worktree").add_subparsers(dest="action", required=True)
     remove_worktree = worktree.add_parser("remove")
     remove_worktree.add_argument("--attempt", required=True)
+    remove_worktree.add_argument("--discard-ignored", action="store_true",
+                                 help="remove the working copy even if unsaved Git-ignored files remain")
     worktree.add_parser("sweep")
 
     repo = groups.add_parser("repo", help="per-repo configuration kept on the board side").add_subparsers(
@@ -458,6 +460,8 @@ def _add_board_parser(groups: argparse._SubParsersAction) -> None:
     wt = board_groups.add_parser("worktree").add_subparsers(dest="action", required=True)
     wt_remove = wt.add_parser("remove", help="remove a finished attempt's working copy")
     wt_remove.add_argument("--attempt", required=True)
+    wt_remove.add_argument("--discard-ignored", action="store_true",
+                           help="remove the working copy even if unsaved Git-ignored files remain")
     _add_board_common_args(wt_remove, write=True)
 
     art = board_groups.add_parser("artifact").add_subparsers(dest="action", required=True)
@@ -604,7 +608,10 @@ def _run_board(args: argparse.Namespace) -> dict | bytes:
             args.url, args.home, args.attempt, args.message, text, event_id=args.event_id
         )
     if args.board_group == "worktree" and args.action == "remove":
-        return board_client.remove_worktree(args.url, args.home, args.attempt, event_id=args.event_id)
+        return board_client.remove_worktree(
+            args.url, args.home, args.attempt,
+            discard_ignored=args.discard_ignored, event_id=args.event_id,
+        )
     if args.board_group == "artifact" and args.action == "get":
         return board_client.get_artifact(
             args.url, args.home, args.artifact, args.version, args.output, attempt=args.attempt,
@@ -1105,7 +1112,7 @@ def _run_args(args: argparse.Namespace) -> dict | bytes:
         if args.group == "worktree":
             manager = _make_dispatcher(board, args.home).worktrees
             if args.action == "remove":
-                row = manager.remove(args.attempt)
+                row = manager.remove(args.attempt, discard_ignored=args.discard_ignored)
                 return {"attempt_id": args.attempt, "state": row["state"]}
             return {"removed": [{"attempt_id": r["attempt_id"]} for r in manager.sweep()]}
         raise BoardError(f"unknown command: {args.group} {args.action}")

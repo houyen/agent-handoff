@@ -1180,12 +1180,17 @@ class AgentHandoffService:
             self._deferred.peer_messages = True
         return result
 
-    def _post_worktree_remove(self, who, _query, _body, attempt_id):
+    def _post_worktree_remove(self, who, _query, body, attempt_id):
         who.require_user()
+        discard_ignored = body.get("discard_ignored", False)
+        if not isinstance(discard_ignored, bool):
+            raise InvalidInput("discard_ignored must be true or false")
         if self._dispatcher_factory is None:
             raise ApiError(409, "no_dispatcher", "no worktree manager is configured")
         with self._host_action_board() as board:
-            row = self._worktree_manager(board).remove(attempt_id, force=True)  # the user's own Remove button
+            row = self._worktree_manager(board).remove(
+                attempt_id, force=True, discard_ignored=discard_ignored,
+            )  # the user's own Remove button
             return {"state": row["state"], "name": row["name"]}
 
     def _post_dispatch_run(self, who, _query, _body):
